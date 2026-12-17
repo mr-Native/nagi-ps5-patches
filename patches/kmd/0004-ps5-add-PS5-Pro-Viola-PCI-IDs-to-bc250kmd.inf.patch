@@ -1,0 +1,31 @@
+From d8d217f7717ccff9d37a83a31ebaaba93836113d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sat, 12 Dec 2026 03:29:03 +0100
+Subject: [PATCH 04/18] ps5: add PS5 Pro Viola PCI IDs to bc250kmd.inf
+
+---
+ driver/kmd/bc250kmd.inf | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/driver/kmd/bc250kmd.inf b/driver/kmd/bc250kmd.inf
+index 79d315ce..0c2afbe7 100644
+--- a/driver/kmd/bc250kmd.inf
++++ b/driver/kmd/bc250kmd.inf
+@@ -42,6 +42,8 @@ cyan_skillfish2_sdma1.bin = 1
+ %DeviceNameOberon% = Bc250_Install, PCI\VEN_1002&DEV_13F9
+ %DeviceNameOberon% = Bc250_Install, PCI\VEN_1002&DEV_13FA
+ %DeviceNameOberon% = Bc250_Install, PCI\VEN_1002&DEV_13FB
++%DeviceNameViola%  = Bc250_Install, PCI\VEN_1002&DEV_13DA
++%DeviceNameViola%  = Bc250_Install, PCI\VEN_1002&DEV_13DC
+ 
+ [Bc250_Install]
+ FeatureScore = F8
+@@ -194,4 +196,5 @@ Provider    = "amdgpu-wddm"
+ DiskName    = "bc250kmd installation media"
+ DeviceName  = "BC-250 GPU (amdgpu-wddm)"
+ DeviceNameOberon = "AMD Oberon GPU (amdgpu-wddm)"
++DeviceNameViola  = "AMD Viola GPU (amdgpu-wddm)"
+ ServiceName = "amdgpu-wddm kernel-mode driver"
+-- 
+2.47.3
+

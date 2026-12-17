@@ -1,0 +1,177 @@
+From 8c2ddeb9c6fecdfd388d62bf2e249115dc1427bb Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:08:43 +0100
+Subject: [PATCH 18/18] ps5: harden 4K120 FRL DISPCLK ladder, DTO modulo, hang
+ pause, and stop RGB reset
+
+---
+ driver/kmd/bc250kmd.h             |  1 +
+ driver/kmd/pnp.c                  |  3 +++
+ driver/kmd/ps5_hpmode.c           | 45 ++++++++++++++++++++++++-------
+ driver/kmd/ps5hp/dcn201-dispclk.h | 21 ++++++++++++---
+ 4 files changed, 56 insertions(+), 14 deletions(-)
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index a090c0cf..3547201e 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -833,6 +833,7 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
+ BOOLEAN Ps5HpRealModesOn(void);
+ NTSTATUS Ps5HpRequestMode(ULONG ModeId);
+ void Ps5HpRequestReplug(void);
++void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device);
+ #endif
+ ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
+ ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
+diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
+index c182f9db..2b7c102e 100644
+--- a/driver/kmd/pnp.c
++++ b/driver/kmd/pnp.c
+@@ -549,6 +549,9 @@ NTSTATUS Bc250StopDevice(_In_ const PVOID MiniportDeviceContext)
+         GuardLog("stop: display handoff restore %08lX hdmi %08lX connector %08lX result %08lX", (ULONG)displayRestore,
+                  (ULONG)encoderRestore, (ULONG)connectorStatus, (ULONG)device->PostDisplayStopStatus);
+     }
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++    Ps5HpResetFrlOutput(device);
++#endif
+     IhStop(device);         // no interrupt of ours from here on
+     GfxPrepareStop(device); // halt engines, retain storage through firmware/translation retirement
+     PspStop(device);
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index 1c2d5795..a61eafbe 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -322,6 +322,7 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+              M->name, r, R->dentist, clk.before, clk.after, clk.disp_written, clk.dpp_written, clk.dpp_cnt / 10ul, clk.dpp_cnt % 10ul);
+     if (r < 0) { *Detail = r; return HP_STEP_CLOCK; }
+     clock[0] = M->t.clock_khz * 10u; clock[1] = 0x1e0bu; clock[2] = clock[3] = 0;   // 100 Hz units, DP_DTO, UNIPHY, CRTC0
++    if (frl) GuardTrailFlush();
+     if (!NT_SUCCESS(Ps5AtomRunTable(Device, 12, clock, sizeof(clock)))) { *Detail = -1; return HP_STEP_ATOM; }
+     {
+         if (M->t.clock_khz < 600000u) {
+@@ -330,18 +331,21 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+             /* Disable any prior fractional pixel DTO when driving exact 600 MHz (1:1 DPREFCLK) TMDS. */
+             if ((r = HpUpdate(&io, 0x500u, 0x10u, 0)) != 0) { *Detail = r; return HP_STEP_DTO; }
+         } else {
+-            /* GitHub #111: HDMI 2.1 FRL (> 600 MHz, e.g. 1188 MHz for 4K@100/120) MUST keep DP_DTO0_ENABLE=1
+-             * as programmed by ATOM Table 12 (PHASE=1188 MHz, MODULO=DPREFCLK 600 MHz). Clearing 0x500 bit 4
+-             * bypassed the DTO so OTG0 ran at raw 1200 MHz DISPCLK (121.21 Hz / 101.01 Hz, +1.01% vs DP Mvid),
+-             * causing strict 120 Hz monitors (e.g. Philips 279M1RV, V-range 48-120 Hz) to stay black. */
++            /* GitHub #111 / #132: HDMI 2.1 FRL (> 600 MHz, e.g. 1188 MHz for 4K@100/120) MUST keep DP_DTO0_ENABLE=1
++             * with PHASE < MODULO. On DCN201, >600 MHz pixel clocks derive from DISPCLK (e.g. 1200 MHz at DID 0x0A),
++             * NOT 600 MHz DPREFCLK; writing MODULO=600 MHz with PHASE=1188 MHz violated PHASE < MODULO. */
+             uint32_t dto_ctl = 0, dto_phase = 0, dto_mod = 0;
+             (void)HpRead(Device, 0x500u, &dto_ctl);
+-            if (!(dto_ctl & 0x10u)) {
+-                uint32_t cnt = 0;
+-                (void)HpRead(Device, 0x6c9fcu, &cnt);
+-                if (cnt < 1000u || cnt > 12000u) cnt = 6000u;
+-                if (HpWrite(Device, 0x504u, M->t.clock_khz * 1000u) ||
+-                    HpWrite(Device, 0x508u, cnt * 100000u) ||
++            (void)HpRead(Device, 0x504u, &dto_phase);
++            (void)HpRead(Device, 0x508u, &dto_mod);
++            if (!(dto_ctl & 0x10u) || dto_mod == 0 || dto_phase == 0 || dto_phase >= dto_mod) {
++                unsigned disp_div = ps5_dentist_divider(clk.after & 0x7fu);
++                uint32_t target_hz = M->t.clock_khz * 1000u;
++                uint32_t disp_hz = disp_div ? (uint32_t)(12000000000ull / disp_div) : 1200000000u;
++                uint32_t mod_hz = (disp_hz > target_hz) ? disp_hz : 1200000000u;
++                if (HpUpdate(&io, 0x500u, 0x10u, 0) ||
++                    HpWrite(Device, 0x504u, target_hz) ||
++                    HpWrite(Device, 0x508u, mod_hz) ||
+                     HpUpdate(&io, 0x500u, 0x10u, 0x10u)) { *Detail = -2; return HP_STEP_DTO; }
+             }
+             (void)HpRead(Device, 0x500u, &dto_ctl);
+@@ -385,6 +389,7 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+             RtlZeroMemory(&in, sizeof(in));
+             in.Size = sizeof(in); in.ClockKhz = M->t.clock_khz; in.H = M->t.h; in.Hs = M->t.hs; in.He = M->t.he; in.Ht = M->t.ht;
+             in.V = M->t.v; in.Vs = M->t.vs; in.Ve = M->t.ve; in.Vt = M->t.vt; in.Hpos = M->t.hpos; in.Vpos = M->t.vpos;
++            if (frl) GuardTrailFlush();
+             st = Ps5PwrIoctl(PS5PWR_IOCTL_HP_PROGRAM_TIMING, &in, sizeof(in), &prog, sizeof(prog));
+         } else st = Ps5PwrIoctl(PS5PWR_IOCTL_HP_PROGRAM, &prog, sizeof(prog), &prog, sizeof(prog));
+         GuardLog("ps5 hpmode: %s %s bridge through ps5pwr 0x%08X result %ld, %lu stages, last %lu", M->name, HpVerde() ? "VERDE" : "FLAVA3", (ULONG)st, prog.Result,
+@@ -505,6 +510,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     if (current.Generic && !GenBridgeOk()) { GuardLog("ps5 hpmode: refused: no way back to %s without ps5pwr 1.28+", current.Name); return STATUS_NOT_SUPPORTED; }
+     status = ModesetPs5ModeBegin(Device, &generation);
+     if (!NT_SUCCESS(status)) return status;
++    HangDetectorPause();                                         // #132: FRL bridge training can take 4-5 s while primary is exclusive
+     DpAudioStop(Device);                                         // re-established after HpProgram restarts DP + bridge
+     GuardLog("ps5 hpmode: %s -> %s", current.Name, target.Name);
+     GuardPs5Note(L"HotplugModeFrom", cur);
+@@ -516,6 +522,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         InterlockedExchange(&g_Ps5HpBlack, 1);
+         ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
+         DpAudioStart(Device);
++        HangDetectorResume();
+         GuardPs5Note(L"HotplugModeId", ModeId);
+         return STATUS_SUCCESS;
+     }
+@@ -523,6 +530,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         GuardLog("ps5 hpmode: %s refused at step %lu (%ld) before pipe stop - keeping %s", target.Name, step, detail, current.Name);
+         ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+         DpAudioStart(Device);
++        HangDetectorResume();
+         return STATUS_UNSUCCESSFUL;
+     }
+     GuardLog("ps5 hpmode: %s failed at step %lu (%ld) - back to %s", target.Name, step, detail, current.Name);
+@@ -533,9 +541,26 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     InterlockedExchange(&g_Ps5HpBlack, 1);                       // the replay left the firmware surface: black until a flip
+     ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+     if (!back) DpAudioStart(Device);
++    HangDetectorResume();
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++// GitHub #132: restore RGB 4:4:4 output path on adapter stop/shutdown if FRL (YCbCr 4:2:2) was active,
++// so warm restart / UEFI GOP never inherits YCbCr CSC + OPTC subsampling.
++void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device)
++{
++    const struct ps5_dcn201_mmio io = { Device, HpRead, HpWrite, HpDelay };
++    uint32_t csc = 0, optc = 0;
++    if (Device == NULL || Device->Mmio == NULL || !Device->DcnWriteEnabled) return;
++    if (HpRead(Device, 0x129DCu, &csc) != 0 || HpRead(Device, 0x13E30u, &optc) != 0) return;
++    if ((csc & 3u) == 0 && (optc & 3u) == 0) return;
++    (void)HpWrite(Device, 0x129DCu, 0u);
++    (void)HpWrite(Device, 0x13E30u, 0u);
++    (void)HpUpdate(&io, 0x13400u, 0x002f0000u, 0u);
++    (void)HpUpdate(&io, 0x13414u, 0x00070001u, 0u);
++    GuardLog("ps5 hpmode: reset FRL YCbCr output to RGB on stop (csc=%08lX optc=%08lX)", csc, optc);
++}
++
+ // SetVidPnSourceAddress (wddm.c), after a mirror flip that programmed both pipes: the first one after a mode change
+ // switches the black test pattern off, so the desktop appears (DPG_CONTROL bit 0, OPP0 back to the MPC).
+ void Ps5HpAfterFlip(_Inout_ BC250_DEVICE* Device)
+diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
+index 1fe8f974..924e287b 100644
+--- a/driver/kmd/ps5hp/dcn201-dispclk.h
++++ b/driver/kmd/ps5hp/dcn201-dispclk.h
+@@ -66,10 +66,23 @@ static inline int ps5_dcn201_dispclk_raise(const struct ps5_dcn201_mmio *io,uint
+  if(!need_d && !need_p)return 1;
+  if(!write){r->disp_written=need_d;r->dpp_written=need_p;return 0;}
+  if(need_d) {
+-  if(io->write(io->context,PS5_DENTIST_DISPCLK_CNTL,(v&~0x7fu)|wd))return -2;
+-  r->disp_written=1;
+-  unsigned i;for(i=0;i<2000;i++){if(io->read(io->context,PS5_DENTIST_DISPCLK_CNTL,&v))return -2;if(v&PS5_DENTIST_DISP_CHG_DONE)break;io->delay_us(io->context,50);}
+-  if(i==2000)return -3;
++  unsigned cur=cd,steps=0;
++  while(!ps5_dentist_divider(cur) || ps5_dentist_divider(cur)>ps5_dentist_divider(wd)) {
++   /* GitHub #132: step DISPCLK up in <=4-DID rungs (like DPPCLK) instead of jumping 2x in one write
++    * (e.g. 600 MHz 0x14 -> 1200 MHz 0x0A for 4K@120Hz FRL on PS5 / PS5 Pro Viola). */
++   unsigned next=(!ps5_dentist_divider(cur) || ps5_dentist_divider(cur)>ps5_dentist_divider(PS5_DPP_LADDER_FIRST))?PS5_DPP_LADDER_FIRST:
++                 (cur>=wd+PS5_DPP_LADDER_STEP?cur-PS5_DPP_LADDER_STEP:wd);
++   if(ps5_dentist_divider(next)<ps5_dentist_divider(wd))next=wd;
++   if(io->read(io->context,PS5_DENTIST_DISPCLK_CNTL,&v))return -2;
++   if(io->write(io->context,PS5_DENTIST_DISPCLK_CNTL,(v&~0x7fu)|next))return -2;
++   unsigned i;
++   for(i=0;i<2000;i++){if(io->read(io->context,PS5_DENTIST_DISPCLK_CNTL,&v))return -2;if(v&PS5_DENTIST_DISP_CHG_DONE)break;io->delay_us(io->context,50);}
++   if(i==2000)return -3;
++   io->delay_us(io->context,1000);
++   cur=next;steps++;
++   if(steps>32)return -3;
++  }
++  r->disp_written=steps;
+  }
+  if(need_p) {
+   unsigned cur=cp,steps=0;
+-- 
+2.47.3
+

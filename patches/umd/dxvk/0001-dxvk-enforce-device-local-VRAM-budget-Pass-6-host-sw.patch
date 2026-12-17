@@ -1,0 +1,3599 @@
+From 7741a812ee2af9285d186520f60abf8da4fc107d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:12:13 +0100
+Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
+ eviction, and async CS worker
+
+---
+ src/d3d11/d3d11_context.cpp     |  92 +++--
+ src/d3d11/d3d11_context_def.h   |   2 +
+ src/d3d11/d3d11_context_imm.cpp | 401 ++++----------------
+ src/d3d11/d3d11_context_imm.h   |  12 +
+ src/d3d11/d3d11_device.cpp      | 177 +++++++--
+ src/d3d11/d3d11_device.h        |  17 +
+ src/d3d11/d3d11_initializer.cpp |  10 +-
+ src/d3d11/d3d11_initializer.h   |  12 +-
+ src/ddi/ddi_device.cpp          |   4 +-
+ src/ddi/ddi_memory_report.cpp   |  21 +-
+ src/ddi/ddi_memory_report.h     |   5 +
+ src/dxvk/dxvk_context.cpp       | 516 +++++++++++++++++++++++++-
+ src/dxvk/dxvk_context.h         |  20 +
+ src/dxvk/dxvk_cs.cpp            |  58 ++-
+ src/dxvk/dxvk_cs.h              |   4 +
+ src/dxvk/dxvk_device.cpp        |  64 +++-
+ src/dxvk/dxvk_device.h          |  42 +++
+ src/dxvk/dxvk_device_info.cpp   |  15 +-
+ src/dxvk/dxvk_image.cpp         |  84 ++++-
+ src/dxvk/dxvk_image.h           |  27 ++
+ src/dxvk/dxvk_memory.cpp        | 625 +++++++++++++++++++++++++++-----
+ src/dxvk/dxvk_memory.h          |  92 +++++
+ src/dxvk/dxvk_queue.cpp         |  59 ++-
+ src/dxvk/dxvk_queue.h           |  29 ++
+ src/dxvk/dxvk_sparse.cpp        |  24 ++
+ src/dxvk/dxvk_sparse.h          |  30 ++
+ 26 files changed, 1922 insertions(+), 520 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index 118c35b..bd499aa 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -5877,47 +5877,73 @@ namespace dxvk {
+     D3D11_RESOURCE_DIMENSION resourceType;
+     pDstResource->GetType(&resourceType);
+ 
+-    if (likely(resourceType == D3D11_RESOURCE_DIMENSION_BUFFER)) {
+-      const auto bufferResource = static_cast<D3D11Buffer*>(pDstResource);
+-      uint64_t bufferSize = bufferResource->Desc()->ByteWidth;
+-
+-      // Provide a fast path for mapped buffer updates since some
+-      // games use UpdateSubresource to update constant buffers.
+-      if (likely(bufferResource->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_DIRECT) && likely(!pDstBox)) {
+-        context->UpdateMappedBuffer(bufferResource, 0, bufferSize, pSrcData, 0);
+-        return;
+-      }
++    auto tryUpdate = [&] () {
++      if (likely(resourceType == D3D11_RESOURCE_DIMENSION_BUFFER)) {
++        const auto bufferResource = static_cast<D3D11Buffer*>(pDstResource);
++        uint64_t bufferSize = bufferResource->Desc()->ByteWidth;
++
++        // Provide a fast path for mapped buffer updates since some
++        // games use UpdateSubresource to update constant buffers.
++        if (likely(bufferResource->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_DIRECT) && likely(!pDstBox)) {
++          context->UpdateMappedBuffer(bufferResource, 0, bufferSize, pSrcData, 0);
++          return;
++        }
+ 
+-      // Validate buffer range to update
+-      uint64_t offset = 0;
+-      uint64_t length = bufferSize;
++        // Validate buffer range to update
++        uint64_t offset = 0;
++        uint64_t length = bufferSize;
+ 
+-      if (pDstBox) {
+-        offset = pDstBox->left;
+-        length = pDstBox->right - offset;
+-      }
++        if (pDstBox) {
++          offset = pDstBox->left;
++          length = pDstBox->right - offset;
++        }
+ 
+-      if (unlikely(offset + length > bufferSize))
+-        return;
++        if (unlikely(offset + length > bufferSize))
++          return;
+ 
+-      // Still try to be fast if a box is provided but we update the full buffer
+-      if (likely(bufferResource->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_DIRECT)) {
+-        CopyFlags &= D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE;
++        // Still try to be fast if a box is provided but we update the full buffer
++        if (likely(bufferResource->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_DIRECT)) {
++          UINT filteredFlags = CopyFlags & (D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE);
+ 
+-        if (likely(length == bufferSize) || unlikely(CopyFlags != 0)) {
+-          context->UpdateMappedBuffer(bufferResource, offset, length, pSrcData, CopyFlags);
+-          return;
++          if (likely(length == bufferSize) || unlikely(filteredFlags != 0)) {
++            context->UpdateMappedBuffer(bufferResource, offset, length, pSrcData, filteredFlags);
++            return;
++          }
+         }
+-      }
+ 
+-      // Otherwise we can't really do anything fancy, so just do a GPU copy
+-      if (likely(length))
+-        context->UpdateBuffer(bufferResource, offset, length, pSrcData);
+-    } else {
+-      D3D11CommonTexture* textureResource = GetCommonTexture(pDstResource);
++        // Otherwise we can't really do anything fancy, so just do a GPU copy
++        if (likely(length))
++          context->UpdateBuffer(bufferResource, offset, length, pSrcData);
++      } else {
++        D3D11CommonTexture* textureResource = GetCommonTexture(pDstResource);
++
++        context->UpdateTexture(textureResource,
++          DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
++      }
++    };
++
++    try {
++      tryUpdate();
++    } catch (const DxvkOutOfMemoryError& e) {
++      if constexpr (!IsDeferred) {
++        if (m_device->isInlineExecution()) {
++          context->FlushOnOomLocked();
++
++          try {
++            tryUpdate();
++            return;
++          } catch (const DxvkError& retryErr) {
++            Logger::err(retryErr.message());
++            m_device->setDeferredError(retryErr.isOutOfMemory()
++              ? DxvkDeferredError::OutOfMemory
++              : DxvkDeferredError::Failed);
++            return;
++          }
++        }
++      }
+ 
+-      context->UpdateTexture(textureResource,
+-        DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
++      Logger::err(e.message());
++      m_device->setDeferredError(DxvkDeferredError::OutOfMemory);
+     }
+   } catch (const DxvkError& e) {
+     // UpdateSubresource cannot fail. Its staging or discard allocation
+diff --git a/src/d3d11/d3d11_context_def.h b/src/d3d11/d3d11_context_def.h
+index feabf44..b03d71c 100644
+--- a/src/d3d11/d3d11_context_def.h
++++ b/src/d3d11/d3d11_context_def.h
+@@ -136,6 +136,8 @@ namespace dxvk {
+ 
+     static DxvkCsChunkFlags GetCsChunkFlags(
+             D3D11Device*                  pDevice);
++
++    void FlushOnOomLocked() { }
+     
+   };
+   
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 706ee6d..823b823 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "../util/util_win32_compat.h"
+ 
++#include <algorithm>
++#include <cstring>
++
+ constexpr static uint32_t MinFlushIntervalUs = 750;
+ constexpr static uint32_t IncFlushIntervalUs = 250;
+ constexpr static uint32_t MaxPendingSubmits  = 6;
+@@ -299,7 +302,7 @@ namespace dxvk {
+     D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+     pResource->GetType(&resourceDim);
+ 
+-    try {
++    auto tryMap = [&] () -> HRESULT {
+       if (likely(resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER)) {
+         return MapBuffer(
+           static_cast<D3D11Buffer*>(pResource),
+@@ -308,6 +311,32 @@ namespace dxvk {
+         return MapImage(GetCommonTexture(pResource),
+           Subresource, MapType, MapFlags, pMappedResource);
+       }
++    };
++
++    try {
++      return tryMap();
++    } catch (const DxvkOutOfMemoryError& e) {
++      if (m_device->isInlineExecution()) {
++        FlushOnOomLocked();
++
++        try {
++          return tryMap();
++        } catch (const DxvkError& retryErr) {
++          Logger::err(retryErr.message());
++
++          if (pMappedResource)
++            pMappedResource->pData = nullptr;
++
++          return GetErrorResult(retryErr, E_FAIL);
++        }
++      }
++
++      Logger::err(e.message());
++
++      if (pMappedResource)
++        pMappedResource->pData = nullptr;
++
++      return GetErrorResult(e, E_FAIL);
+     } catch (const DxvkError& e) {
+       // New storage could not be allocated. The allocation precedes
+       // every state change, so the resource is not mapped (bc250).
+@@ -1078,358 +1107,58 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool D3D11ImmediateContext::WaitForResource(
+-    const DxvkPagedResource&                Resource,
+-          uint64_t                          SequenceNumber,
+-          D3D11_MAP                         MapType,
+-          UINT                              MapFlags) {
+-    // Determine access type to wait for based on map mode
+-    DxvkAccess access = MapType == D3D11_MAP_READ
+-      ? DxvkAccess::Write
+-      : DxvkAccess::Read;
+-    
+-    // Wait for any CS chunk using the resource to execute, since
+-    // otherwise we cannot accurately determine if the resource is
+-    // actually being used by the GPU right now.
+-    if (!Resource.isInUse(access)) {
+-      SynchronizeCsThread(SequenceNumber);
+-
+-      if (!Resource.isInUse(access))
+-        return true;
+-    }
+-
+-    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture))) {
+-      m_flushReason = str::format("Map ", Resource.getDebugName(), " (MAP",
+-        MapType != D3D11_MAP_WRITE ? "_READ" : "",
+-        MapType != D3D11_MAP_READ ? "_WRITE" : "", ")");
+-    }
+-
+-    if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) {
+-      // We don't have to wait, but misbehaving games may
+-      // still try to spin on `Map` until the resource is
+-      // idle, so we should flush pending commands
+-      ConsiderFlush(GpuFlushType::ImplicitSynchronization);
+-      return false;
+-    } else {
+-      // Make sure pending commands using the resource get
+-      // executed on the the GPU if we have to wait for it
+-      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
+-      SynchronizeCsThread(SequenceNumber);
+-
+-      m_device->waitForResource(Resource, access);
+-      return true;
+-    }
+-  }
+-
+-
+-  void D3D11ImmediateContext::InjectCsChunk(
+-          DxvkCsQueue                 Queue,
+-          DxvkCsChunkRef&&            Chunk,
+-          bool                        Synchronize) {
+-    // Do not update the sequence number when emitting a chunk
+-    // from an external source since that would break tracking
+-    m_csThread.injectChunk(Queue, std::move(Chunk), Synchronize);
+-  }
+-
+-
+-  void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
+-    // Flush init commands so that the CS thread
+-    // can processe them before the first use.
+-    m_parent->FlushInitCommands();
+-
+-    m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
+-  }
+-
+-
+-  void D3D11ImmediateContext::TrackTextureSequenceNumber(
+-          D3D11CommonTexture*         pResource,
+-          UINT                        Subresource) {
+-    uint64_t sequenceNumber = GetCurrentSequenceNumber();
+-    pResource->TrackSequenceNumber(Subresource, sequenceNumber);
+-
+-    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
+-  }
+-
+-
+-  void D3D11ImmediateContext::TrackBufferSequenceNumber(
+-          D3D11Buffer*                pResource) {
+-    uint64_t sequenceNumber = GetCurrentSequenceNumber();
+-    pResource->TrackSequenceNumber(sequenceNumber);
+-
+-    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
+-  }
+-
+-
+-  uint64_t D3D11ImmediateContext::GetCurrentSequenceNumber() {
+-    // We do not flush empty chunks, so if we are tracking a resource
+-    // immediately after a flush, we need to use the sequence number
+-    // of the previously submitted chunk to prevent deadlocks.
+-    return m_csChunk->empty() ? m_csSeqNum : m_csSeqNum + 1;
+-  }
+-
+-
+-  uint64_t D3D11ImmediateContext::GetPendingCsChunks() {
+-    return GetCurrentSequenceNumber() - m_flushSeqNum;
+-  }
+-
+-
+-  void D3D11ImmediateContext::ApplyDirtyNullBindings() {
+-    // At the end of a submission, set all bindings that have not been applied yet
+-    // to null on the DXVK context. This way, we avoid keeping resources alive that
+-    // are bound to the DXVK context but not to the immediate context.
+-    //
+-    // Note: This requires that all methods that may modify dirty bindings on the
+-    // DXVK context also reset the corresponding dirty bits *before* performing the
+-    // bind operation, or otherwise an implicit flush can potentially override them.
+-    auto& dirtyState = m_state.lazy.bindingsDirty;
+-
+-    EmitCs<false>([
+-      cDirtyState = dirtyState
+-    ] (DxvkContext* ctx) {
+-      for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++) {
+-        auto dxStage = D3D11ShaderType(i);
+-        auto vkStage = GetShaderStage(dxStage);
+-
+-        // Unbind all dirty constant buffers
+-        auto cbvSlot = D3D11ShaderResourceMapping::computeCbvBinding(dxStage, 0);
+-
+-        for (uint32_t index : bit::BitMask(cDirtyState[dxStage].cbvMask))
+-          ctx->bindUniformBuffer(vkStage, cbvSlot + index, DxvkBufferSlice());
+-
+-        // Unbind all dirty samplers
+-        auto samplerSlot = D3D11ShaderResourceMapping::computeSamplerBinding(dxStage, 0);
+-
+-        for (uint32_t index : bit::BitMask(cDirtyState[dxStage].samplerMask))
+-          ctx->bindResourceSampler(vkStage, samplerSlot + index, nullptr);
+-
+-        // Unbind all dirty shader resource views
+-        auto srvSlot = D3D11ShaderResourceMapping::computeSrvBinding(dxStage, 0);
+-
+-        for (uint32_t m = 0; m < cDirtyState[dxStage].srvMask.size(); m++) {
+-          for (uint32_t index : bit::BitMask(cDirtyState[dxStage].srvMask[m]))
+-            ctx->bindResourceImageView(vkStage, srvSlot + index + m * 64u, nullptr);
+-        }
+-
+-        // Unbind all dirty unordered access views
+-        VkShaderStageFlags uavStages = 0u;
+-
+-        if (dxStage == D3D11ShaderType::eCompute)
+-          uavStages = VK_SHADER_STAGE_COMPUTE_BIT;
+-        else if (dxStage == D3D11ShaderType::ePixel)
+-          uavStages = VK_SHADER_STAGE_ALL_GRAPHICS;
+-
+-        if (uavStages) {
+-          auto uavSlot = D3D11ShaderResourceMapping::computeUavBinding(dxStage, 0);
+-          auto ctrSlot = D3D11ShaderResourceMapping::computeUavCounterBinding(dxStage, 0);
+-
+-          for (uint32_t index : bit::BitMask(cDirtyState[dxStage].uavMask)) {
+-            ctx->bindResourceImageView(vkStage, uavSlot + index, nullptr);
+-            ctx->bindResourceBufferView(vkStage, ctrSlot + index, nullptr);
+-          }
+-        }
+-      }
+-    });
+-
+-    // Since we set the DXVK context bindings to null, any bindings that are null
+-    // on the D3D context are no longer dirty, so we can clear the respective bits.
+-    for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++) {
+-      auto stage = D3D11ShaderType(i);
+-
+-      for (uint32_t index : bit::BitMask(dirtyState[stage].cbvMask)) {
+-        if (!m_state.cbv[stage].buffers[index].buffer.ptr())
+-          dirtyState[stage].cbvMask &= ~(1u << index);
+-      }
+-
+-      for (uint32_t index : bit::BitMask(dirtyState[stage].samplerMask)) {
+-        if (!m_state.samplers[stage].samplers[index])
+-          dirtyState[stage].samplerMask &= ~(1u << index);
+-      }
+-
+-      for (uint32_t m = 0; m < dirtyState[stage].srvMask.size(); m++) {
+-        for (uint32_t index : bit::BitMask(dirtyState[stage].srvMask[m])) {
+-          if (!m_state.srv[stage].views[index + m * 64u].ptr())
+-            dirtyState[stage].srvMask[m] &= ~(uint64_t(1u) << index);
+-        }
+-      }
+-
+-      if (stage == D3D11ShaderType::eCompute || stage == D3D11ShaderType::ePixel) {
+-        auto& uavs = stage == D3D11ShaderType::eCompute ? m_state.uav.views : m_state.om.uavs;
+-
+-        for (uint32_t index : bit::BitMask(dirtyState[stage].uavMask)) {
+-          if (!uavs[index].ptr())
+-            dirtyState[stage].uavMask &= ~(uint64_t(1u) << index);
+-        }
+-      }
+-
+-      if (dirtyState[stage].empty())
+-        m_state.lazy.shadersDirty.clr(stage);
+-    }
+-  }
+-
+-
+-  void D3D11ImmediateContext::ConsiderFlush(
+-          GpuFlushType                FlushType) {
+-    // In stress test mode, behave as if this would always flush
+-    if (DebugLazyBinding == Tristate::True)
+-      ApplyDirtyNullBindings();
+-
+-    // A synchronization request comes from a poll that the application may repeat
+-    // without submitting anything else (GetData, Map with DO_NOT_WAIT). In inline
+-    // mode nothing else retires completed submissions then, and the submission
+-    // fence below would keep the GPU busy forever: the heuristic would never flush
+-    // the commands the application waits for (BD-214).
+-    if (FlushType == GpuFlushType::ImplicitSynchronization)
+-      m_device->retireCompletedSubmissions();
+-
+-    uint64_t chunkId = GetCurrentSequenceNumber();
+-    uint64_t submissionId = m_submissionFence->value();
+-
+-    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost))
+-      ExecuteFlush(FlushType, nullptr, false);
+-  }
+-
+-
+-  void D3D11ImmediateContext::ExecuteFlush(
+-          GpuFlushType                FlushType,
+-          HANDLE                      hEvent,
+-          BOOL                        Synchronize) {
+-    // Exit early if there's nothing to do
+-    if (!GetPendingCsChunks() && !hEvent) {
+-      if (Synchronize)
+-        m_device->waitForSubmission(m_submissionId);
+-      return;
+-    }
++  void D3D11ImmediateContext::ForceFlushForMemoryPressure() {
++    if (m_parent->HasPendingInitCommands())
++      m_parent->SubmitInitCommands();
+ 
+-    m_hasPendingUnresolvedPass = false;
+-
+-    // Throttle submissions to avoid queueing up too many command
+-    // buffers in case the app never presents
+-    if (m_submissionId >= MaxNumQueuedCommandBuffers)
+-      m_device->waitForSubmission(m_submissionId - MaxNumQueuedCommandBuffers);
+-
+-    // Unbind unused resources
+-    ApplyDirtyNullBindings();
+-
+-    // Signal the submission fence and flush the command list
+-    uint64_t submissionId = ++m_submissionId;
+-    m_flushCount.store(submissionId, std::memory_order_release);
++    {
++      D3D10DeviceLock lock = LockContext();
+ 
+-    if (hEvent) {
+-      m_submissionFence->setCallback(submissionId, [hEvent] {
+-        SetEvent(hEvent);
+-      });
++      if (GetPendingCsChunks())
++        ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
++      else
++        ResetStagingBuffer();
+     }
+ 
+-    EmitCs<false>([
+-      cSubmissionFence  = m_submissionFence,
+-      cSubmissionId     = submissionId,
+-      cStagingFence     = m_stagingBufferFence,
+-      cStagingMemory    = GetStagingMemoryStatistics().allocatedTotal,
+-      cFlushReason      = std::exchange(m_flushReason, std::string())
+-    ] (DxvkContext* ctx) {
+-      auto debugLabel = vk::makeLabel(0xff5959, cFlushReason.c_str());
+-
+-      ctx->signal(cSubmissionFence, cSubmissionId);
+-      ctx->signal(cStagingFence, cStagingMemory);
+-      ctx->flushCommandList(&debugLabel, cSubmissionId);
+-    });
+-
+-    FlushCsChunk();
+-
+-    // Notify flush tracker about the flush
+-    m_flushSeqNum = m_csSeqNum;
+-    m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
+-
+-    // If necessary, block calling thread until the
+-    // Vulkan queue submission is performed.
+-    if (Synchronize)
+-      m_device->waitForSubmission(submissionId);
+-
+-    // Free local staging buffer so that we don't
+-    // end up with a persistent allocation
+-    ResetStagingBuffer();
+-
+-    // Reset counter for discarded memory in flight
+-    m_discardMemoryOnFlush = m_discardMemoryCounter;
+-
+-    // Reset GPU execution cost estimate
+-    m_estimatedCost = 0u;
+-
+-    // Notify the device that the context has been flushed,
+-    // this resets some resource initialization heuristics.
+-    m_parent->NotifyContextFlush();
++    m_device->retireCompletedSubmissions();
+   }
+ 
+ 
+-  void D3D11ImmediateContext::ThrottleAllocation() {
+-    DxvkStagingBufferStats stats = GetStagingMemoryStatistics();
+-
+-    VkDeviceSize stagingMemoryInFlight = stats.allocatedTotal - m_stagingBufferFence->value();
++  void D3D11ImmediateContext::FlushOnOomLocked() {
++    if (m_parent->HasPendingInitCommands())
++      m_parent->SubmitInitCommands();
+ 
+-    if (stagingMemoryInFlight > stats.allocatedSinceLastReset + D3D11Initializer::MaxMemoryInFlight) {
+-      // Stall calling thread to avoid situation where we keep growing the staging
+-      // buffer indefinitely, but ignore the newly allocated amount so that we don't
+-      // wait for the GPU to go fully idle in case of a large allocation.
++    if (GetPendingCsChunks())
+       ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
++    else
++      ResetStagingBuffer();
+ 
+-      m_device->waitForFence(*m_stagingBufferFence, stats.allocatedTotal -
+-        stats.allocatedSinceLastReset - D3D11Initializer::MaxMemoryInFlight);
+-    } else if (stats.allocatedSinceLastReset >= D3D11Initializer::MaxMemoryPerSubmission) {
+-      // Flush somewhat aggressively if there's a lot of memory in flight
+-      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+-    }
+-  }
+-
+-
+-  void D3D11ImmediateContext::ThrottleDiscard(
+-          VkDeviceSize                Size) {
+-    m_discardMemoryCounter += Size;
+-
+-    if (m_discardMemoryCounter - m_discardMemoryOnFlush >= D3D11Initializer::MaxMemoryPerSubmission)
+-      ThrottleAllocation();
++    m_device->waitForIdle();
++    m_device->trimMemory();
+   }
+ 
+ 
+-  void D3D11ImmediateContext::NotifyRenderPassBoundary(bool IsMultisampled) {
+-    // Doing this makes it less likely to flush during render passes
+-    ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+-
+-    if (m_device->perfHints().preferRenderPassOps) {
+-      // Make sure that explicit flushes get ignored until the next resolve
+-      m_hasPendingUnresolvedPass = m_hasPendingUnresolvedPass || IsMultisampled;
++  VkDeviceSize D3D11ImmediateContext::EvictColdImagesToHostRam(
++          VkDeviceSize              targetBytes,
++          bool                      emergency,
++          DxvkHostEvictHeap         heapFilter) {
++    if (m_parent->HasPendingInitCommands())
++      m_parent->SubmitInitCommands();
+ 
+-      // On tilers, we want to avoid submitting during a render pass or a sequence
+-      // of render passes as much as possible, but if a submission request has been
+-      // rejected before, we should do it now in order to avoid read-back delays.
+-      GpuFlushType pending = m_flushTracker.getPendingType();
++    VkDeviceSize freed = 0u;
++    {
++      D3D10DeviceLock lock = LockContext();
+ 
+-      if (pending != GpuFlushType::None)
+-        ExecuteFlush(pending, nullptr, false);
++      FlushCsChunk();
++      m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++      m_device->flushPendingWorkerSubmits();
++      freed = m_csThread.context()->evictColdImagesToHostRam(targetBytes, emergency, nullptr, heapFilter);
++      m_device->flushPendingWorkerSubmits();
++      ResetStagingBuffer();
+     }
+-  }
+-
+-
+-  void D3D11ImmediateContext::NotifyResolve() {
+-    m_hasPendingUnresolvedPass = false;
+-  }
+-
+-
+-  void D3D11ImmediateContext::RequestFlush(
+-          D3D11_CONTEXT_TYPE          ContextType,
+-          HANDLE                      hEvent) {
+-    D3D10DeviceLock lock = LockContext();
+-
+-    // If we're in tiler mode and a render pass hasn't been resolved yet,
+-    // ignore explicit flushes. This is a very dirty heuristic to work
+-    // around some Unity Engine performance issues.
+-    if (!m_parent->Is11on12Device() && !hEvent
+-     && (m_hasPendingUnresolvedPass || m_parent->GetOptions()->ignoreExplicitFlush))
+-      return;
+-
+-    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+-      m_flushReason = hEvent ? "Explicit Flush (with event)" : "Explicit Flush";
+ 
+-    ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, m_parent->Is11on12Device());
++    m_device->retireCompletedSubmissions();
++    return freed;
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 94db979..d0d94c3 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -214,6 +214,18 @@ namespace dxvk {
+       const Rc<hud::Hud>&               Hud,
+       const Rc<DxvkImageView>&          DstView);
+ 
++    bool HasPendingCommands() {
++      D3D10DeviceLock lock = LockContext();
++      return GetPendingCsChunks() != 0u;
++    }
++
++    void ForceFlushForMemoryPressure();
++    void FlushOnOomLocked();
++    VkDeviceSize EvictColdImagesToHostRam(
++            VkDeviceSize              targetBytes,
++            bool                      emergency,
++            DxvkHostEvictHeap         heapFilter = DxvkHostEvictHeap::Any);
++
+   private:
+ 
+     DxvkCsThread            m_csThread;
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 38cccd8..84a8ade 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -69,6 +69,109 @@ namespace dxvk {
+     m_context = nullptr;
+     delete m_initializer;
+   }
++
++
++  void D3D11Device::FlushPendingWorkOnMemoryPressure(
++          VkDeviceSize            requestedBytes,
++          bool                    forceIdle) {
++    if (!m_dxvkDevice->isInlineExecution() || m_context == nullptr || m_initializer == nullptr)
++      return;
++
++    if (!forceIdle) {
++      const auto& memProps = m_dxvkAdapter->memoryProperties();
++      bool overBudget = false;
++
++      for (uint32_t i = 0u; i < memProps.memoryHeapCount; i++) {
++        DxvkMemoryStats stats = m_dxvkDevice->getMemoryStats(i);
++        VkDeviceSize limit = (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++          ? (stats.osBudget ? stats.osBudget : stats.memoryBudget)
++          : std::min<VkDeviceSize>(
++              stats.memoryBudget ? stats.memoryBudget : memProps.memoryHeaps[i].size,
++              (memProps.memoryHeaps[i].size * 3u) / 4u);
++
++        if (limit && stats.memoryAllocated + requestedBytes > limit) {
++          overBudget = true;
++          break;
++        }
++      }
++
++      if (!overBudget)
++        return;
++    }
++
++    bool hasInit = m_initializer->HasPendingCommands();
++    bool hasCtx  = m_context->HasPendingCommands();
++
++    if (hasInit || hasCtx || forceIdle)
++      m_context->ForceFlushForMemoryPressure();
++
++    if (forceIdle) {
++      m_dxvkDevice->waitForIdle();
++      m_dxvkDevice->trimMemory();
++    } else if (m_dxvkDevice->drainQueuedInlineSubmissions(0u) || hasInit || hasCtx) {
++      m_dxvkDevice->trimMemory();
++    }
++  }
++
++
++  template<typename Fn>
++  HRESULT D3D11Device::CreateResourceWithPressureRetry(
++          VkDeviceSize            approxBytes,
++          BOOL                    allowPressureFlush,
++          Fn&&                    createFn) {
++    if (m_dxvkDevice->isInlineExecution() && allowPressureFlush) {
++      const auto& memProps = m_dxvkAdapter->memoryProperties();
++      for (uint32_t i = 0u; i < memProps.memoryHeapCount; i++) {
++        bool isLocal = (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
++        uint32_t softPct = isLocal ? 96u : 82u;
++        uint32_t urgentPct = isLocal ? 99u : 90u;
++        auto& cooldown = isLocal ? m_localEvictCooldownMs : m_nonLocalEvictCooldownMs;
++        DxvkHostEvictHeap filter = isLocal ? DxvkHostEvictHeap::LocalOnly : DxvkHostEvictHeap::NonLocalOnly;
++
++        DxvkMemoryStats stats = m_dxvkDevice->getMemoryStats(i);
++        VkDeviceSize cap = stats.osBudget ? stats.osBudget : memProps.memoryHeaps[i].size;
++        if (cap && stats.memoryAllocated > (cap * softPct) / 100u) {
++          bool urgent = stats.memoryAllocated > (cap * urgentPct) / 100u;
++          uint64_t nowMs = GetTickCount64();
++          uint64_t nextAllowedMs = cooldown.load(std::memory_order_relaxed);
++          if (nowMs >= nextAllowedMs) {
++            VkDeviceSize evictTarget = urgent ? (128ull << 20) : (64ull << 20);
++            VkDeviceSize freed = m_context->EvictColdImagesToHostRam(evictTarget, urgent, filter);
++            if (freed > 0u)
++              cooldown.store(GetTickCount64() + (urgent ? 1000ull : 3000ull), std::memory_order_relaxed);
++            else
++              cooldown.store(GetTickCount64() + 2000ull, std::memory_order_relaxed);
++            break;
++          }
++        }
++      }
++    }
++
++    try {
++      return createFn();
++    } catch (const DxvkOutOfMemoryError& e) {
++      if (!m_dxvkDevice->isInlineExecution()) {
++        Logger::err(e.message());
++        return GetErrorResult(e, E_INVALIDARG);
++      }
++
++      FlushPendingWorkOnMemoryPressure(0u, true);
++      VkDeviceSize evictTarget = std::max<VkDeviceSize>(256ull << 20, approxBytes * 4u);
++      VkDeviceSize freed = m_context->EvictColdImagesToHostRam(evictTarget, true, DxvkHostEvictHeap::NonLocalOnly);
++      if (freed < std::max<VkDeviceSize>(32ull << 20, approxBytes))
++        m_context->EvictColdImagesToHostRam(evictTarget, true, DxvkHostEvictHeap::Any);
++
++      try {
++        return createFn();
++      } catch (const DxvkError& retryErr) {
++        Logger::err(retryErr.message());
++        return GetErrorResult(retryErr, E_INVALIDARG);
++      }
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return GetErrorResult(e, E_INVALIDARG);
++    }
++  }
+   
+   
+   ULONG STDMETHODCALLTYPE D3D11Device::AddRef() {
+@@ -108,18 +211,18 @@ namespace dxvk {
+     if (!ppBuffer)
+       return S_FALSE;
+     
+-    try {
+-      const Com<D3D11Buffer> buffer = new D3D11Buffer(this, &desc, nullptr);
++    return CreateResourceWithPressureRetry(
++      desc.ByteWidth,
++      desc.Usage != D3D11_USAGE_STAGING,
++      [&] () -> HRESULT {
++        const Com<D3D11Buffer> buffer = new D3D11Buffer(this, &desc, nullptr);
+ 
+-      if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
+-        m_initializer->InitBuffer(buffer.ptr(), pInitialData);
++        if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
++          m_initializer->InitBuffer(buffer.ptr(), pInitialData);
+ 
+-      *ppBuffer = buffer.ref();
+-      return S_OK;
+-    } catch (const DxvkError& e) {
+-      Logger::err(e.message());
+-      return GetErrorResult(e, E_INVALIDARG);
+-    }
++        *ppBuffer = buffer.ref();
++        return S_OK;
++      });
+   }
+   
+   
+@@ -159,15 +262,15 @@ namespace dxvk {
+     if (!ppTexture1D)
+       return S_FALSE;
+     
+-    try {
+-      const Com<D3D11Texture1D> texture = new D3D11Texture1D(this, &desc, nullptr);
+-      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
+-      *ppTexture1D = texture.ref();
+-      return S_OK;
+-    } catch (const DxvkError& e) {
+-      Logger::err(e.message());
+-      return GetErrorResult(e, E_INVALIDARG);
+-    }
++    return CreateResourceWithPressureRetry(
++      std::max<VkDeviceSize>(4ull << 20, VkDeviceSize(desc.Width)),
++      desc.Usage != D3D11_USAGE_STAGING,
++      [&] () -> HRESULT {
++        const Com<D3D11Texture1D> texture = new D3D11Texture1D(this, &desc, nullptr);
++        m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
++        *ppTexture1D = texture.ref();
++        return S_OK;
++      });
+   }
+   
+   
+@@ -247,15 +350,15 @@ namespace dxvk {
+     if (!ppTexture2D)
+       return S_FALSE;
+     
+-    try {
+-      Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, nullptr);
+-      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
+-      *ppTexture2D = texture.ref();
+-      return S_OK;
+-    } catch (const DxvkError& e) {
+-      Logger::err(e.message());
+-      return GetErrorResult(e, E_INVALIDARG);
+-    }
++    return CreateResourceWithPressureRetry(
++      std::max<VkDeviceSize>(4ull << 20, VkDeviceSize(desc.Width) * desc.Height),
++      desc.Usage != D3D11_USAGE_STAGING,
++      [&] () -> HRESULT {
++        Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, nullptr);
++        m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
++        *ppTexture2D = texture.ref();
++        return S_OK;
++      });
+   }
+ 
+   
+@@ -338,15 +441,15 @@ namespace dxvk {
+     if (!ppTexture3D)
+       return S_FALSE;
+       
+-    try {
+-      Com<D3D11Texture3D> texture = new D3D11Texture3D(this, &desc, nullptr);
+-      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
+-      *ppTexture3D = texture.ref();
+-      return S_OK;
+-    } catch (const DxvkError& e) {
+-      Logger::err(e.message());
+-      return GetErrorResult(e, E_INVALIDARG);
+-    }
++    return CreateResourceWithPressureRetry(
++      std::max<VkDeviceSize>(4ull << 20, VkDeviceSize(desc.Width) * desc.Height * desc.Depth),
++      desc.Usage != D3D11_USAGE_STAGING,
++      [&] () -> HRESULT {
++        Com<D3D11Texture3D> texture = new D3D11Texture3D(this, &desc, nullptr);
++        m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
++        *ppTexture3D = texture.ref();
++        return S_OK;
++      });
+   }
+   
+   
+diff --git a/src/d3d11/d3d11_device.h b/src/d3d11/d3d11_device.h
+index 152539e..968a453 100644
+--- a/src/d3d11/d3d11_device.h
++++ b/src/d3d11/d3d11_device.h
+@@ -428,6 +428,10 @@ namespace dxvk {
+       m_initializer->Submit();
+     }
+ 
++    bool HasPendingInitCommands() {
++      return m_initializer->HasPendingCommands();
++    }
++
+     void NotifyContextFlush() {
+       m_initializer->NotifyContextFlush();
+     }
+@@ -545,6 +549,9 @@ namespace dxvk {
+ 
+     Com<D3D11ImmediateContext, false> m_context;
+ 
++    std::atomic<uint64_t>             m_localEvictCooldownMs    = { 0ull };
++    std::atomic<uint64_t>             m_nonLocalEvictCooldownMs = { 0ull };
++
+     HRESULT CreateShaderModule(
+             D3D11CommonShader*      pShaderModule,
+             ID3D11ClassLinkage*     pLinkage,
+@@ -582,6 +589,16 @@ namespace dxvk {
+             UINT                        Subresource,
+       const D3D11_BOX*                  pBox);
+ 
++    void FlushPendingWorkOnMemoryPressure(
++            VkDeviceSize            requestedBytes,
++            bool                    forceIdle);
++
++    template<typename Fn>
++    HRESULT CreateResourceWithPressureRetry(
++            VkDeviceSize            approxBytes,
++            BOOL                    allowPressureFlush,
++            Fn&&                    createFn);
++
+     static DxvkShaderOptions GetShaderOptions(
+       const Rc<DxvkDevice>&             Device,
+       const D3D11Options&               Options);
+diff --git a/src/d3d11/d3d11_initializer.cpp b/src/d3d11/d3d11_initializer.cpp
+index 21046b6..1532394 100644
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -134,11 +134,12 @@ namespace dxvk {
+           cStagingSlice.length());
+       });
+     } else {
++      VkDeviceSize resSize = buffer->info().size;
+       EmitCs(0u, [
+         cBuffer = std::move(buffer)
+       ] (DxvkContext* ctx) {
+         ctx->initBuffer(cBuffer);
+-      });
++      }, resSize);
+     }
+   }
+ 
+@@ -229,11 +230,12 @@ namespace dxvk {
+         // While the Microsoft docs state that resource contents are
+         // undefined if no initial data is provided, some applications
+         // expect a resource to be pre-cleared.
++        VkDeviceSize resSize = image->getMemoryInfo().size;
+         EmitCs(0u, [
+           cImage = std::move(image)
+         ] (DxvkContext* ctx) {
+           ctx->initImage(cImage, VK_IMAGE_LAYOUT_UNDEFINED);
+-        });
++        }, resSize);
+       }
+ 
+       if (pTexture->HasPersistentBuffers()) {
+@@ -296,11 +298,12 @@ namespace dxvk {
+     }
+ 
+     // Initialize the image on the GPU
++    VkDeviceSize resSize = image->getMemoryInfo().size;
+     EmitCs(0u, [
+       cImage = std::move(image)
+     ] (DxvkContext* ctx) {
+       ctx->initImage(cImage, VK_IMAGE_LAYOUT_PREINITIALIZED);
+-    });
++    }, resSize);
+   }
+ 
+ 
+@@ -426,6 +429,7 @@ namespace dxvk {
+   void D3D11Initializer::NotifyContextFlushLocked() {
+     m_csCommands = 0u;
+     m_memorySignaled = m_memoryRecorded;
++    m_initResourceMemory = 0u;
+   }
+ 
+ }
+diff --git a/src/d3d11/d3d11_initializer.h b/src/d3d11/d3d11_initializer.h
+index 80d5fc2..56e433e 100644
+--- a/src/d3d11/d3d11_initializer.h
++++ b/src/d3d11/d3d11_initializer.h
+@@ -48,6 +48,11 @@ namespace dxvk {
+ 
+     void NotifyContextFlush();
+ 
++    bool HasPendingCommands() {
++      std::lock_guard<dxvk::mutex> lock(m_mutex);
++      return !m_csChunk->empty();
++    }
++
+     /**
+      * \brief Submits pending initialization now
+      *
+@@ -93,6 +98,7 @@ namespace dxvk {
+ 
+     VkDeviceSize      m_memoryRecorded = 0u;
+     VkDeviceSize      m_memorySignaled = 0u;
++    VkDeviceSize      m_initResourceMemory = 0u;
+ 
+     uint32_t          m_csCommands = 0u;
+     DxvkCsChunkRef    m_csChunk;
+@@ -131,11 +137,13 @@ namespace dxvk {
+     void NotifyContextFlushLocked();
+ 
+     template<typename Cmd>
+-    void EmitCs(VkDeviceSize stagingSize, Cmd&& command) {
++    void EmitCs(VkDeviceSize stagingSize, Cmd&& command, VkDeviceSize resourceSize = 0u) {
+       std::lock_guard<dxvk::mutex> lock(m_mutex);
+       EmitCsLocked(std::move(command));
+ 
+-      bool flush = (++m_csCommands >= MaxCommandsPerSubmission);
++      m_initResourceMemory += resourceSize;
++      bool flush = (++m_csCommands >= MaxCommandsPerSubmission)
++                || (m_initResourceMemory >= MaxMemoryPerSubmission);
+ 
+       if (stagingSize) {
+         // Unconditionally signal staging memory so that we don't
+diff --git a/src/ddi/ddi_device.cpp b/src/ddi/ddi_device.cpp
+index bdc019c..8fa910b 100644
+--- a/src/ddi/ddi_device.cpp
++++ b/src/ddi/ddi_device.cpp
+@@ -1447,7 +1447,7 @@ namespace dxvk::ddi {
+       }
+ 
+       for (const auto& image : targets.images) {
+-        if (!image->storage()->isDedicatedMemory())
++        if (!image->storage() || !image->storage()->isDedicatedMemory())
+           return S_FALSE;
+       }
+ 
+@@ -1517,7 +1517,7 @@ namespace dxvk::ddi {
+         std::vector<Rc<DxvkImage>> images;
+ 
+         for (const auto& image : targets.images) {
+-          if (image->storage()->isDedicatedMemory())
++          if (image->storage() && image->storage()->isDedicatedMemory())
+             images.push_back(image);
+         }
+ 
+diff --git a/src/ddi/ddi_memory_report.cpp b/src/ddi/ddi_memory_report.cpp
+index fcb028a..4d115fc 100644
+--- a/src/ddi/ddi_memory_report.cpp
++++ b/src/ddi/ddi_memory_report.cpp
+@@ -240,6 +240,8 @@ namespace dxvk::ddi {
+   void MemoryReporter::Slot::storageChanged(
+           DxvkPagedResource&        resource,
+           DxvkResourceAllocation*   storage) {
++    std::lock_guard<sync::Spinlock> slotGuard(m_slotLock);
++
+     if (storage == currentStorage)
+       return;
+ 
+@@ -288,14 +290,15 @@ namespace dxvk::ddi {
+       return;
+ 
+     Slot& slot = record->slots[1u + index];
++    std::lock_guard<sync::Spinlock> slotGuard(slot.m_slotLock);
+     Mapping old = slot.current;
+ 
+     if (helper) {
+       // The buffer of one Map of a dynamic texture is storage of that Map: a rename like a discard
+-      slot.Detach();
+-      slot.Attach(helper, static_cast<DxvkBuffer*>(helper)->storage().ptr(), record->renames);
++      slot.DetachLocked();
++      slot.AttachLocked(helper, static_cast<DxvkBuffer*>(helper)->storage().ptr(), record->renames);
+     } else {
+-      slot.Detach();
++      slot.DetachLocked();
+     }
+ 
+     record->reporter->Changed(*record, old, slot.current);
+@@ -319,6 +322,12 @@ namespace dxvk::ddi {
+ 
+ 
+   void MemoryReporter::Slot::Attach(DxvkPagedResource* object, DxvkResourceAllocation* storage, bool renamed) {
++    std::lock_guard<sync::Spinlock> slotGuard(m_slotLock);
++    AttachLocked(object, storage, renamed);
++  }
++
++
++  void MemoryReporter::Slot::AttachLocked(DxvkPagedResource* object, DxvkResourceAllocation* storage, bool renamed) {
+     this->object = object;
+     this->memory = VK_NULL_HANDLE;
+     this->keptCount = 0u;
+@@ -332,6 +341,12 @@ namespace dxvk::ddi {
+ 
+ 
+   void MemoryReporter::Slot::Detach() {
++    std::lock_guard<sync::Spinlock> slotGuard(m_slotLock);
++    DetachLocked();
++  }
++
++
++  void MemoryReporter::Slot::DetachLocked() {
+     if (object != nullptr) {
+       object->setStorageObserver(nullptr);
+       object = nullptr;
+diff --git a/src/ddi/ddi_memory_report.h b/src/ddi/ddi_memory_report.h
+index 597267c..6cc54f2 100644
+--- a/src/ddi/ddi_memory_report.h
++++ b/src/ddi/ddi_memory_report.h
+@@ -135,6 +135,10 @@ namespace dxvk::ddi {
+ 
+       void Detach();
+ 
++      void AttachLocked(DxvkPagedResource* object, DxvkResourceAllocation* storage, bool renamed);
++
++      void DetachLocked();
++
+       // Any thread: the mappings as last published, the current one first; returns their count
+       uint32_t Read(Mapping* mappings) const;
+ 
+@@ -159,6 +163,7 @@ namespace dxvk::ddi {
+ 
+       void Publish();
+ 
++      sync::Spinlock          m_slotLock;
+       std::atomic<uint32_t>   m_seq        = { 0u };
+       std::atomic<uint32_t>   m_count      = { 0u };
+       std::unique_ptr<SharedMapping[]> m_shared;
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 07e8201..b475d91 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1,7 +1,9 @@
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
++#include <unordered_set>
+ #include <vector>
+ #include <utility>
+ 
+@@ -140,6 +142,8 @@ namespace dxvk {
+   void DxvkContext::flushCommandList(
+     const VkDebugUtilsLabelEXT*       reason,
+           uint64_t                    submissionId) {
++    DxvkPagedResource::advanceUseSeq();
++
+     // If necessary, block any async queue on previous command completion
+     if (m_submitWaitId)
+       m_cmd->waitFence(m_trackingFence, std::exchange(m_submitWaitId, 0ull));
+@@ -189,6 +193,11 @@ namespace dxvk {
+     const Rc<DxvkImageView>&    srcView,
+     const VkOffset3D*           srcOffsets,
+           VkFilter              filter) {
++    if (unlikely(dstView->image()->isPagedOut()))
++      pageInImage(dstView->image());
++    if (unlikely(srcView->image()->isPagedOut()))
++      pageInImage(srcView->image());
++
+     this->endCurrentPass(true);
+ 
+     auto mapping = util::resolveSrcComponentMapping(
+@@ -418,6 +427,9 @@ namespace dxvk {
+           VkExtent3D            extent,
+           VkImageAspectFlags    aspect,
+           VkClearValue          value) {
++    if (unlikely(imageView->image()->isPagedOut()))
++      pageInImage(imageView->image());
++
+     const VkImageUsageFlags viewUsage = imageView->info().usage;
+ 
+     if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+@@ -519,6 +531,9 @@ namespace dxvk {
+           VkDeviceSize          rowAlignment,
+           VkDeviceSize          sliceAlignment,
+           VkFormat              srcFormat) {
++    if (unlikely(dstImage->isPagedOut()))
++      pageInImage(dstImage);
++
+     bool useFb = !formatsAreBufferCopyCompatible(dstImage->info().format, srcFormat)
+               || dstImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT;
+ 
+@@ -541,6 +556,11 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    if (unlikely(dstImage->isPagedOut()))
++      pageInImage(dstImage);
++    if (unlikely(srcImage->isPagedOut()))
++      pageInImage(srcImage);
++
+     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource)
+      || this->copyImageInline(*dstImage, dstSubresource, dstOffset, *srcImage, srcSubresource, srcOffset, extent))
+       return;
+@@ -577,6 +597,9 @@ namespace dxvk {
+           VkOffset3D            dstOffset,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    if (unlikely(dstImage->isPagedOut()))
++      pageInImage(dstImage);
++
+     VkOffset3D loOvl = {
+       std::max(dstOffset.x, srcOffset.x),
+       std::max(dstOffset.y, srcOffset.y),
+@@ -648,6 +671,9 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            srcExtent) {
++    if (unlikely(srcImage->isPagedOut()))
++      pageInImage(srcImage);
++
+     bool useFb = !formatsAreBufferCopyCompatible(srcImage->info().format, dstFormat);
+ 
+     if (useFb) {
+@@ -826,6 +852,9 @@ namespace dxvk {
+ 
+   void DxvkContext::discardImage(
+     const Rc<DxvkImage>&          image) {
++    if (unlikely(image->isPagedOut()))
++      pageInImage(image);
++
+     VkImageUsageFlags imageUsage = image->info().usage;
+ 
+     if (!(imageUsage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+@@ -1015,6 +1044,9 @@ namespace dxvk {
+   void DxvkContext::initImage(
+     const Rc<DxvkImage>&            image,
+           VkImageLayout             initialLayout) {
++    if (unlikely(image->isPagedOut()))
++      pageInImage(image);
++
+     VkImageSubresourceRange subresources = image->getAvailableSubresources();
+ 
+     if (initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+@@ -1206,6 +1238,9 @@ namespace dxvk {
+   void DxvkContext::acquireExternalResource(
+       const Rc<DxvkPagedResource>&    resource,
+             VkImageLayout             layout) {
++    if (auto* extImg = dynamic_cast<DxvkImage*>(resource.ptr()); extImg && unlikely(extImg->isPagedOut()))
++      pageInImage(extImg);
++
+     DxvkResourceAccess access;
+     access.stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+     access.access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+@@ -1249,6 +1284,9 @@ namespace dxvk {
+   void DxvkContext::releaseExternalResource(
+     const Rc<DxvkPagedResource>&    resource,
+           VkImageLayout             layout) {
++    if (auto* extImg = dynamic_cast<DxvkImage*>(resource.ptr()); extImg && unlikely(extImg->isPagedOut()))
++      pageInImage(extImg);
++
+     endCurrentPass(true);
+ 
+     DxvkResourceAccess access;
+@@ -1611,7 +1649,10 @@ namespace dxvk {
+           VkFilter                  filter) {
+     if (imageView->info().mipCount <= 1)
+       return;
+-    
++
++    if (unlikely(imageView->image()->isPagedOut()))
++      pageInImage(imageView->image());
++
+     this->endCurrentPass(true);
+ 
+     // Check whether we can use the single-pass mip gen compute shader. Its main
+@@ -1730,6 +1771,13 @@ namespace dxvk {
+           Rc<DxvkResourceAllocation>&& slice,
+     const DxvkImageUsageInfo&       usageInfo,
+           VkImageLayout             layout) {
++    if (unlikely(image->isPagedOut())) {
++      auto backup = image->takeHostBackup();
++      if (backup.swapOffset != DxvkHostSwapFile::InvalidOffset)
++        m_common->memoryManager().freeHostSwap(backup.swapOffset, backup.size);
++      image->trackLayout(image->getAvailableSubresources(), VK_IMAGE_LAYOUT_UNDEFINED);
++    }
++
+     VkImageUsageFlags usage = image->info().usage;
+ 
+     // Invalidate active image descriptors
+@@ -1801,6 +1849,9 @@ namespace dxvk {
+   bool DxvkContext::ensureImageCompatibility(
+     const Rc<DxvkImage>&            image,
+     const DxvkImageUsageInfo&       usageInfo) {
++    if (unlikely(image->isPagedOut()))
++      pageInImage(image);
++
+     // Check whether image usage, flags and view formats are supported.
+     // If any of these are false, we need to create a new image.
+     bool isUsageAndFormatCompatible = (image->info().usage & usageInfo.usage) == usageInfo.usage
+@@ -2188,6 +2239,11 @@ namespace dxvk {
+           VkFormat                  format,
+           VkResolveModeFlagBits     mode,
+           VkResolveModeFlagBits     stencilMode) {
++    if (unlikely(dstImage->isPagedOut()))
++      pageInImage(dstImage);
++    if (unlikely(srcImage->isPagedOut()))
++      pageInImage(srcImage);
++
+     auto formatInfo = lookupFormatInfo(format);
+ 
+     // Normalize resolve modes to available subresources
+@@ -2292,6 +2348,9 @@ namespace dxvk {
+     const VkImageSubresourceRange&  dstSubresources,
+           VkImageLayout             srcLayout,
+           VkImageLayout             dstLayout) {
++    if (unlikely(dstImage->isPagedOut()))
++      pageInImage(dstImage);
++
+     this->endCurrentPass(false);
+ 
+     if (srcLayout != dstLayout) {
+@@ -3107,6 +3166,9 @@ namespace dxvk {
+           VkDeviceSize              sourceOffset,
+           VkDeviceSize              subresourceAlignment,
+           VkFormat                  format) {
++    if (unlikely(image->isPagedOut()))
++      pageInImage(image);
++
+     // Always use framebuffer path for depth-stencil images since we know
+     // they are writeable and can't use Vulkan transfer queues. Stencil
+     // data is interleaved and needs to be decoded manually anyway.
+@@ -9159,6 +9221,8 @@ namespace dxvk {
+ 
+     for (size_t i = 0u; i < imageCount; i++) {
+       const auto& e = imageInfos[i];
++      if (unlikely(!e.image->storage()))
++        continue;
+       m_cmd->track(e.image, DxvkAccess::Move);
+ 
+       if (e.image->isInitialized(e.image->getAvailableSubresources())) {
+@@ -9202,6 +9266,8 @@ namespace dxvk {
+     for (size_t i = 0; i < imageCount; i++) {
+       const auto& info = imageInfos[i];
+       auto oldStorage = info.image->storage();
++      if (unlikely(!oldStorage))
++        continue;
+ 
+       // The source image may only be partially initialized. Ignore any subresources
+       // that aren't, but try to do process as much in one go as possible.
+@@ -9320,6 +9386,8 @@ namespace dxvk {
+     for (size_t i = 0; i < imageCount; i++) {
+       const auto& info = imageInfos[i];
+       auto oldStorage = info.image->storage();
++      if (unlikely(!oldStorage))
++        continue;
+ 
+       VkImageLayout finalLayout = info.usageInfo.layout ? info.usageInfo.layout : info.image->info().layout;
+ 
+@@ -9444,6 +9512,13 @@ namespace dxvk {
+     // for them based on the mode selected by the allocator. Failures here are
+     // not fatal, but may lead to weird behaviour down the line - ignore for now.
+     for (const auto& e : resourceList) {
++      if (auto* img = dynamic_cast<DxvkImage*>(e.resource.ptr())) {
++        if (unlikely(img->isPagedOut() || !img->storage())) {
++          e.resource->revertResidency();
++          continue;
++        }
++      }
++
+       auto storage = e.resource->relocateStorage(e.mode);
+ 
+       if (!storage) {
+@@ -9696,7 +9771,7 @@ namespace dxvk {
+ 
+ 
+   void DxvkContext::endCurrentCommands() {
+-    endCurrentPass(true);
++    endCurrentPass(false);
+ 
+     prepareSharedImages();
+ 
+@@ -11338,4 +11413,441 @@ namespace dxvk {
+     }
+   }
+ 
++
++  VkDeviceSize DxvkContext::evictColdImagesToHostRam(
++          VkDeviceSize              targetBytes,
++          bool                      emergency,
++    const DxvkImage*                excludeImage,
++          DxvkHostEvictHeap         heapFilter) {
++    if (!m_device->isInlineExecution() || !targetBytes)
++      return 0u;
++
++    constexpr VkDeviceSize MaxHostPagedBytes = DxvkHostSwapFile::MaxSwapBytes;
++    VkDeviceSize curHostPaged = m_common->memoryManager().hostPagedBytes();
++    if (curHostPaged >= MaxHostPagedBytes)
++      return 0u;
++    VkDeviceSize maxHostAllocBytes = std::min(targetBytes, MaxHostPagedBytes - curHostPaged);
++
++    std::unordered_set<const DxvkImage*> boundImages;
++    if (excludeImage)
++      boundImages.insert(excludeImage);
++    for (const auto& res : m_resources) {
++      if (res.imageView)
++        boundImages.insert(res.imageView->image());
++    }
++    if (m_state.om.renderTargets.depth.view)
++      boundImages.insert(m_state.om.renderTargets.depth.view->image());
++    for (const auto& rt : m_state.om.renderTargets.color) {
++      if (rt.view)
++        boundImages.insert(rt.view->image());
++    }
++    for (uint32_t i = 0u; i < m_state.om.framebufferInfo.numAttachments(); i++)
++      boundImages.insert(m_state.om.framebufferInfo.getAttachment(i).view->image());
++    for (const auto& c : m_deferredClears) {
++      if (c.imageView)
++        boundImages.insert(c.imageView->image());
++    }
++    for (const auto& r : m_deferredResolves) {
++      if (r.imageView)
++        boundImages.insert(r.imageView->image());
++    }
++    for (const auto& img : m_nonDefaultLayoutImages) {
++      if (img)
++        boundImages.insert(img.ptr());
++    }
++
++    std::vector<DxvkHostEvictionCandidate> candidates;
++    m_common->memoryManager().collectHostEvictionCandidates(candidates, heapFilter);
++    if (candidates.empty())
++      return 0u;
++
++    uint64_t nowSeq = DxvkPagedResource::currentUseSeq();
++    uint64_t nowMs  = DxvkPagedResource::currentUseTimeMs();
++    bool highPressure = emergency;
++    const auto& memProps = m_device->adapter()->memoryProperties();
++    for (uint32_t h = 0u; h < memProps.memoryHeapCount; h++) {
++      bool isLocalHeap = (memProps.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
++      if (heapFilter == DxvkHostEvictHeap::NonLocalOnly && isLocalHeap)
++        continue;
++      if (heapFilter == DxvkHostEvictHeap::LocalOnly && !isLocalHeap)
++        continue;
++
++      DxvkMemoryStats st = m_device->getMemoryStats(h);
++      VkDeviceSize cap = st.osBudget ? st.osBudget : memProps.memoryHeaps[h].size;
++      uint32_t highPct = isLocalHeap ? 97u : 90u;
++      if (cap && st.memoryAllocated > (cap * highPct) / 100u)
++        highPressure = true;
++    }
++
++    std::vector<DxvkHostEvictionCandidate> eligible;
++    eligible.reserve(candidates.size());
++    VkDeviceSize eligibleBytes = 0u;
++
++    if (!emergency) {
++      uint64_t minAgeMs  = highPressure ? 6000ull : 15000ull;
++      uint64_t minAgeSeq = highPressure ? 20ull   : 60ull;
++      for (const auto& c : candidates) {
++        if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++          continue;
++        uint64_t ageMs  = (nowMs >= c.lastUseMs) ? (nowMs - c.lastUseMs) : 0ull;
++        uint64_t ageSeq = (nowSeq >= c.lastUseSeq) ? (nowSeq - c.lastUseSeq) : 0ull;
++        if (ageMs < minAgeMs || ageSeq < minAgeSeq)
++          continue;
++        eligibleBytes += c.size;
++        eligible.push_back(c);
++      }
++      if (eligible.empty() || eligibleBytes < (8ull << 20))
++        return 0u;
++    } else {
++      std::unordered_set<const DxvkImage*> picked;
++      for (const auto& c : candidates) {
++        if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++          continue;
++        uint64_t ageMs = (nowMs >= c.lastUseMs) ? (nowMs - c.lastUseMs) : 0ull;
++        if (ageMs < 1000ull)
++          continue;
++        picked.insert(c.image.ptr());
++        eligibleBytes += c.size;
++        eligible.push_back(c);
++      }
++      VkDeviceSize emergencyFloor = std::min<VkDeviceSize>(targetBytes, 32ull << 20);
++      if (eligibleBytes < emergencyFloor) {
++        for (const auto& c : candidates) {
++          if (eligibleBytes >= targetBytes)
++            break;
++          if (picked.count(c.image.ptr()) || boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++            continue;
++          eligibleBytes += c.size;
++          eligible.push_back(c);
++        }
++      }
++      if (eligible.empty())
++        return 0u;
++    }
++
++    this->endCurrentPass(true);
++    this->flushCommandList(nullptr, 0ull);
++    m_device->waitForIdle();
++    m_device->retireCompletedSubmissions();
++
++    struct EvictBatchItem {
++      Rc<DxvkImage>        image;
++      VkDeviceSize         packedSize    = 0u;
++      VkDeviceSize         stagingOffset = 0u;
++      VkDeviceSize         memBytes      = 0u;
++      std::vector<uint8_t> initMask;
++    };
++
++    constexpr VkDeviceSize DefaultBatchBytes  = 64ull << 20;
++    constexpr VkDeviceSize FallbackBatchBytes = 4ull  << 20;
++    VkDeviceSize stagingCap = DefaultBatchBytes;
++    Rc<DxvkBuffer> stagingBuf;
++
++    auto ensureStaging = [&] (VkDeviceSize needed) -> bool {
++      if (stagingBuf && stagingBuf->info().size >= needed)
++        return true;
++
++      stagingBuf = nullptr;
++      VkDeviceSize allocSize = std::max(needed, stagingCap);
++      DxvkBufferCreateInfo bufInfo;
++      bufInfo.size      = align<VkDeviceSize>(allocSize, 64u << 10);
++      bufInfo.usage     = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      bufInfo.stages    = VK_PIPELINE_STAGE_TRANSFER_BIT;
++      bufInfo.access    = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
++      bufInfo.debugName = "HostEvictStaging";
++
++      try {
++        stagingBuf = m_device->createBuffer(bufInfo,
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++        return true;
++      } catch (const DxvkOutOfMemoryError&) {
++        if (needed <= FallbackBatchBytes && allocSize > FallbackBatchBytes) {
++          bufInfo.size = FallbackBatchBytes;
++          stagingCap = FallbackBatchBytes;
++          try {
++            stagingBuf = m_device->createBuffer(bufInfo,
++              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++            return true;
++          } catch (const DxvkOutOfMemoryError&) {
++            return false;
++          }
++        }
++        return false;
++      }
++    };
++
++    std::vector<EvictBatchItem> batch;
++    VkDeviceSize batchOffset        = 0u;
++    VkDeviceSize freedBytes         = 0u;
++    VkDeviceSize hostAllocatedBytes = 0u;
++    uint32_t     evictedCnt         = 0u;
++
++    auto flushBatch = [&] () {
++      if (batch.empty())
++        return;
++
++      accessMemory(DxvkCmdBuffer::ExecBuffer,
++        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
++      flushBarriers();
++      flushCommandList(nullptr, 0ull);
++      m_device->waitForIdle();
++      m_device->retireCompletedSubmissions();
++
++      const auto* basePtr = stagingBuf ? static_cast<const uint8_t*>(stagingBuf->mapPtr(0)) : nullptr;
++      for (auto& item : batch) {
++        if (basePtr && item.image->canEvictToHost()) {
++          uint64_t swapOffset = m_common->memoryManager().writeHostSwap(
++            basePtr + item.stagingOffset, item.packedSize);
++          if (swapOffset != DxvkHostSwapFile::InvalidOffset) {
++            item.image->evictStorageToHost(swapOffset, item.packedSize, std::move(item.initMask));
++            freedBytes += item.memBytes;
++            evictedCnt += 1u;
++          }
++        }
++      }
++
++      batch.clear();
++      batchOffset = 0u;
++    };
++
++    for (const auto& c : eligible) {
++      if (freedBytes >= targetBytes || hostAllocatedBytes >= maxHostAllocBytes)
++        break;
++
++      if (!c.image->canEvictToHost())
++        continue;
++
++      uint32_t mips = c.image->info().mipLevels;
++      uint32_t layers = c.image->info().numLayers;
++      std::vector<uint8_t> initMask(size_t(mips) * layers, 0u);
++      VkDeviceSize packedSize = 0u;
++
++      for (uint32_t m = 0u; m < mips; m++) {
++        VkExtent3D mipExtent = c.image->mipLevelExtent(m);
++        VkDeviceSize mipSize = util::computeImageDataSize(
++          c.image->info().format, mipExtent, VK_IMAGE_ASPECT_COLOR_BIT);
++
++        for (uint32_t l = 0u; l < layers; l++) {
++          VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, m, l };
++          if (c.image->isInitialized(sub)) {
++            initMask[size_t(m) * layers + l] = 1u;
++            packedSize += align(mipSize, VkDeviceSize(16u));
++          }
++        }
++      }
++
++      if (!packedSize) {
++        c.image->evictStorageToHost(DxvkHostSwapFile::InvalidOffset, 0u, std::move(initMask));
++        freedBytes += c.size;
++        evictedCnt += 1u;
++        continue;
++      }
++
++      if (batchOffset && batchOffset + packedSize > stagingCap) {
++        flushBatch();
++        if (freedBytes >= targetBytes)
++          break;
++      }
++
++      if (!ensureStaging(batchOffset + packedSize)) {
++        if (!batch.empty()) {
++          flushBatch();
++          if (freedBytes >= targetBytes)
++            break;
++          if (!ensureStaging(packedSize))
++            continue;
++        } else {
++          continue;
++        }
++      }
++
++      if (hostAllocatedBytes + packedSize > maxHostAllocBytes) {
++        if (!hostAllocatedBytes)
++          break;
++        continue;
++      }
++
++      hostAllocatedBytes += packedSize;
++
++      VkDeviceSize curOffset = batchOffset;
++      for (uint32_t m = 0u; m < mips; m++) {
++        VkExtent3D mipExtent = c.image->mipLevelExtent(m);
++        VkDeviceSize mipSize = util::computeImageDataSize(
++          c.image->info().format, mipExtent, VK_IMAGE_ASPECT_COLOR_BIT);
++
++        for (uint32_t l = 0u; l < layers; l++) {
++          if (!initMask[size_t(m) * layers + l])
++            continue;
++
++          VkImageSubresourceLayers subLayers = { VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1u };
++          copyImageToBufferHw(stagingBuf, curOffset, 0u, 0u,
++            c.image, subLayers, VkOffset3D { 0, 0, 0 }, mipExtent);
++          curOffset += align(mipSize, VkDeviceSize(16u));
++        }
++      }
++
++      m_cmd->track(c.image, DxvkAccess::Read);
++      m_cmd->track(stagingBuf, DxvkAccess::Write);
++
++      EvictBatchItem item;
++      item.image         = c.image;
++      item.packedSize    = packedSize;
++      item.stagingOffset = batchOffset;
++      item.memBytes      = c.size;
++      item.initMask      = std::move(initMask);
++      batch.push_back(std::move(item));
++      batchOffset = curOffset;
++
++      if (batchOffset >= stagingCap)
++        flushBatch();
++    }
++
++    flushBatch();
++    stagingBuf = nullptr;
++
++    if (freedBytes)
++      m_device->trimMemory();
++
++    static bool s_loggedFirst = false;
++    if (freedBytes && (!s_loggedFirst || emergency)) {
++      s_loggedFirst = true;
++      Logger::info(str::format("DxvkContext: Paged ", evictedCnt, " cold images (",
++        freedBytes >> 20, " MiB) to host swap file", emergency ? " [emergency]" : ""));
++    }
++
++    return freedBytes;
++  }
++
++
++  void DxvkContext::pageInImage(const Rc<DxvkImage>& image) {
++    if (likely(!image || !image->isPagedOut()))
++      return;
++
++    image->touchUseSeq();
++    this->endCurrentPass(true);
++
++    VkDeviceSize approxBytes = std::max<VkDeviceSize>(image->hostBackupSize(), 4ull << 20);
++    Rc<DxvkResourceAllocation> newStorage;
++
++    try {
++      newStorage = image->allocateStorage();
++    } catch (const DxvkOutOfMemoryError&) {
++      if (!DxvkDevice::isCsWorkerThread())
++        evictColdImagesToHostRam(std::max<VkDeviceSize>(64ull << 20, approxBytes * 2u), true, image.ptr());
++      newStorage = image->allocateStorage();
++    }
++
++    DxvkBufferCreateInfo bufInfo;
++    Rc<DxvkBuffer> uploadBuf;
++
++    if (image->hostBackupSize() > 0u) {
++      bufInfo.size      = image->hostBackupSize();
++      bufInfo.usage     = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++      bufInfo.stages    = VK_PIPELINE_STAGE_TRANSFER_BIT;
++      bufInfo.access    = VK_ACCESS_TRANSFER_READ_BIT;
++      bufInfo.debugName = "HostPageInStaging";
++
++      try {
++        uploadBuf = m_device->createBuffer(bufInfo,
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      } catch (const DxvkOutOfMemoryError&) {
++        if (!DxvkDevice::isCsWorkerThread())
++          evictColdImagesToHostRam(std::max<VkDeviceSize>(64ull << 20, bufInfo.size * 2u), true, image.ptr());
++        uploadBuf = m_device->createBuffer(bufInfo,
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      }
++    }
++
++    DxvkImageHostBackup backup = image->takeHostBackup();
++    image->assignStorage(std::move(newStorage));
++    image->trackLayout(image->getAvailableSubresources(), VK_IMAGE_LAYOUT_UNDEFINED);
++    image->resetTracking();
++
++    if (image->info().usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
++      m_descriptorState.dirtyViews(image->getShaderStages());
++
++    if (backup.swapOffset != DxvkHostSwapFile::InvalidOffset && backup.size && uploadBuf) {
++      bool readOk = m_common->memoryManager().readHostSwap(
++        backup.swapOffset, backup.size, uploadBuf->mapPtr(0));
++      m_common->memoryManager().freeHostSwap(backup.swapOffset, backup.size);
++
++      uint32_t mips = image->info().mipLevels;
++      uint32_t layers = image->info().numLayers;
++      bool anyInit = false;
++
++      if (readOk) {
++        for (uint8_t bit : backup.initialized) {
++          if (bit) {
++            anyInit = true;
++            break;
++          }
++        }
++      }
++
++      if (anyInit) {
++        VkImageLayout transferLayout = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++
++        for (uint32_t m = 0u; m < mips; m++) {
++          for (uint32_t l = 0u; l < layers; l++) {
++            size_t idx = size_t(m) * layers + l;
++            if (idx >= backup.initialized.size() || !backup.initialized[idx])
++              continue;
++
++            VkImageSubresourceLayers subLayers = { VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1u };
++            VkImageSubresourceRange subRange = vk::makeSubresourceRange(subLayers);
++            transitionImageLayout(DxvkCmdBuffer::ExecBuffer, *image, subRange,
++              VK_PIPELINE_STAGE_2_NONE, 0, transferLayout,
++              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
++            image->trackLayout(subRange, transferLayout);
++          }
++        }
++        flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
++
++        VkDeviceSize dataOffset = 0u;
++        for (uint32_t m = 0u; m < mips; m++) {
++          VkExtent3D mipExtent = image->mipLevelExtent(m);
++          VkDeviceSize mipSize = util::computeImageDataSize(
++            image->info().format, mipExtent, VK_IMAGE_ASPECT_COLOR_BIT);
++
++          for (uint32_t l = 0u; l < layers; l++) {
++            size_t idx = size_t(m) * layers + l;
++            if (idx >= backup.initialized.size() || !backup.initialized[idx])
++              continue;
++
++            VkImageSubresourceLayers subLayers = { VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1u };
++            copyImageBufferData<true>(DxvkCmdBuffer::ExecBuffer,
++              image, subLayers, VkOffset3D { 0, 0, 0 }, mipExtent, transferLayout,
++              uploadBuf->getSliceInfo(dataOffset, mipSize), 0u, 0u);
++            dataOffset += align(mipSize, VkDeviceSize(16u));
++          }
++        }
++
++        for (uint32_t m = 0u; m < mips; m++) {
++          for (uint32_t l = 0u; l < layers; l++) {
++            size_t idx = size_t(m) * layers + l;
++            if (idx >= backup.initialized.size() || !backup.initialized[idx])
++              continue;
++
++            VkImageSubresourceLayers subLayers = { VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1u };
++            VkImageSubresourceRange subRange = vk::makeSubresourceRange(subLayers);
++            transitionImageLayout(DxvkCmdBuffer::ExecBuffer, *image, subRange,
++              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, image->info().layout,
++              image->info().stages, image->info().access, false);
++            image->trackLayout(subRange, image->info().layout);
++          }
++        }
++        flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
++
++        m_cmd->track(uploadBuf, DxvkAccess::Read);
++        m_cmd->track(image, DxvkAccess::Write);
++      }
++    } else {
++      if (backup.swapOffset != DxvkHostSwapFile::InvalidOffset)
++        m_common->memoryManager().freeHostSwap(backup.swapOffset, backup.size);
++    }
++
++    image->touchUseSeq();
++  }
++
+ }
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index aff09ae..2d1887c 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -121,6 +121,14 @@ namespace dxvk {
+     void bindRenderTargets(
+             DxvkRenderTargets&&   targets,
+             VkImageAspectFlags    feedbackLoop) {
++      if (unlikely(targets.depth.view && targets.depth.view->image()->isPagedOut()))
++        pageInImage(targets.depth.view->image());
++
++      for (uint32_t i = 0u; i < MaxNumRenderTargets; i++) {
++        if (unlikely(targets.color[i].view && targets.color[i].view->image()->isPagedOut()))
++          pageInImage(targets.color[i].view->image());
++      }
++
+       if (likely(m_state.om.renderTargets != targets)) {
+         m_state.om.renderTargets = std::move(targets);
+         m_flags.set(DxvkContextFlag::GpDirtyRenderTargets);
+@@ -232,6 +240,9 @@ namespace dxvk {
+             VkShaderStageFlags    stages,
+             uint32_t              slot,
+             Rc<DxvkImageView>&&   view) {
++      if (unlikely(view && view->image()->isPagedOut()))
++        pageInImage(view->image());
++
+       if (likely(m_resources[slot].imageView != view || m_resources[slot].bufferView)) {
+         m_resources[slot].bufferView = nullptr;
+         m_resources[slot].imageView = std::move(view);
+@@ -1340,6 +1351,15 @@ namespace dxvk {
+      */
+     void setDebugName(const Rc<DxvkPagedResource>& resource, const char* name);
+ 
++    VkDeviceSize evictColdImagesToHostRam(
++            VkDeviceSize              targetBytes,
++            bool                      emergency,
++      const DxvkImage*                excludeImage = nullptr,
++            DxvkHostEvictHeap         heapFilter = DxvkHostEvictHeap::Any);
++
++    void pageInImage(
++      const Rc<DxvkImage>&            image);
++
+   private:
+     
+     Rc<DxvkDevice>          m_device;
+diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
+index a8a140a..e5aa6de 100644
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -99,7 +99,7 @@ namespace dxvk {
+     const Rc<DxvkDevice>&   device,
+     const Rc<DxvkContext>&  context)
+   : m_device(device), m_context(context),
+-    m_inline(device->isInlineExecution()) {
++    m_inline(device->isInlineExecution() && !device->useCsWorkerThread()) {
+     if (!m_inline)
+       m_thread = dxvk::thread([this] { threadFunc(); });
+   }
+@@ -190,7 +190,8 @@ namespace dxvk {
+ 
+     if (seq >= MaxQueuedCsChunks)
+       synchronize(seq - MaxQueuedCsChunks);
+-    
++
++    m_device->flushPendingWorkerSubmits();
+     return seq;
+   }
+ 
+@@ -223,11 +224,24 @@ namespace dxvk {
+     }
+ 
+     if (synchronize) {
+-      std::unique_lock<dxvk::mutex> lock(m_counterMutex);
++      if (m_device->useCsWorkerThread()) {
++        while (getCounter(queue).load() < timeline) {
++          m_device->flushPendingWorkerSubmits();
++          std::unique_lock<dxvk::mutex> lock(m_counterMutex);
++          m_condOnSync.wait_for(lock, std::chrono::milliseconds(1), [this, queue, timeline] {
++            return getCounter(queue).load() >= timeline;
++          });
++        }
++        m_device->flushPendingWorkerSubmits();
++      } else {
++        std::unique_lock<dxvk::mutex> lock(m_counterMutex);
+ 
+-      m_condOnSync.wait(lock, [this, queue, timeline] {
+-        return getCounter(queue).load() >= timeline;
+-      });
++        m_condOnSync.wait(lock, [this, queue, timeline] {
++          return getCounter(queue).load() >= timeline;
++        });
++      }
++    } else {
++      m_device->flushPendingWorkerSubmits();
+     }
+   }
+ 
+@@ -250,7 +264,16 @@ namespace dxvk {
+ 
+       auto t0 = dxvk::high_resolution_clock::now();
+ 
+-      { std::unique_lock<dxvk::mutex> lock(m_counterMutex);
++      if (m_device->useCsWorkerThread()) {
++        while (m_seqOrdered.load() < seq) {
++          m_device->flushPendingWorkerSubmits();
++          std::unique_lock<dxvk::mutex> lock(m_counterMutex);
++          m_condOnSync.wait_for(lock, std::chrono::milliseconds(1), [this, seq] {
++            return m_seqOrdered.load() >= seq;
++          });
++        }
++      } else {
++        std::unique_lock<dxvk::mutex> lock(m_counterMutex);
+         m_condOnSync.wait(lock, [this, seq] {
+           return m_seqOrdered.load() >= seq;
+         });
+@@ -262,12 +285,33 @@ namespace dxvk {
+       m_device->addStatCtr(DxvkStatCounter::CsSyncCount, 1);
+       m_device->addStatCtr(DxvkStatCounter::CsSyncTicks, ticks.count());
+     }
++
++    m_device->flushPendingWorkerSubmits();
+   }
+   
+   
+   void DxvkCsThread::threadFunc() {
+     env::setThreadName("dxvk-cs");
+ 
++    struct CsWorkerGuard {
++      const DxvkDevice* device;
++      bool useHostScope;
++      explicit CsWorkerGuard(const DxvkDevice* d)
++      : device(d), useHostScope(d->useCsWorkerThread()) {
++        if (useHostScope) {
++          Logger::deferThreadLines();
++          DxvkDevice::setCsWorkerThread(true);
++          device->setWorkerScope(true);
++        }
++      }
++      ~CsWorkerGuard() {
++        if (useHostScope) {
++          device->setWorkerScope(false);
++          DxvkDevice::setCsWorkerThread(false);
++        }
++      }
++    } workerGuard(m_device.ptr());
++
+     // Local chunk queues, we use two queues and swap between
+     // them in order to potentially reduce lock contention.
+     std::vector<DxvkCsQueuedChunk> ordered;
+diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
+index 03f0351..b6c5df2 100644
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -569,6 +569,10 @@ namespace dxvk {
+       return m_seqOrdered.load();
+     }
+ 
++    DxvkContext* context() const {
++      return m_context.ptr();
++    }
++
+   private:
+ 
+     Rc<DxvkDevice>              m_device;
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 8937fcc..6ebdb01 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -4,7 +4,29 @@
+ #include "dxvk_shader_ir.h"
+ 
+ namespace dxvk {
+-  
++
++  static bool ShouldUseCsWorker(const DxvkDeviceHostOptions& hostOptions) {
++    if (!hostOptions.inlineExecution || !hostOptions.workerScope)
++      return false;
++
++    if (env::getEnvVar("PSW_DXVK_CS_THREAD") == "0")
++      return false;
++
++    std::string exe = str::tolower(env::getExeName());
++    if (exe == "dwm.exe"
++     || exe == "explorer.exe"
++     || exe == "logonui.exe"
++     || exe == "lockapp.exe"
++     || exe == "shellhost.exe"
++     || exe == "startmenuexperiencehost.exe"
++     || exe == "searchhost.exe"
++     || exe == "textinputhost.exe"
++     || exe == "applicationframehost.exe")
++      return false;
++
++    return true;
++  }
++
+   DxvkDevice::DxvkDevice(
+     const Rc<DxvkInstance>&         instance,
+     const Rc<DxvkAdapter>&          adapter,
+@@ -17,6 +39,8 @@ namespace dxvk {
+     m_hostOptions       {hostOptions.inlineExecution, hostOptions.disableKmt, hostOptions.ddiHosted,
+                          hostOptions.disableShaderCache, { }, hostOptions.shaderCacheAccessAllowed,
+                          hostOptions.workerScope},
++    m_useCsWorker       (ShouldUseCsWorker(m_hostOptions)),
++    m_submissionQueueReady (false),
+     m_instance          (instance),
+     m_adapter           (adapter),
+     m_vkd               (vkd),
+@@ -28,6 +52,7 @@ namespace dxvk {
+     m_objects           (this),
+     m_checkpoints       (this),
+     m_submissionQueue   (this, queueCallback) {
++    m_submissionQueueReady.store(true, std::memory_order_release);
+ 
+     if (adapter->kmtLocal() && !m_hostOptions.disableKmt) {
+       D3DKMT_CREATEDEVICE create = { };
+@@ -60,6 +85,8 @@ namespace dxvk {
+   
+   
+   DxvkDevice::~DxvkDevice() {
++    m_submissionQueueReady.store(false, std::memory_order_release);
++
+     if (m_kmtLocal) {
+       D3DKMT_DESTROYDEVICE destroy = { };
+       destroy.hDevice = m_kmtLocal;
+@@ -663,6 +690,11 @@ namespace dxvk {
+     auto t0 = dxvk::high_resolution_clock::now();
+ 
+     if (m_hostOptions.inlineExecution) {
++      if (isCsWorkerThread())
++        return;
++
++      flushPendingWorkerSubmits();
++
+       // Nothing else completes submissions, so retire them here
+       // until the fence reaches the value or nothing is left.
+       while (fence.value() < value && m_submissionQueue.finishInline(true))
+@@ -683,13 +715,41 @@ namespace dxvk {
+ 
+ 
+   void DxvkDevice::retireCompletedSubmissions() {
+-    if (m_hostOptions.inlineExecution) {
++    if (isCsWorkerThread())
++      return;
++
++    if (m_hostOptions.inlineExecution && m_submissionQueueReady.load(std::memory_order_acquire)) {
++      m_submissionQueue.flushWorkerSubmits();
+       while (m_submissionQueue.finishInline(false))
+         continue;
+     }
+   }
+ 
+ 
++  bool DxvkDevice::drainQueuedInlineSubmissions(uint32_t keepInFlight) {
++    if (isCsWorkerThread() || !m_hostOptions.inlineExecution || !m_submissionQueueReady.load(std::memory_order_acquire))
++      return false;
++
++    m_submissionQueue.flushWorkerSubmits();
++
++    bool retired = false;
++
++    while (m_submissionQueue.finishInline(false))
++      retired = true;
++
++    while (m_submissionQueue.pendingInlineSubmissions() > keepInFlight
++        && m_submissionQueue.finishInline(true))
++      retired = true;
++
++    return retired;
++  }
++
++
++  uint32_t DxvkDevice::getPendingInlineSubmissions() {
++    return m_submissionQueue.pendingInlineSubmissions();
++  }
++
++
+   void DxvkDevice::waitForResource(const DxvkPagedResource& resource, DxvkAccess access) {
+     if (resource.isInUse(access)) {
+       auto t0 = dxvk::high_resolution_clock::now();
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index 9dc149e..c112475 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -120,6 +120,37 @@ namespace dxvk {
+       return m_hostOptions.inlineExecution;
+     }
+ 
++    /**
++     * \brief Checks whether CS command recording uses a worker thread
++     */
++    bool useCsWorkerThread() const {
++      return m_useCsWorker;
++    }
++
++    static bool isCsWorkerThread() {
++      return s_isCsWorkerThread;
++    }
++
++    static void setCsWorkerThread(bool active) {
++      s_isCsWorkerThread = active;
++    }
++
++    bool hasPendingWorkerSubmits() const {
++      return m_submissionQueueReady.load(std::memory_order_acquire)
++          && m_submissionQueue.hasPendingWorkerSubmits();
++    }
++
++    uint32_t getPendingWorkerSubmits() const {
++      return m_submissionQueueReady.load(std::memory_order_acquire)
++          ? m_submissionQueue.pendingWorkerSubmits()
++          : 0u;
++    }
++
++    void flushPendingWorkerSubmits() {
++      if (m_submissionQueueReady.load(std::memory_order_acquire))
++        m_submissionQueue.flushWorkerSubmits();
++    }
++
+     /**
+      * \brief Checks whether the device runs hosted inside a WDDM DDI shell
+      *
+@@ -858,6 +889,13 @@ namespace dxvk {
+      */
+     void retireCompletedSubmissions();
+ 
++    /**
++     * \brief Drains completed inline submissions and waits until at most keepInFlight remain
++     */
++    bool drainQueuedInlineSubmissions(uint32_t keepInFlight);
++
++    uint32_t getPendingInlineSubmissions();
++
+     /**
+      * \brief Waits until the device becomes idle
+      * 
+@@ -872,6 +910,10 @@ namespace dxvk {
+     
+     DxvkOptions                 m_options;
+     DxvkDeviceHostOptions       m_hostOptions;
++    bool                        m_useCsWorker = false;
++    std::atomic<bool>           m_submissionQueueReady = { false };
++
++    inline static thread_local bool s_isCsWorkerThread = false;
+ 
+     Rc<DxvkInstance>            m_instance;
+     Rc<DxvkAdapter>             m_adapter;
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 0182b73..ef9f559 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -102,6 +102,12 @@ namespace dxvk {
+     HANDLE_EXT(khrMaintenance10);                  \
+     HANDLE_EXT(intelDeviceInfo);
+ 
++  // Some extensions functionally work as "physical device" extensions
++  // and will not be explicitly enabled during device creation.
++  static const std::array<VkExtensionProperties, 1u> s_passiveExtensions = {{
++    vk::makeExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME),
++  }};
++
+ 
+   DxvkDeviceCapabilities::DxvkDeviceCapabilities(
+     const DxvkInstance&               instance,
+@@ -336,6 +342,9 @@ namespace dxvk {
+       for (uint32_t i = 0u; i < deviceInfo->enabledExtensionCount; i++)
+         enabledExtensions.insert(vk::makeExtension(deviceInfo->ppEnabledExtensionNames[i]));
+ 
++      for (const auto& passive : s_passiveExtensions)
++        enabledExtensions.insert(passive);
++
+       extensions.erase(std::remove_if(extensions.begin(), extensions.end(),
+         [&enabledExtensions] (const VkExtensionProperties& a) {
+           return enabledExtensions.find(a) == enabledExtensions.end();
+@@ -710,12 +719,6 @@ namespace dxvk {
+ 
+ 
+   void DxvkDeviceCapabilities::enableFeaturesAndExtensions() {
+-    // Some extensions functionally work as "physical device" extensions
+-    // and will not be explicitly enabled during device creation.
+-    static const std::array<VkExtensionProperties, 1u> s_passiveExtensions = {{
+-      vk::makeExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME),
+-    }};
+-
+     for (const auto& f : getFeatureList()) {
+       // Enable any supported feature that we know about
+       if ((*f.featureEnabled = *f.featureSupported)) {
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 25ac8ab..cd9e5ce 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++
+ #include "dxvk_image.h"
+ 
+ #include "dxvk_device.h"
+@@ -191,6 +193,13 @@ namespace dxvk {
+ 
+ 
+   DxvkImage::~DxvkImage() {
++    if (m_pagedOut.exchange(false, std::memory_order_acq_rel))
++      m_allocator->subHostPagedBytes(m_hostBackup.size);
++    if (m_hostBackup.swapOffset != DxvkHostSwapFile::InvalidOffset) {
++      m_allocator->freeHostSwap(m_hostBackup.swapOffset, m_hostBackup.size);
++      m_hostBackup.swapOffset = DxvkHostSwapFile::InvalidOffset;
++      m_hostBackup.size = 0u;
++    }
+     m_allocator->unregisterResource(this);
+   }
+ 
+@@ -201,6 +210,75 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkImage::canEvictToHost() const {
++    if (!canRelocate() || storageIsKept() || isPagedOut() || m_storage == nullptr
++     || isInUse(DxvkAccess::Read))
++      return false;
++
++    if (m_info.type != VK_IMAGE_TYPE_2D || m_info.sampleCount != VK_SAMPLE_COUNT_1_BIT
++     || m_info.tiling != VK_IMAGE_TILING_OPTIMAL)
++      return false;
++
++    const auto* fmt = formatInfo();
++    if (!fmt || fmt->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || fmt->flags.test(DxvkFormatFlag::MultiPlane))
++      return false;
++
++    constexpr VkImageUsageFlags RequiredTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    if ((m_info.usage & RequiredTransfer) != RequiredTransfer)
++      return false;
++
++    if (m_info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
++                      | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
++                      | VK_IMAGE_USAGE_STORAGE_BIT
++                      | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
++                      | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++      return false;
++
++    VkDeviceSize memSize = m_storage->getMemoryInfo().size;
++    bool isLocal = (m_storage->getMemoryProperties() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u;
++    VkDeviceSize minSize = isLocal ? (256u << 10) : (64u << 10);
++    return memSize >= minSize && memSize <= (64ull << 20);
++  }
++
++
++  void DxvkImage::evictStorageToHost(
++          uint64_t                    swapOffset,
++          VkDeviceSize                size,
++          std::vector<uint8_t>&&      initMask) {
++    m_hostBackup.swapOffset = swapOffset;
++    m_hostBackup.size = size;
++    m_hostBackup.initialized = std::move(initMask);
++    m_hostBackup.savedGlobalLayout = m_globalLayout;
++
++    Rc<DxvkResourceAllocation> old = std::exchange(m_storage, nullptr);
++
++    if (old)
++      old->assignResource(0u);
++
++    m_imageInfo = { };
++    m_version += 1u;
++
++    if (unlikely(m_storageObserver))
++      m_storageObserver->storageChanged(*this, nullptr);
++
++    m_pagedOut.store(true, std::memory_order_release);
++    m_allocator->addHostPagedBytes(size);
++  }
++
++
++  DxvkImageHostBackup DxvkImage::takeHostBackup() {
++    if (m_pagedOut.exchange(false, std::memory_order_acq_rel))
++      m_allocator->subHostPagedBytes(m_hostBackup.size);
++
++    DxvkImageHostBackup backup = std::move(m_hostBackup);
++    m_hostBackup.swapOffset = DxvkHostSwapFile::InvalidOffset;
++    m_hostBackup.size = 0u;
++    m_hostBackup.initialized.clear();
++    m_hostBackup.savedGlobalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    return backup;
++  }
++
++
+   HANDLE DxvkImage::sharedHandle() const {
+     HANDLE handle = INVALID_HANDLE_VALUE;
+ 
+@@ -229,7 +307,7 @@ namespace dxvk {
+ 
+   Rc<DxvkResourceAllocation> DxvkImage::relocateStorage(
+           DxvkAllocationModes         mode) {
+-    if (!canRelocate() || storageIsKept())
++    if (!canRelocate() || storageIsKept() || isPagedOut() || !m_storage)
+       return nullptr;
+ 
+     return allocateStorageWithUsage(DxvkImageUsageInfo(), mode);
+@@ -378,6 +456,7 @@ namespace dxvk {
+ 
+     m_storage = std::move(resource);
+     m_storage->assignResource(cookie());
++    m_pagedOut.store(false, std::memory_order_release);
+ 
+     if (likely(m_storage != old)) {
+       m_imageInfo = m_storage->getImageInfo();
+@@ -840,6 +919,9 @@ namespace dxvk {
+     if ((key.usage & ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != VK_IMAGE_USAGE_SAMPLED_BIT)
+       key.packedSwizzle = 0u;
+ 
++    if (unlikely(!m_image->m_storage))
++      return nullptr;
++
+     return m_image->m_storage->createImageView(key);
+   }
+ 
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index 312a8a6..e80ecfb 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -9,6 +9,13 @@
+ 
+ namespace dxvk {
+ 
++  struct DxvkImageHostBackup {
++    uint64_t             swapOffset = DxvkHostSwapFile::InvalidOffset;
++    VkDeviceSize         size = 0u;
++    std::vector<uint8_t> initialized;
++    VkImageLayout        savedGlobalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++  };
++
+   /**
+    * \brief Image create info
+    * 
+@@ -714,6 +721,23 @@ namespace dxvk {
+       return m_storage;
+     }
+ 
++    bool isPagedOut() const {
++      return m_pagedOut.load(std::memory_order_acquire);
++    }
++
++    VkDeviceSize hostBackupSize() const {
++      return m_hostBackup.size;
++    }
++
++    bool canEvictToHost() const;
++
++    void evictStorageToHost(
++            uint64_t                    swapOffset,
++            VkDeviceSize                size,
++            std::vector<uint8_t>&&      initMask);
++
++    DxvkImageHostBackup takeHostBackup();
++
+     /**
+      * \brief Retrieves current keyed mutex
+      * \returns Keyed mutex guarding this image
+@@ -868,6 +892,9 @@ namespace dxvk {
+ 
+     Rc<DxvkResourceAllocation>  m_storage     = nullptr;
+ 
++    DxvkImageHostBackup         m_hostBackup;
++    std::atomic<bool>           m_pagedOut    = { false };
++
+     small_vector<VkFormat, 4>   m_viewFormats;
+ 
+     VkImageLayout               m_globalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 9b7fce7..1da99e2 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1,7 +1,16 @@
+ #include <algorithm>
++#include <cstring>
+ #include <iomanip>
+ #include <optional>
+ #include <sstream>
++#include <string>
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ 
+ #include "../util/util_bit.h"
+ 
+@@ -844,8 +853,10 @@ namespace dxvk {
+ 
+       heap.index = i;
+       heap.memoryBudget = memInfo.memoryHeaps[i].size;
++      heap.osBudget = memInfo.memoryHeaps[i].size;
+       heap.properties = memInfo.memoryHeaps[i];
+       heap.enforceBudget = !m_device->isUnifiedMemoryArchitecture()
++        && (heap.properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+         && m_device->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+     }
+ 
+@@ -1059,6 +1070,9 @@ namespace dxvk {
+     if (unlikely(m_injectOutOfMemory) && isFirstAllocationMode(allocationInfo.mode) && isOutOfMemoryInjected())
+       throw DxvkOutOfMemoryError(str::format("Injected out of memory for buffer: ", createInfo.size, " bytes"));
+ 
++    if (m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode))
++      m_device->retireCompletedSubmissions();
++
+     // bc250 (BD-309): DxvkAllocationMode::Dedicated skips the global buffers
+     const bool dedicated = allocationInfo.mode.test(DxvkAllocationMode::Dedicated);
+ 
+@@ -1106,7 +1120,8 @@ namespace dxvk {
+             return allocation;
+ 
+           if (!allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+-          && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
++          && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
++          && canFallbackToSysmem(memoryRequirements.size)) {
+             DxvkAllocationInfo fallbackInfo = allocationInfo;
+             fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+ 
+@@ -1116,6 +1131,22 @@ namespace dxvk {
+               return allocation;
+           }
+ 
++          if (!allocation && m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode)
++           && tryWaitForIdleOnOom()) {
++            allocation = allocateMemory(memoryRequirements, allocationInfo);
++
++            if (!allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++             && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
++             && canFallbackToSysmem(memoryRequirements.size)) {
++              DxvkAllocationInfo fallbackInfo = allocationInfo;
++              fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++              allocation = allocateMemory(memoryRequirements, fallbackInfo);
++            }
++
++            if (likely(allocation && allocation->m_buffer))
++              return allocation;
++          }
++
+           // If we can't get an allocation for a global buffer, there's no
+           // real point in retrying with a dedicated buffer since the result
+           // will most likely be the same.
+@@ -1167,40 +1198,47 @@ namespace dxvk {
+       if (unlikely(allocationInfo.mode.test(DxvkAllocationMode::NoDeviceMemory)))
+         requirements.memoryRequirements.memoryTypeBits &= ~getMemoryTypeMask(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+ 
+-      // When allocating memory for a descriptor heap, use a dedicated allocation. We
+-      // ca expect these to be long-lived and mapped, and potentially use a dedicated
+-      // memory type that may have unexpected size restrictions. Also make sure not
+-      // to ever relocate these buffers since they require a stable GPU address.
+-      if (dedicated || (createInfo.usage & (DescriptorBufferUsage | DescriptorHeapUsage))) {
+-        VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+-        dedicatedInfo.buffer = buffer;
++      auto tryAllocateBuffer = [&]() {
++        if (dedicated || (createInfo.usage & (DescriptorBufferUsage | DescriptorHeapUsage))) {
++          VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
++          dedicatedInfo.buffer = buffer;
+ 
+-        if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo)))
+-          allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
++          if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo)))
++            allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
++
++          // bc250 (BD-309): a dedicated request may still leave video memory, but stays dedicated
++          if (dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++           && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
++           && canFallbackToSysmem(requirements.memoryRequirements.size)) {
++            DxvkAllocationInfo fallbackInfo = allocationInfo;
++            fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++
++            if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, fallbackInfo, &dedicatedInfo)))
++              allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
++          }
++        }
++
++        // If we have an existing global allocation from earlier, make sure it is suitable
++        if (!dedicated && (!allocation || !(requirements.memoryRequirements.memoryTypeBits & (1u << allocation->m_type->index))
++         || (allocation->m_size < requirements.memoryRequirements.size)
++         || (allocation->m_address & requirements.memoryRequirements.alignment)))
++          allocation = allocateMemory(requirements.memoryRequirements, allocationInfo);
+ 
+-        // bc250 (BD-309): a dedicated request may still leave video memory, but stays dedicated
+-        if (dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+-         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
++        if (!dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
++         && canFallbackToSysmem(requirements.memoryRequirements.size)) {
+           DxvkAllocationInfo fallbackInfo = allocationInfo;
+           fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+ 
+-          if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, fallbackInfo, &dedicatedInfo)))
+-            allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
++          allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+         }
+-      }
++      };
+ 
+-      // If we have an existing global allocation from earlier, make sure it is suitable
+-      if (!dedicated && (!allocation || !(requirements.memoryRequirements.memoryTypeBits & (1u << allocation->m_type->index))
+-       || (allocation->m_size < requirements.memoryRequirements.size)
+-       || (allocation->m_address & requirements.memoryRequirements.alignment)))
+-        allocation = allocateMemory(requirements.memoryRequirements, allocationInfo);
++      tryAllocateBuffer();
+ 
+-      if (!dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+-       && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
+-        DxvkAllocationInfo fallbackInfo = allocationInfo;
+-        fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+-
+-        allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
++      if (!allocation && m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode)
++       && tryWaitForIdleOnOom()) {
++        tryAllocateBuffer();
+       }
+ 
+       if (!allocation && allocationInfo.mode.isClear()) {
+@@ -1262,6 +1300,9 @@ namespace dxvk {
+         createInfo.extent.width, "x", createInfo.extent.height, "x", createInfo.extent.depth));
+     }
+ 
++    if (m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode))
++      m_device->retireCompletedSubmissions();
++
+     VkImage image = VK_NULL_HANDLE;
+     VkResult vr = vk->vkCreateImage(vk->device(), &createInfo, nullptr, &image);
+ 
+@@ -1306,46 +1347,58 @@ namespace dxvk {
+       if (unlikely(allocationInfo.mode.test(DxvkAllocationMode::NoDeviceMemory)))
+         requirements.memoryRequirements.memoryTypeBits &= ~getMemoryTypeMask(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+ 
+-      // If a dedicated allocation is at least preferred for this resource, try this first
+-      if (!allocation && dedicatedRequirements.prefersDedicatedAllocation
+-       && !allocationInfo.mode.test(DxvkAllocationMode::NoAllocation)) {
+-        VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
+-        dedicatedInfo.image = image;
++      // Pad alignment as necessary to not overlap tiled and linear memory.
++      if (!dedicatedRequirements.requiresDedicatedAllocation && createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
++        requirements.memoryRequirements.alignment = std::max(
++          requirements.memoryRequirements.alignment,
++          m_device->properties().core.properties.limits.bufferImageGranularity);
++      }
+ 
+-        allocation = allocateDedicatedMemory(requirements.memoryRequirements,
+-          allocationInfo, &dedicatedInfo);
++      auto tryDeviceLocal = [&]() -> Rc<DxvkResourceAllocation> {
++        Rc<DxvkResourceAllocation> res;
++        if (dedicatedRequirements.prefersDedicatedAllocation
++         && !allocationInfo.mode.test(DxvkAllocationMode::NoAllocation)) {
++          VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
++          dedicatedInfo.image = image;
++          res = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo);
++        }
++        if (!res && !dedicatedRequirements.requiresDedicatedAllocation)
++          res = allocateMemory(requirements.memoryRequirements, allocationInfo);
++        return res;
++      };
+ 
+-        // Only retry with a dedicated sysmem allocation if a dedicated allocation
+-        // is required. Otherwise, we should try to suballocate in device memory.
+-        if (!allocation && dedicatedRequirements.requiresDedicatedAllocation
+-         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
+-         && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+-          DxvkAllocationInfo fallbackInfo = allocationInfo;
+-          fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++      auto trySysmemFallback = [&]() -> Rc<DxvkResourceAllocation> {
++        if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++         || allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
++         || !canFallbackToSysmem(requirements.memoryRequirements.size))
++          return nullptr;
+ 
+-          allocation = allocateDedicatedMemory(requirements.memoryRequirements,
+-            fallbackInfo, &dedicatedInfo);
+-        }
+-      }
++        DxvkAllocationInfo fallbackInfo = allocationInfo;
++        fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+ 
+-      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation) {
+-        // Pad alignment as necessary to not overlap tiled and linear memory.
+-        if (createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
+-          requirements.memoryRequirements.alignment = std::max(
+-            requirements.memoryRequirements.alignment,
+-            m_device->properties().core.properties.limits.bufferImageGranularity);
++        Rc<DxvkResourceAllocation> res;
++        if (dedicatedRequirements.prefersDedicatedAllocation
++         && dedicatedRequirements.requiresDedicatedAllocation
++         && !allocationInfo.mode.test(DxvkAllocationMode::NoAllocation)) {
++          VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
++          dedicatedInfo.image = image;
++          res = allocateDedicatedMemory(requirements.memoryRequirements, fallbackInfo, &dedicatedInfo);
+         }
++        if (!res && !dedicatedRequirements.requiresDedicatedAllocation)
++          res = allocateMemory(requirements.memoryRequirements, fallbackInfo);
++        return res;
++      };
+ 
+-        // Try to suballocate memory and fall back to system memory on error.
+-        allocation = allocateMemory(requirements.memoryRequirements, allocationInfo);
++      allocation = tryDeviceLocal();
+ 
+-        if (!allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+-         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
+-          DxvkAllocationInfo fallbackInfo = allocationInfo;
+-          fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++      if (!allocation)
++        allocation = trySysmemFallback();
+ 
+-          allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+-        }
++      if (!allocation && m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode)
++       && tryWaitForIdleOnOom()) {
++        allocation = tryDeviceLocal();
++        if (!allocation)
++          allocation = trySysmemFallback();
+       }
+     } else {
+       // Create a sparse page table and determine whether we need to allocate
+@@ -1509,8 +1562,19 @@ namespace dxvk {
+     // Preemptively free some unused allocations to reduce memory waste.
+     freeEmptyChunksForType(type, size, high_resolution_clock::now());
+ 
++    auto now = high_resolution_clock::now();
++    if (now >= m_budgetDeadline) {
++      updateMemoryHeapBudgets();
++      m_budgetDeadline = now + std::chrono::milliseconds(250u);
++    }
++
++    auto dedicated = static_cast<const VkBaseInStructure*>(next);
++    bool isSharedDedicated = dedicated && (
++      dedicated->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO ||
++      dedicated->pNext != nullptr);
++
+     // If we're exceeding vram budget on a dedicated GPU, fall back to system memory.
+-    if (!next && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
++    if (!isSharedDedicated && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
+       return DxvkDeviceMemory();
+ 
+     VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next };
+@@ -1552,10 +1616,12 @@ namespace dxvk {
+     DxvkDeviceMemory result = { };
+     result.size = size;
+ 
+-    if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
++    VkResult allocVr = vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory);
++    if (allocVr != VK_SUCCESS) {
+       freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
+-      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory))
++      allocVr = vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory);
++      if (allocVr != VK_SUCCESS)
+         return DxvkDeviceMemory();
+     }
+ 
+@@ -1952,14 +2018,23 @@ namespace dxvk {
+     // For mapped memory allocations, we need to be more lenient since
+     // applications will frequently allocate staging buffers or dynamic
+     // resources.
++    VkDeviceSize heapBudget = type.heap->memoryBudget;
++    VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;
++
+     VkDeviceSize maxUnusedMemory = pool.maxChunkSize;
+ 
+-    if (&pool == &type.mappedPool)
++    if (m_device->isInlineExecution()) {
++      if (&pool == &type.mappedPool)
++        maxUnusedMemory *= 2u;
++      if (heapBudget) {
++        if (heapAllocated * 100u >= heapBudget * 92u)
++          maxUnusedMemory = 0u;
++        else if (heapAllocated * 100u >= heapBudget * 88u)
++          maxUnusedMemory = pool.maxChunkSize;
++      }
++    } else if (&pool == &type.mappedPool) {
+       maxUnusedMemory *= 4u;
+-
+-    // Factor current memory allocation into the decision to free chunks
+-    VkDeviceSize heapBudget = type.heap->memoryBudget;
+-    VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;
++    }
+ 
+     VkDeviceSize unusedMemory = 0u;
+ 
+@@ -1988,11 +2063,18 @@ namespace dxvk {
+ 
+       // Free chunks that have not been used in some time, but only free
+       // one chunk per iteration. Reset the timer if we already freed one.
++      auto idleTimeout = m_device->isInlineExecution()
++        ? ((heapBudget && heapAllocated * 100u >= heapBudget * 92u)
++            ? std::chrono::seconds(3)
++            : ((heapBudget && heapAllocated * 100u >= heapBudget * 88u)
++                ? std::chrono::seconds(5)
++                : std::chrono::seconds(10)))
++        : std::chrono::seconds(20);
+       if (!shouldFree && time != high_resolution_clock::time_point()) {
+         if (chunk.unusedTime == high_resolution_clock::time_point() || chunkFreed)
+           chunk.unusedTime = time;
+         else
+-          shouldFree = time - chunk.unusedTime >= std::chrono::seconds(20);
++          shouldFree = time - chunk.unusedTime >= idleTimeout;
+       }
+ 
+       if (shouldFree) {
+@@ -2194,6 +2276,12 @@ namespace dxvk {
+     while (MinAllocationsPerHeap * size > type.heap->properties.size)
+       size /= 2u;
+ 
++    if (m_device->isInlineExecution()) {
++      // WDDM2 VidMm tracks each VkDeviceMemory BO separately; keep chunks compact so
++      // released textures return physical VRAM/GTT directly instead of pinning 64 MiB slabs.
++      size = std::min<VkDeviceSize>(size, 32ull << 20);
++    }
++
+     // Always use at least the minimum chunk size
+     return std::max(size, DxvkMemoryPool::MinChunkSize);
+   }
+@@ -2427,6 +2515,7 @@ namespace dxvk {
+     }
+ 
+     result.memoryBudget = m_memHeaps[heap].memoryBudget;
++    result.osBudget = m_memHeaps[heap].osBudget;
+     return result;
+   }
+ 
+@@ -2751,20 +2840,38 @@ namespace dxvk {
+ 
+     for (uint32_t i = 0; i < m_memHeapCount; i++) {
+       if (memBudget.heapBudget[i]) {
+-        // Deduct driver-internal allocations from the resource budget
++        // Deduct driver-internal and external allocations from the resource budget
+         VkDeviceSize allocated = getMemoryStats(i).memoryAllocated;
+ 
+-        VkDeviceSize internal = std::max(memBudget.heapUsage[i], allocated) - allocated;
+-                     internal = std::min(memBudget.heapBudget[i], internal);
++        VkDeviceSize external = std::max(memBudget.heapUsage[i], allocated) - allocated;
++        VkDeviceSize osBudget = (memBudget.heapBudget[i] > external)
++          ? std::min(memBudget.heapBudget[i] - external, m_memHeaps[i].properties.size)
++          : 0u;
+ 
+-        m_memHeaps[i].memoryBudget = std::min(memBudget.heapBudget[i] - internal, m_memHeaps[i].properties.size);
++        m_memHeaps[i].osBudget = osBudget;
++        m_memHeaps[i].memoryBudget = osBudget;
+ 
+         if (m_memHeaps[i].properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+-          // Keep a small amount of the budget unused. This avoids problematic behaviour
+-          // in some drivers when maxing out the budget, and allows small driver-internal
+-          // allocations to succeed while giving us time to evict more resources.
+-          VkDeviceSize reservedSize = std::clamp<VkDeviceSize>(m_memHeaps[i].properties.size / 100u, MinChunkSize, MaxChunkSize);
+-          m_memHeaps[i].memoryBudget -= std::min(reservedSize, m_memHeaps[i].memoryBudget);
++          if (m_device->isInlineExecution()) {
++            // Leave >= 512 MiB physical VRAM headroom for DWM/OS processes (QueryVideoMemoryInfo
++            // CurrentUsage is per-process, while osBudget already accounts for other processes).
++            // Allow +64 MiB above osBudget so game streamers still see Usage >= Budget and evict,
++            // without pushing total adapter VRAM to 99.7% and triggering Windows VidMm thrashing.
++            VkDeviceSize hardCap = m_memHeaps[i].properties.size > (512ull << 20)
++              ? m_memHeaps[i].properties.size - (512ull << 20)
++              : m_memHeaps[i].properties.size;
++            hardCap = (hardCap > external) ? (hardCap - external) : 0u;
++            VkDeviceSize reservedSize = std::clamp<VkDeviceSize>(
++              m_memHeaps[i].properties.size / 40u, 64ull << 20, 128ull << 20);
++            VkDeviceSize targetBudget = osBudget > reservedSize ? (osBudget - reservedSize) : (osBudget / 2u);
++            m_memHeaps[i].memoryBudget = osBudget ? std::min(targetBudget, hardCap) : hardCap;
++          } else {
++            // Keep a small amount of the budget unused. This avoids problematic behaviour
++            // in some drivers when maxing out the budget, and allows small driver-internal
++            // allocations to succeed while giving us time to evict more resources.
++            VkDeviceSize reservedSize = std::clamp<VkDeviceSize>(m_memHeaps[i].properties.size / 100u, MinChunkSize, MaxChunkSize);
++            m_memHeaps[i].memoryBudget -= std::min(reservedSize, m_memHeaps[i].memoryBudget);
++          }
+ 
+           if (maxBudget)
+             m_memHeaps[i].memoryBudget = std::min(m_memHeaps[i].memoryBudget, maxBudget);
+@@ -2774,6 +2881,14 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkMemoryAllocator::canFallbackToSysmem(VkDeviceSize size) {
++    (void)size;
++    // In WDDM2 hosted mode, D3DKMTMakeResident (CantTrimFurther=1, MustSucceed=0)
++    // enforces the OS NON_LOCAL budget and pages inactive memory cleanly without device loss.
++    return true;
++  }
++
++
+   void DxvkMemoryAllocator::updateMemoryHeapStats(uint32_t heapIndex) {
+     DxvkMemoryStats stats = getMemoryStats(heapIndex);
+ 
+@@ -2846,7 +2961,13 @@ namespace dxvk {
+     // amount of memory wasted, or if we're under memory pressure.
+     auto heapStats = getMemoryStats(type.heap->index);
+ 
+-    if (heapStats.memoryAllocated <= heapStats.memoryBudget) {
++    VkDeviceSize softLimit = (m_device->isInlineExecution() && type.heap->osBudget)
++      ? (type.heap->osBudget * 85u) / 100u
++      : heapStats.memoryBudget;
++
++    bool underPressure = heapStats.memoryAllocated > softLimit;
++
++    if (!underPressure) {
+       uint32_t pagesTotal = 0u;
+       uint32_t pagesUsed = 0u;
+ 
+@@ -2921,7 +3042,10 @@ namespace dxvk {
+         freePages += pageCount - pagesUsed;
+     }
+ 
+-    if (2u * freePages < 3u * chunkPages)
++    bool enoughFree = (m_device->isInlineExecution() && underPressure)
++      ? (freePages >= chunkPages + (chunkPages / 8u))
++      : (2u * freePages >= 3u * chunkPages);
++    if (!enoughFree)
+       return;
+ 
+     // We only want one non-empty dead chunk at a time in order to prevent
+@@ -2944,6 +3068,12 @@ namespace dxvk {
+ 
+   void DxvkMemoryAllocator::evictResources(
+           DxvkMemoryType&       type) {
++    // In WDDM2 hosted mode, Windows VidMm tracks LOCAL and NON_LOCAL separately.
++    // Copying live textures from LOCAL to NON_LOCAL hides VRAM pressure from the app's
++    // QueryVideoMemoryInfo(LOCAL) budget query and fills non-pageable shared RAM.
++    if (m_device->isInlineExecution())
++      return;
++
+     auto& pool = type.devicePool;
+ 
+     // Doing this on integrated graphics would be harmful, so don't
+@@ -3046,6 +3176,21 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkMemoryAllocator::tryWaitForIdleOnOom() {
++    auto now = high_resolution_clock::now();
++    {
++      std::lock_guard lock(m_mutex);
++      if (m_oomWaitDeadline != high_resolution_clock::time_point() && now < m_oomWaitDeadline)
++        return false;
++      m_oomWaitDeadline = now + std::chrono::milliseconds(250u);
++    }
++
++    m_device->waitForIdle();
++    trimUnusedMemory();
++    return true;
++  }
++
++
+   void DxvkMemoryAllocator::trimUnusedMemory() {
+     std::unique_lock lock(m_mutex);
+ 
+@@ -3063,7 +3208,9 @@ namespace dxvk {
+ 
+ 
+   void DxvkMemoryAllocator::performTimedTasks() {
+-    static constexpr auto Interval = std::chrono::milliseconds(500u);
++    const auto interval = m_device->isInlineExecution()
++      ? std::chrono::milliseconds(250u)
++      : std::chrono::milliseconds(500u);
+ 
+     // This function shouldn't be called concurrently, so checking and
+     // updating the deadline is fine without taking the global lock
+@@ -3074,10 +3221,10 @@ namespace dxvk {
+       return;
+ 
+     if (m_taskDeadline == high_resolution_clock::time_point()
+-     || m_taskDeadline + Interval <= currentTime)
+-      m_taskDeadline = currentTime + Interval;
++     || m_taskDeadline + interval <= currentTime)
++      m_taskDeadline = currentTime + interval;
+     else
+-      m_taskDeadline = m_taskDeadline + Interval;
++      m_taskDeadline = m_taskDeadline + interval;
+ 
+     std::unique_lock lock(m_mutex);
+     performTimedTasksLocked(currentTime);
+@@ -3132,4 +3279,316 @@ namespace dxvk {
+     }
+   }
+ 
++
++  void DxvkMemoryAllocator::collectHostEvictionCandidates(
++          std::vector<DxvkHostEvictionCandidate>& out,
++          DxvkHostEvictHeap                       heapFilter) {
++    out.clear();
++
++    {
++      std::lock_guard lock(m_resourceMutex);
++      out.reserve(m_resourceMap.size());
++
++      for (const auto& entry : m_resourceMap) {
++        Rc<DxvkPagedResource> res = entry.second->tryAcquire();
++
++        if (!res)
++          continue;
++
++        auto* img = dynamic_cast<DxvkImage*>(res.ptr());
++
++        if (img && img->canEvictToHost()) {
++          bool isLocal = (img->storage()->getMemoryProperties() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u;
++          if (heapFilter == DxvkHostEvictHeap::NonLocalOnly && isLocal)
++            continue;
++          if (heapFilter == DxvkHostEvictHeap::LocalOnly && !isLocal)
++            continue;
++
++          DxvkHostEvictionCandidate c;
++          c.image      = img;
++          c.lastUseSeq = img->lastUseSeq();
++          c.lastUseMs  = img->lastUseTimeMs();
++          c.size       = img->storage()->getMemoryInfo().size;
++          c.isLocal    = isLocal;
++          out.push_back(std::move(c));
++        }
++      }
++    }
++
++    std::sort(out.begin(), out.end(),
++      [] (const DxvkHostEvictionCandidate& a, const DxvkHostEvictionCandidate& b) {
++        if (a.isLocal != b.isLocal)
++          return !a.isLocal;
++        if (a.lastUseMs != b.lastUseMs)
++          return a.lastUseMs < b.lastUseMs;
++        return a.lastUseSeq < b.lastUseSeq;
++      });
++  }
++
++
++  DxvkHostSwapFile::~DxvkHostSwapFile() {
++    std::lock_guard lock(m_mutex);
++#ifdef _WIN32
++    if (m_handle) {
++      CloseHandle(reinterpret_cast<HANDLE>(m_handle));
++      m_handle = nullptr;
++    }
++#else
++    if (m_fd >= 0) {
++      ::close(m_fd);
++      m_fd = -1;
++    }
++#endif
++    m_freeBlocks.clear();
++    m_fileEnd = 0u;
++  }
++
++
++  bool DxvkHostSwapFile::ensureOpenLocked() {
++    if (m_disabled)
++      return false;
++#ifdef _WIN32
++    if (m_handle)
++      return true;
++
++    wchar_t tempDir[MAX_PATH + 1] = {};
++    DWORD dirLen = GetTempPathW(MAX_PATH, tempDir);
++    if (!dirLen || dirLen > MAX_PATH) {
++      m_disabled = true;
++      Logger::warn("DxvkHostSwapFile: GetTempPathW failed");
++      return false;
++    }
++
++    static std::atomic<uint64_t> s_seq = { 0u };
++    uint64_t seq = s_seq.fetch_add(1u, std::memory_order_relaxed);
++    std::wstring path(tempDir);
++    path += L"psw_dxvk_swap_";
++    path += std::to_wstring(GetCurrentProcessId());
++    path += L"_";
++    path += std::to_wstring(seq);
++    path += L".tmp";
++
++    HANDLE h = CreateFileW(path.c_str(),
++      GENERIC_READ | GENERIC_WRITE,
++      FILE_SHARE_READ | FILE_SHARE_DELETE,
++      nullptr,
++      CREATE_ALWAYS,
++      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS,
++      nullptr);
++    if (h == INVALID_HANDLE_VALUE) {
++      m_disabled = true;
++      Logger::warn(str::format("DxvkHostSwapFile: CreateFileW failed err=", GetLastError()));
++      return false;
++    }
++
++    m_handle = h;
++    return true;
++#else
++    if (m_fd >= 0)
++      return true;
++    char tmpl[] = "/tmp/psw_dxvk_swap_XXXXXX";
++    int fd = ::mkstemp(tmpl);
++    if (fd < 0) {
++      m_disabled = true;
++      return false;
++    }
++    ::unlink(tmpl);
++    m_fd = fd;
++    return true;
++#endif
++  }
++
++
++  bool DxvkHostSwapFile::hasDiskSpaceLocked(uint64_t extraBytes) const {
++#ifdef _WIN32
++    wchar_t tempDir[MAX_PATH + 1] = {};
++    DWORD dirLen = GetTempPathW(MAX_PATH, tempDir);
++    if (!dirLen || dirLen > MAX_PATH)
++      return false;
++
++    ULARGE_INTEGER freeAvail = {};
++    if (!GetDiskFreeSpaceExW(tempDir, &freeAvail, nullptr, nullptr))
++      return false;
++
++    return freeAvail.QuadPart > MinFreeDisk + extraBytes;
++#else
++    (void)extraBytes;
++    return true;
++#endif
++  }
++
++
++  void DxvkHostSwapFile::releaseBlockLocked(uint64_t offset, uint64_t slotSize) {
++    if (!slotSize)
++      return;
++
++    auto it = std::lower_bound(m_freeBlocks.begin(), m_freeBlocks.end(), offset,
++      [] (const FreeBlock& blk, uint64_t off) { return blk.offset < off; });
++
++    FreeBlock merged = { offset, slotSize };
++    if (it != m_freeBlocks.begin()) {
++      auto prev = std::prev(it);
++      if (prev->offset + prev->size == merged.offset) {
++        merged.offset = prev->offset;
++        merged.size += prev->size;
++        it = m_freeBlocks.erase(prev);
++      }
++    }
++    if (it != m_freeBlocks.end() && merged.offset + merged.size == it->offset) {
++      merged.size += it->size;
++      it = m_freeBlocks.erase(it);
++    }
++    m_freeBlocks.insert(it, merged);
++
++    if (!m_freeBlocks.empty() && m_freeBlocks.back().offset + m_freeBlocks.back().size == m_fileEnd) {
++      m_fileEnd = m_freeBlocks.back().offset;
++      m_freeBlocks.pop_back();
++#ifdef _WIN32
++      if (m_handle) {
++        LARGE_INTEGER eof = {};
++        eof.QuadPart = static_cast<LONGLONG>(m_fileEnd);
++        if (SetFilePointerEx(reinterpret_cast<HANDLE>(m_handle), eof, nullptr, FILE_BEGIN))
++          SetEndOfFile(reinterpret_cast<HANDLE>(m_handle));
++      }
++#else
++      if (m_fd >= 0)
++        ::ftruncate(m_fd, off_t(m_fileEnd));
++#endif
++    }
++  }
++
++
++  uint64_t DxvkHostSwapFile::write(const void* data, uint64_t size) {
++    if (!data || !size)
++      return InvalidOffset;
++
++    uint64_t slotSize = align<uint64_t>(size, 4096ull);
++    std::lock_guard lock(m_mutex);
++
++    if (!ensureOpenLocked())
++      return InvalidOffset;
++
++    uint64_t allocOffset = InvalidOffset;
++    size_t bestIdx = m_freeBlocks.size();
++    for (size_t i = 0u; i < m_freeBlocks.size(); i++) {
++      if (m_freeBlocks[i].size >= slotSize) {
++        if (bestIdx == m_freeBlocks.size() || m_freeBlocks[i].size < m_freeBlocks[bestIdx].size)
++          bestIdx = i;
++      }
++    }
++
++    bool grewFile = false;
++    if (bestIdx < m_freeBlocks.size()) {
++      allocOffset = m_freeBlocks[bestIdx].offset;
++      if (m_freeBlocks[bestIdx].size == slotSize) {
++        m_freeBlocks.erase(m_freeBlocks.begin() + ptrdiff_t(bestIdx));
++      } else {
++        m_freeBlocks[bestIdx].offset += slotSize;
++        m_freeBlocks[bestIdx].size -= slotSize;
++      }
++    } else {
++      if (m_fileEnd + slotSize > MaxSwapBytes || !hasDiskSpaceLocked(slotSize))
++        return InvalidOffset;
++      allocOffset = m_fileEnd;
++      m_fileEnd += slotSize;
++      grewFile = true;
++    }
++
++    uint64_t done = 0u;
++    const auto* src = static_cast<const uint8_t*>(data);
++#ifdef _WIN32
++    while (done < size) {
++      uint64_t pos = allocOffset + done;
++      OVERLAPPED ov = {};
++      ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
++      ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
++      DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size - done, 16ull << 20));
++      DWORD written = 0u;
++      if (!WriteFile(reinterpret_cast<HANDLE>(m_handle), src + done, chunk, &written, &ov) || !written) {
++        Logger::warn(str::format("DxvkHostSwapFile: WriteFile failed err=", GetLastError()));
++        releaseBlockLocked(allocOffset, slotSize);
++        if (grewFile && m_fileEnd > MaxSwapBytes)
++          m_disabled = true;
++        return InvalidOffset;
++      }
++      done += written;
++    }
++#else
++    while (done < size) {
++      ssize_t written = ::pwrite(m_fd, src + done, size_t(size - done), off_t(allocOffset + done));
++      if (written <= 0) {
++        releaseBlockLocked(allocOffset, slotSize);
++        return InvalidOffset;
++      }
++      done += uint64_t(written);
++    }
++#endif
++
++    m_liveBytes.fetch_add(size, std::memory_order_relaxed);
++    return allocOffset;
++  }
++
++
++  bool DxvkHostSwapFile::read(uint64_t offset, uint64_t size, void* dst) {
++    if (offset == InvalidOffset || !dst || !size)
++      return false;
++
++    std::lock_guard lock(m_mutex);
++    uint64_t done = 0u;
++    auto* out = static_cast<uint8_t*>(dst);
++#ifdef _WIN32
++    if (!m_handle)
++      return false;
++    while (done < size) {
++      uint64_t pos = offset + done;
++      OVERLAPPED ov = {};
++      ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
++      ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
++      DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size - done, 16ull << 20));
++      DWORD nread = 0u;
++      if (!ReadFile(reinterpret_cast<HANDLE>(m_handle), out + done, chunk, &nread, &ov) || !nread) {
++        Logger::warn(str::format("DxvkHostSwapFile: ReadFile failed err=", GetLastError()));
++        return false;
++      }
++      done += nread;
++    }
++#else
++    if (m_fd < 0)
++      return false;
++    while (done < size) {
++      ssize_t nread = ::pread(m_fd, out + done, size_t(size - done), off_t(offset + done));
++      if (nread <= 0)
++        return false;
++      done += uint64_t(nread);
++    }
++#endif
++    return true;
++  }
++
++
++  void DxvkHostSwapFile::free(uint64_t offset, uint64_t size) {
++    if (offset == InvalidOffset || !size)
++      return;
++
++    uint64_t slotSize = align<uint64_t>(size, 4096ull);
++    std::lock_guard lock(m_mutex);
++    m_liveBytes.fetch_sub(size, std::memory_order_relaxed);
++    releaseBlockLocked(offset, slotSize);
++  }
++
++
++  uint64_t DxvkMemoryAllocator::writeHostSwap(const void* data, uint64_t size) {
++    return m_hostSwap.write(data, size);
++  }
++
++
++  bool DxvkMemoryAllocator::readHostSwap(uint64_t offset, uint64_t size, void* dst) {
++    return m_hostSwap.read(offset, size, dst);
++  }
++
++
++  void DxvkMemoryAllocator::freeHostSwap(uint64_t offset, uint64_t size) {
++    m_hostSwap.free(offset, size);
++  }
++
+ }
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index 40e7375..77ab35f 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -18,8 +18,70 @@ namespace dxvk {
+   class DxvkSharedAllocationCache;
+   class DxvkResourceAllocation;
+   class DxvkPagedResource;
++  class DxvkImage;
+   struct DxvkMemoryChunk;
+ 
++  class DxvkHostSwapFile {
++
++  public:
++
++    static constexpr uint64_t InvalidOffset = ~0ull;
++    static constexpr uint64_t MaxSwapBytes  = 24ull << 30;
++    static constexpr uint64_t MinFreeDisk   = 2ull  << 30;
++
++    DxvkHostSwapFile() = default;
++    ~DxvkHostSwapFile();
++
++    DxvkHostSwapFile(const DxvkHostSwapFile&) = delete;
++    DxvkHostSwapFile& operator=(const DxvkHostSwapFile&) = delete;
++
++    uint64_t write(const void* data, uint64_t size);
++    bool     read(uint64_t offset, uint64_t size, void* dst);
++    void     free(uint64_t offset, uint64_t size);
++
++    uint64_t liveBytes() const {
++      return m_liveBytes.load(std::memory_order_relaxed);
++    }
++
++  private:
++
++    struct FreeBlock {
++      uint64_t offset;
++      uint64_t size;
++    };
++
++    dxvk::mutex            m_mutex;
++#ifdef _WIN32
++    void*                  m_handle    = nullptr;
++#else
++    int                    m_fd        = -1;
++#endif
++    uint64_t               m_fileEnd   = 0u;
++    std::vector<FreeBlock> m_freeBlocks;
++    std::atomic<uint64_t>  m_liveBytes = { 0u };
++    bool                   m_disabled  = false;
++
++    bool ensureOpenLocked();
++    bool hasDiskSpaceLocked(uint64_t extraBytes) const;
++    void releaseBlockLocked(uint64_t offset, uint64_t slotSize);
++
++  };
++
++  enum class DxvkHostEvictHeap : uint32_t {
++    Any          = 0u,
++    NonLocalOnly = 1u,
++    LocalOnly    = 2u,
++  };
++
++  struct DxvkHostEvictionCandidate {
++    Rc<DxvkImage> image;
++    uint64_t      lastUseSeq = 0u;
++    uint64_t      lastUseMs  = 0u;
++    VkDeviceSize  size       = 0u;
++    bool          isLocal    = false;
++  };
++
++
+   /**
+    * \brief Memory stats
+    * 
+@@ -30,6 +92,7 @@ namespace dxvk {
+     VkDeviceSize memoryAllocated = 0;
+     VkDeviceSize memoryUsed      = 0;
+     VkDeviceSize memoryBudget    = 0;
++    VkDeviceSize osBudget        = 0;
+   };
+ 
+ 
+@@ -220,6 +283,7 @@ namespace dxvk {
+     uint32_t          index         = 0u;
+     uint32_t          memoryTypes   = 0u;
+     VkDeviceSize      memoryBudget  = 0u;
++    VkDeviceSize      osBudget      = 0u;
+     VkMemoryHeap      properties    = { };
+     bool              enforceBudget = false;
+   };
+@@ -1594,6 +1658,24 @@ namespace dxvk {
+       return m_relocations.poll(count, size);
+     }
+ 
++    void collectHostEvictionCandidates(
++            std::vector<DxvkHostEvictionCandidate>& out,
++            DxvkHostEvictHeap                       heapFilter = DxvkHostEvictHeap::Any);
++
++    uint64_t hostPagedBytes() const {
++      return m_hostPagedBytes.load(std::memory_order_relaxed);
++    }
++    void addHostPagedBytes(uint64_t bytes) {
++      m_hostPagedBytes.fetch_add(bytes, std::memory_order_relaxed);
++    }
++    void subHostPagedBytes(uint64_t bytes) {
++      m_hostPagedBytes.fetch_sub(bytes, std::memory_order_relaxed);
++    }
++
++    uint64_t writeHostSwap(const void* data, uint64_t size);
++    bool     readHostSwap(uint64_t offset, uint64_t size, void* dst);
++    void     freeHostSwap(uint64_t offset, uint64_t size);
++
+   private:
+ 
+     DxvkDevice* m_device;
+@@ -1625,8 +1707,13 @@ namespace dxvk {
+     // bc250 (BD-373): protected by m_mutex
+     DxvkOfferDedicatedStats m_offerDedicated = { };
+ 
++    std::atomic<uint64_t>   m_hostPagedBytes = { 0u };
++    DxvkHostSwapFile        m_hostSwap;
++
+     alignas(CACHE_LINE_SIZE)
+     high_resolution_clock::time_point m_taskDeadline = { };
++    high_resolution_clock::time_point m_budgetDeadline = { };
++    high_resolution_clock::time_point m_oomWaitDeadline = { };
+     std::array<DxvkMemoryStats, VK_MAX_MEMORY_HEAPS> m_adapterHeapStats = { };
+ 
+     alignas(CACHE_LINE_SIZE)
+@@ -1673,6 +1760,8 @@ namespace dxvk {
+ 
+     bool isOutOfMemoryInjected() const;
+ 
++    bool tryWaitForIdleOnOom();
++
+     void freeEmptyChunksForType(
+             DxvkMemoryType&       type,
+             VkDeviceSize          allocationSize,
+@@ -1757,6 +1846,9 @@ namespace dxvk {
+ 
+     void updateMemoryHeapBudgets();
+ 
++    bool canFallbackToSysmem(
++            VkDeviceSize          size);
++
+     void updateMemoryHeapStats(
+             uint32_t              heapIndex);
+ 
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index ffaa597..2bd2d08 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -50,6 +50,7 @@ namespace dxvk {
+       m_finishThread.join();
+ 
+     if (m_inline) {
++      flushWorkerSubmits();
+       while (finishInline(true))
+         continue;
+     }
+@@ -67,6 +68,14 @@ namespace dxvk {
+       entry.timeline = submissionId;
+       entry.submit = std::move(submitInfo);
+ 
++      if (DxvkDevice::isCsWorkerThread()) {
++        std::lock_guard<dxvk::mutex> lock(m_workerMutex);
++        m_workerSubmits.push(std::move(entry));
++        m_workerSubmitCount.fetch_add(1u, std::memory_order_release);
++        return;
++      }
++
++      flushWorkerSubmits();
+       submitInline(std::move(entry));
+       return;
+     }
+@@ -85,12 +94,37 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkSubmissionQueue::flushWorkerSubmits() {
++    if (!m_inline || DxvkDevice::isCsWorkerThread()
++     || m_workerSubmitCount.load(std::memory_order_acquire) == 0u)
++      return;
++
++    while (true) {
++      std::queue<DxvkSubmitEntry> local;
++      { std::lock_guard<dxvk::mutex> lock(m_workerMutex);
++        if (m_workerSubmits.empty()) {
++          m_workerSubmitCount.store(0u, std::memory_order_release);
++          break;
++        }
++        std::swap(local, m_workerSubmits);
++        m_workerSubmitCount.store(0u, std::memory_order_release);
++      }
++
++      while (!local.empty()) {
++        submitInline(std::move(local.front()));
++        local.pop();
++      }
++    }
++  }
++
++
+   void DxvkSubmissionQueue::present(
+           DxvkPresentInfo           presentInfo) {
+     DxvkSubmitEntry entry = { };
+     entry.present = std::move(presentInfo);
+ 
+     if (m_inline) {
++      flushWorkerSubmits();
+       submitInline(std::move(entry));
+       return;
+     }
+@@ -103,17 +137,26 @@ namespace dxvk {
+ 
+ 
+   void DxvkSubmissionQueue::synchronizeSubmission(uint64_t submissionId) {
+-    // Inline submissions complete before submit returns
+-    if (m_inline)
++    // Inline mode submits directly on the DDI thread; flush queued CS-worker
++    // submissions and retire any completed GPU work when throttling is requested.
++    if (m_inline) {
++      if (!DxvkDevice::isCsWorkerThread()) {
++        flushWorkerSubmits();
++        while (finishInline(false))
++          continue;
++      }
+       return;
++    }
+ 
+     m_submitTimeline.wait(submissionId);
+   }
+ 
+ 
+   void DxvkSubmissionQueue::synchronize() {
+-    if (m_inline)
++    if (m_inline) {
++      flushWorkerSubmits();
+       return;
++    }
+ 
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+@@ -125,6 +168,7 @@ namespace dxvk {
+ 
+   void DxvkSubmissionQueue::waitForIdle() {
+     if (m_inline) {
++      flushWorkerSubmits();
+       while (finishInline(true))
+         continue;
+       return;
+@@ -282,6 +326,15 @@ namespace dxvk {
+   }
+ 
+ 
++  uint32_t DxvkSubmissionQueue::pendingInlineSubmissions() {
++    if (!m_inline)
++      return 0u;
++
++    std::lock_guard<dxvk::mutex> lock(m_mutex);
++    return uint32_t(m_finishQueue.size());
++  }
++
++
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
+ 
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index e7a418a..f92ef61 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -138,6 +138,7 @@ namespace dxvk {
+     template<typename Pred>
+     void synchronizeUntil(const Pred& pred) {
+       if (m_inline) {
++        flushWorkerSubmits();
+         while (!pred() && finishInline(true))
+           continue;
+         return;
+@@ -159,6 +160,11 @@ namespace dxvk {
+      */
+     bool finishInline(bool wait);
+ 
++    /**
++     * \brief Returns count of unretired inline submissions
++     */
++    uint32_t pendingInlineSubmissions();
++
+     /**
+      * \brief Waits for all submissions to complete
+      */
+@@ -189,6 +195,25 @@ namespace dxvk {
+      *    Pass -1 to disable timeout-based hang detection.
+      */
+     void setSubmissionTimeout(uint64_t timeout);
++
++    /**
++     * \brief Checks if worker thread has pending submissions
++     */
++    bool hasPendingWorkerSubmits() const {
++      return m_workerSubmitCount.load(std::memory_order_acquire) != 0u;
++    }
++
++    /**
++     * \brief Returns number of worker-queued submissions awaiting flush
++     */
++    uint32_t pendingWorkerSubmits() const {
++      return m_workerSubmitCount.load(std::memory_order_acquire);
++    }
++
++    /**
++     * \brief Executes worker-queued submissions on the DDI thread
++     */
++    void flushWorkerSubmits();
+     
+   private:
+ 
+@@ -215,6 +240,10 @@ namespace dxvk {
+     std::queue<DxvkSubmitEntry> m_submitQueue;
+     std::queue<DxvkSubmitEntry> m_finishQueue;
+ 
++    dxvk::mutex                 m_workerMutex;
++    std::queue<DxvkSubmitEntry> m_workerSubmits;
++    std::atomic<uint32_t>       m_workerSubmitCount = { 0u };
++
+     dxvk::thread                m_submitThread;
+     dxvk::thread                m_finishThread;
+ 
+diff --git a/src/dxvk/dxvk_sparse.cpp b/src/dxvk/dxvk_sparse.cpp
+index 852a67c..d31b060 100644
+--- a/src/dxvk/dxvk_sparse.cpp
++++ b/src/dxvk/dxvk_sparse.cpp
+@@ -9,6 +9,30 @@
+ namespace dxvk {
+ 
+   std::atomic<uint64_t> DxvkPagedResource::s_cookie = { 0u };
++  std::atomic<uint64_t> DxvkPagedResource::s_useSeq = { 1u };
++  std::atomic<uint64_t> DxvkPagedResource::s_useTimeMs = { 0u };
++
++
++  uint64_t DxvkPagedResource::currentClockMs() {
++    auto now = dxvk::high_resolution_clock::now().time_since_epoch();
++    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
++  }
++
++
++  uint64_t DxvkPagedResource::advanceUseSeq() {
++    s_useTimeMs.store(currentClockMs(), std::memory_order_relaxed);
++    return s_useSeq.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
++  }
++
++
++  uint64_t DxvkPagedResource::currentUseTimeMs() {
++    uint64_t t = s_useTimeMs.load(std::memory_order_relaxed);
++    if (likely(t != 0u))
++      return t;
++    t = currentClockMs();
++    s_useTimeMs.store(t, std::memory_order_relaxed);
++    return t;
++  }
+ 
+ 
+   DxvkPagedResource::~DxvkPagedResource() {
+diff --git a/src/dxvk/dxvk_sparse.h b/src/dxvk/dxvk_sparse.h
+index 1dacd92..f4bdadd 100644
+--- a/src/dxvk/dxvk_sparse.h
++++ b/src/dxvk/dxvk_sparse.h
+@@ -626,6 +626,9 @@ namespace dxvk {
+      *    if the resource was already tracked with the same ID.
+      */
+     bool trackId(uint64_t trackingId, DxvkAccess access) {
++      if (access != DxvkAccess::Move)
++        touchUseSeq();
++
+       // Encode write access in the least significant bit
+       uint64_t trackId = (trackingId << 1u) + uint64_t(access >= DxvkAccess::Write);
+ 
+@@ -636,6 +639,27 @@ namespace dxvk {
+       return true;
+     }
+ 
++    uint64_t lastUseSeq() const {
++      return m_lastUseSeq.load(std::memory_order_relaxed);
++    }
++
++    uint64_t lastUseTimeMs() const {
++      return m_lastUseMs.load(std::memory_order_relaxed);
++    }
++
++    void touchUseSeq() {
++      m_lastUseSeq.store(s_useSeq.load(std::memory_order_relaxed), std::memory_order_relaxed);
++      m_lastUseMs.store(currentUseTimeMs(), std::memory_order_relaxed);
++    }
++
++    static uint64_t advanceUseSeq();
++
++    static uint64_t currentUseSeq() {
++      return s_useSeq.load(std::memory_order_relaxed);
++    }
++
++    static uint64_t currentUseTimeMs();
++
+     /**
+      * \brief Checks whether a resource has been tracked
+      *
+@@ -845,6 +869,8 @@ namespace dxvk {
+     std::atomic<uint64_t> m_useCount = { 0u };
+     uint64_t              m_trackId = { 0u };
+     uint64_t              m_cookie = { 0u };
++    std::atomic<uint64_t> m_lastUseSeq = { currentUseSeq() };
++    std::atomic<uint64_t> m_lastUseMs = { currentUseTimeMs() };
+ 
+     std::atomic<DxvkResourceResidency> m_residency = { DxvkResourceResidency::Resident };
+ 
+@@ -852,11 +878,15 @@ namespace dxvk {
+ 
+     void makeResourceResident();
+ 
++    static uint64_t currentClockMs();
++
+     static constexpr uint64_t getIncrement(DxvkAccess access) {
+       return uint64_t(1u) << (uint32_t(access) * 20u);
+     }
+ 
+     static std::atomic<uint64_t> s_cookie;
++    static std::atomic<uint64_t> s_useSeq;
++    static std::atomic<uint64_t> s_useTimeMs;
+ 
+   };
+ 
+-- 
+2.47.3
+

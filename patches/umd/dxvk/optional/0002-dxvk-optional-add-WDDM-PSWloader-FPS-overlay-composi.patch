@@ -1,0 +1,1284 @@
+From db91bfc420df0573c1443f0ec774bcbca549d39c Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:12:13 +0100
+Subject: [PATCH] dxvk(optional): add WDDM PSWloader FPS overlay compositor
+
+---
+ src/d3d11/d3d11_context_imm.cpp | 700 ++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_context_imm.h   |  20 +
+ src/ddi/ddi_device.cpp          | 220 +++++++++-
+ src/ddi/ddi_device.h            |  22 +
+ src/dxvk/hud/psw_hud_spv.h      | 177 ++++++++
+ 5 files changed, 1128 insertions(+), 11 deletions(-)
+ create mode 100644 src/dxvk/hud/psw_hud_spv.h
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 823b823..454e172 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -5,6 +5,7 @@
+ #include "d3d11_texture.h"
+ 
+ #include "../dxvk/hud/dxvk_hud.h"
++#include "../dxvk/hud/psw_hud_spv.h"
+ 
+ #include "../util/util_win32_compat.h"
+ 
+@@ -54,6 +55,7 @@ namespace dxvk {
+     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+     SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+     SynchronizeDevice();
++    DestroyOverlayBitmap();
+   }
+   
+   
+@@ -1107,6 +1109,704 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11ImmediateContext::RenderOverlayBitmap(
++    const Rc<DxvkImageView>&                        DstView,
++          uint32_t                                  Width,
++          uint32_t                                  Height,
++          uint32_t                                  MarginPx,
++          std::shared_ptr<const std::vector<uint8_t>> Pixels) {
++    if (DstView == nullptr)
++      return;
++
++    D3D10DeviceLock lock = LockContext();
++
++    EmitCs([
++      this,
++      cDstView  = DstView,
++      cWidth    = Width,
++      cHeight   = Height,
++      cMarginPx = MarginPx,
++      cPixels   = std::move(Pixels)
++    ] (DxvkContext* ctx) {
++      struct PswOverlayPush {
++        uint32_t dstWidth;
++        uint32_t dstHeight;
++        int32_t  rectX;
++        int32_t  rectY;
++        uint32_t rectWidth;
++        uint32_t rectHeight;
++        uint32_t samplerIndex;
++        uint32_t dstIsSrgb;
++      };
++      static_assert(sizeof(PswOverlayPush) == 32u);
++
++      Rc<DxvkCommandList> cmd = ctx->beginExternalRendering();
++
++      if (cPixels && !cPixels->empty() && cWidth && cHeight
++       && cPixels->size() >= size_t(cWidth) * size_t(cHeight) * 4u) {
++        if (m_overlayImage == nullptr
++         || m_overlayImage->info().extent.width != cWidth
++         || m_overlayImage->info().extent.height != cHeight) {
++          DxvkImageCreateInfo imgInfo = { };
++          imgInfo.type          = VK_IMAGE_TYPE_2D;
++          imgInfo.format        = VK_FORMAT_B8G8R8A8_UNORM;
++          imgInfo.sampleCount   = VK_SAMPLE_COUNT_1_BIT;
++          imgInfo.extent        = { cWidth, cHeight, 1u };
++          imgInfo.numLayers     = 1u;
++          imgInfo.mipLevels     = 1u;
++          imgInfo.usage         = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++          imgInfo.stages        = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++          imgInfo.access        = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
++          imgInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
++          imgInfo.layout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++          imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++          imgInfo.colorSpace    = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++          imgInfo.debugName     = "PSWOverlay";
++
++          m_overlayImage = m_device->createImage(imgInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++
++          DxvkImageViewKey viewInfo = { };
++          viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
++          viewInfo.usage      = VK_IMAGE_USAGE_SAMPLED_BIT;
++          viewInfo.format     = VK_FORMAT_B8G8R8A8_UNORM;
++          viewInfo.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
++          viewInfo.mipIndex   = 0u;
++          viewInfo.mipCount   = 1u;
++          viewInfo.layerIndex = 0u;
++          viewInfo.layerCount = 1u;
++          m_overlayView = m_overlayImage->createView(viewInfo);
++        }
++
++        DxvkBufferCreateInfo bufInfo = { };
++        bufInfo.size   = VkDeviceSize(cWidth) * VkDeviceSize(cHeight) * 4u;
++        bufInfo.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++        bufInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
++        bufInfo.access = VK_ACCESS_TRANSFER_READ_BIT;
++
++        Rc<DxvkBuffer> staging = m_device->createBuffer(bufInfo,
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++
++        if (staging != nullptr && staging->mapPtr(0u) != nullptr) {
++          std::memcpy(staging->mapPtr(0u), cPixels->data(), size_t(bufInfo.size));
++
++          VkImageMemoryBarrier2 upBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
++          upBarrier.srcStageMask        = m_overlayImage->info().stages;
++          upBarrier.srcAccessMask       = m_overlayImage->info().access;
++          upBarrier.dstStageMask        = VK_PIPELINE_STAGE_TRANSFER_BIT;
++          upBarrier.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
++          upBarrier.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
++          upBarrier.newLayout           = m_overlayImage->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++          upBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++          upBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++          upBarrier.image               = m_overlayImage->handle();
++          upBarrier.subresourceRange    = m_overlayImage->getAvailableSubresources();
++
++          VkDependencyInfo upDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++          upDep.imageMemoryBarrierCount = 1u;
++          upDep.pImageMemoryBarriers    = &upBarrier;
++          cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &upDep);
++
++          DxvkResourceBufferInfo slice = staging->getSliceInfo();
++          VkBufferImageCopy2 copyRegion = { VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 };
++          copyRegion.bufferOffset                = slice.offset;
++          copyRegion.imageExtent                 = m_overlayImage->info().extent;
++          copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++          copyRegion.imageSubresource.layerCount = 1u;
++
++          VkCopyBufferToImageInfo2 copyInfo = { VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2 };
++          copyInfo.srcBuffer      = slice.buffer;
++          copyInfo.dstImage       = m_overlayImage->handle();
++          copyInfo.dstImageLayout = upBarrier.newLayout;
++          copyInfo.regionCount    = 1u;
++          copyInfo.pRegions       = &copyRegion;
++          cmd->cmdCopyBufferToImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
++
++          upBarrier.srcStageMask  = VK_PIPELINE_STAGE_TRANSFER_BIT;
++          upBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++          upBarrier.dstStageMask  = m_overlayImage->info().stages;
++          upBarrier.dstAccessMask = m_overlayImage->info().access;
++          upBarrier.oldLayout     = upBarrier.newLayout;
++          upBarrier.newLayout     = m_overlayImage->info().layout;
++          cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &upDep);
++
++          m_overlayImage->trackLayout(upBarrier.subresourceRange, m_overlayImage->info().layout);
++          cmd->track(staging, DxvkAccess::Read);
++          cmd->track(m_overlayImage, DxvkAccess::Write);
++        }
++      }
++
++      if (m_overlayImage == nullptr || m_overlayView == nullptr)
++        return;
++
++      Rc<DxvkImage> dstImage = cDstView->image();
++      VkImageSubresourceRange dstRange = cDstView->imageSubresources();
++      VkImageLayout layout = dstImage->queryLayout(dstRange);
++
++      if (layout == VK_IMAGE_LAYOUT_MAX_ENUM || layout == VK_IMAGE_LAYOUT_UNDEFINED
++       || layout == VK_IMAGE_LAYOUT_PREINITIALIZED)
++        return;
++
++      if (m_overlayLayout == nullptr) {
++        static const DxvkDescriptorSetLayoutBinding binding = {
++          VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_FRAGMENT_BIT
++        };
++        m_overlayLayout = m_device->createBuiltInPipelineLayout(
++          DxvkPipelineLayoutFlag::UsesSamplerHeap,
++          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++          sizeof(PswOverlayPush), 1u, &binding);
++      }
++
++      if (m_overlaySamplerNearest == nullptr) {
++        DxvkSamplerKey key = { };
++        key.setFilter(VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++        key.setAddressModes(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++        key.setUsePixelCoordinates(false);
++        m_overlaySamplerNearest = m_device->createSampler(key);
++
++        key.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++        m_overlaySamplerLinear = m_device->createSampler(key);
++      }
++
++      VkFormat dstFormat = cDstView->info().format;
++      VkPipeline pipeline = VK_NULL_HANDLE;
++      auto it = m_overlayPipelines.find(dstFormat);
++      if (it != m_overlayPipelines.end()) {
++        pipeline = it->second;
++      } else {
++        VkPipelineColorBlendAttachmentState cbAttachment = { };
++        cbAttachment.blendEnable         = VK_TRUE;
++        cbAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
++        cbAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
++        cbAttachment.colorBlendOp        = VK_BLEND_OP_ADD;
++        cbAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
++        cbAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
++        cbAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;
++        cbAttachment.colorWriteMask      =
++          VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
++          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
++
++        util::DxvkBuiltInGraphicsState state = { };
++        state.vs              = util::DxvkBuiltInShaderStage(kPswHudVertSpv, nullptr);
++        state.fs              = util::DxvkBuiltInShaderStage(kPswHudFragSpv, nullptr);
++        state.colorFormats[0] = dstFormat;
++        state.cbAttachment    = &cbAttachment;
++
++        pipeline = m_device->createBuiltInGraphicsPipeline(m_overlayLayout, state);
++        m_overlayPipelines.emplace(dstFormat, pipeline);
++      }
++
++      if (!pipeline)
++        return;
++
++      VkExtent3D dstExtent = cDstView->mipLevelExtent(0u);
++      VkExtent3D srcExtent = m_overlayImage->info().extent;
++      if (!dstExtent.width || !dstExtent.height || !srcExtent.width || !srcExtent.height)
++        return;
++
++      uint32_t drawW = srcExtent.width;
++      uint32_t drawH = srcExtent.height;
++      int32_t margin = int32_t(cMarginPx);
++
++      uint32_t maxW = dstExtent.width > uint32_t(margin * 2 + 16)
++        ? dstExtent.width - uint32_t(margin * 2) : dstExtent.width;
++      uint32_t maxH = std::max<uint32_t>(16u, (dstExtent.height * 45u) / 100u);
++
++      if (drawW > maxW || drawH > maxH) {
++        double sx = double(maxW) / double(drawW);
++        double sy = double(maxH) / double(drawH);
++        double s  = std::min(sx, sy);
++        drawW = std::max<uint32_t>(1u, uint32_t(double(drawW) * s));
++        drawH = std::max<uint32_t>(1u, uint32_t(double(drawH) * s));
++      }
++
++      int32_t posX = std::max<int32_t>(0, int32_t(dstExtent.width) - int32_t(drawW) - margin);
++      int32_t posY = std::max<int32_t>(0, margin);
++
++      VkImageLayout renderLayout = cDstView->getLayout();
++
++      VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
++      barrier.srcStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++      barrier.srcAccessMask       = VK_ACCESS_2_MEMORY_WRITE_BIT;
++      barrier.dstStageMask        = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
++      barrier.dstAccessMask       = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
++      barrier.oldLayout           = layout;
++      barrier.newLayout           = renderLayout;
++      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      barrier.image               = dstImage->handle();
++      barrier.subresourceRange    = dstRange;
++
++      VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++      depInfo.imageMemoryBarrierCount = 1u;
++      depInfo.pImageMemoryBarriers    = &barrier;
++      cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
++
++      VkRenderingAttachmentInfo attachmentInfo = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++      attachmentInfo.imageView   = cDstView->handle();
++      attachmentInfo.imageLayout = renderLayout;
++      attachmentInfo.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
++      attachmentInfo.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
++
++      VkRenderingInfo renderInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
++      renderInfo.renderArea.offset    = { 0, 0 };
++      renderInfo.renderArea.extent    = { dstExtent.width, dstExtent.height };
++      renderInfo.layerCount           = 1u;
++      renderInfo.colorAttachmentCount = 1u;
++      renderInfo.pColorAttachments    = &attachmentInfo;
++
++      cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderInfo);
++
++      VkViewport viewport = { 0.0f, 0.0f, float(dstExtent.width), float(dstExtent.height), 0.0f, 1.0f };
++      VkRect2D   scissor  = { { 0, 0 }, { dstExtent.width, dstExtent.height } };
++      cmd->cmdSetViewport(1u, &viewport);
++      cmd->cmdSetScissor(1u, &scissor);
++
++      DxvkDescriptorWrite imageDesc = { };
++      imageDesc.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++      imageDesc.descriptor     = m_overlayView->getDescriptor();
++
++      const auto& sampler = (drawW == srcExtent.width && drawH == srcExtent.height)
++        ? m_overlaySamplerNearest : m_overlaySamplerLinear;
++
++      PswOverlayPush push = { };
++      push.dstWidth     = dstExtent.width;
++      push.dstHeight    = dstExtent.height;
++      push.rectX        = posX;
++      push.rectY        = posY;
++      push.rectWidth    = drawW;
++      push.rectHeight   = drawH;
++      push.samplerIndex = sampler->getDescriptor().samplerIndex;
++      push.dstIsSrgb    = lookupFormatInfo(dstFormat)->flags.test(DxvkFormatFlag::ColorSpaceSrgb) ? 1u : 0u;
++
++      cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++      cmd->bindResources(DxvkCmdBuffer::ExecBuffer, m_overlayLayout, 1u, &imageDesc, sizeof(push), &push);
++      cmd->cmdDraw(6u, 1u, 0u, 0u);
++      cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
++
++      barrier.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
++      barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
++      barrier.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++      barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++      barrier.oldLayout     = renderLayout;
++      barrier.newLayout     = layout;
++      cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
++
++      cmd->track(dstImage, DxvkAccess::Write);
++      cmd->track(m_overlayImage, DxvkAccess::Read);
++    });
++  }
++
++
++  void D3D11ImmediateContext::DestroyOverlayBitmap() {
++    if (this_thread::isInModuleDetachment())
++      return;
++
++    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    SynchronizeDevice();
++
++    if (m_device != nullptr) {
++      auto vk = m_device->vkd();
++      for (const auto& entry : m_overlayPipelines) {
++        if (entry.second)
++          vk->vkDestroyPipeline(vk->device(), entry.second, nullptr);
++      }
++    }
++
++    m_overlayPipelines.clear();
++    m_overlayLayout = nullptr;
++    m_overlaySamplerNearest = nullptr;
++    m_overlaySamplerLinear = nullptr;
++    m_overlayView = nullptr;
++    m_overlayImage = nullptr;
++  }
++
++
++  bool D3D11ImmediateContext::WaitForResource(
++    const DxvkPagedResource&                Resource,
++          uint64_t                          SequenceNumber,
++          D3D11_MAP                         MapType,
++          UINT                              MapFlags) {
++    // Determine access type to wait for based on map mode
++    DxvkAccess access = MapType == D3D11_MAP_READ
++      ? DxvkAccess::Write
++      : DxvkAccess::Read;
++    
++    // Wait for any CS chunk using the resource to execute, since
++    // otherwise we cannot accurately determine if the resource is
++    // actually being used by the GPU right now.
++    if (!Resource.isInUse(access)) {
++      SynchronizeCsThread(SequenceNumber);
++
++      if (!Resource.isInUse(access))
++        return true;
++    }
++
++    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture))) {
++      m_flushReason = str::format("Map ", Resource.getDebugName(), " (MAP",
++        MapType != D3D11_MAP_WRITE ? "_READ" : "",
++        MapType != D3D11_MAP_READ ? "_WRITE" : "", ")");
++    }
++
++    if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) {
++      // We don't have to wait, but misbehaving games may
++      // still try to spin on `Map` until the resource is
++      // idle, so we should flush pending commands
++      ConsiderFlush(GpuFlushType::ImplicitSynchronization);
++      return false;
++    } else {
++      // Make sure pending commands using the resource get
++      // executed on the the GPU if we have to wait for it
++      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
++      SynchronizeCsThread(SequenceNumber);
++
++      m_device->waitForResource(Resource, access);
++      return true;
++    }
++  }
++
++
++  void D3D11ImmediateContext::InjectCsChunk(
++          DxvkCsQueue                 Queue,
++          DxvkCsChunkRef&&            Chunk,
++          bool                        Synchronize) {
++    // Do not update the sequence number when emitting a chunk
++    // from an external source since that would break tracking
++    m_csThread.injectChunk(Queue, std::move(Chunk), Synchronize);
++  }
++
++
++  void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
++    // Flush init commands so that the CS thread
++    // can processe them before the first use.
++    m_parent->FlushInitCommands();
++
++    m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
++  }
++
++
++  void D3D11ImmediateContext::TrackTextureSequenceNumber(
++          D3D11CommonTexture*         pResource,
++          UINT                        Subresource) {
++    uint64_t sequenceNumber = GetCurrentSequenceNumber();
++    pResource->TrackSequenceNumber(Subresource, sequenceNumber);
++
++    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
++  }
++
++
++  void D3D11ImmediateContext::TrackBufferSequenceNumber(
++          D3D11Buffer*                pResource) {
++    uint64_t sequenceNumber = GetCurrentSequenceNumber();
++    pResource->TrackSequenceNumber(sequenceNumber);
++
++    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
++  }
++
++
++  uint64_t D3D11ImmediateContext::GetCurrentSequenceNumber() {
++    // We do not flush empty chunks, so if we are tracking a resource
++    // immediately after a flush, we need to use the sequence number
++    // of the previously submitted chunk to prevent deadlocks.
++    return m_csChunk->empty() ? m_csSeqNum : m_csSeqNum + 1;
++  }
++
++
++  uint64_t D3D11ImmediateContext::GetPendingCsChunks() {
++    return GetCurrentSequenceNumber() - m_flushSeqNum;
++  }
++
++
++  void D3D11ImmediateContext::ApplyDirtyNullBindings() {
++    // At the end of a submission, set all bindings that have not been applied yet
++    // to null on the DXVK context. This way, we avoid keeping resources alive that
++    // are bound to the DXVK context but not to the immediate context.
++    //
++    // Note: This requires that all methods that may modify dirty bindings on the
++    // DXVK context also reset the corresponding dirty bits *before* performing the
++    // bind operation, or otherwise an implicit flush can potentially override them.
++    auto& dirtyState = m_state.lazy.bindingsDirty;
++
++    EmitCs<false>([
++      cDirtyState = dirtyState
++    ] (DxvkContext* ctx) {
++      for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++) {
++        auto dxStage = D3D11ShaderType(i);
++        auto vkStage = GetShaderStage(dxStage);
++
++        // Unbind all dirty constant buffers
++        auto cbvSlot = D3D11ShaderResourceMapping::computeCbvBinding(dxStage, 0);
++
++        for (uint32_t index : bit::BitMask(cDirtyState[dxStage].cbvMask))
++          ctx->bindUniformBuffer(vkStage, cbvSlot + index, DxvkBufferSlice());
++
++        // Unbind all dirty samplers
++        auto samplerSlot = D3D11ShaderResourceMapping::computeSamplerBinding(dxStage, 0);
++
++        for (uint32_t index : bit::BitMask(cDirtyState[dxStage].samplerMask))
++          ctx->bindResourceSampler(vkStage, samplerSlot + index, nullptr);
++
++        // Unbind all dirty shader resource views
++        auto srvSlot = D3D11ShaderResourceMapping::computeSrvBinding(dxStage, 0);
++
++        for (uint32_t m = 0; m < cDirtyState[dxStage].srvMask.size(); m++) {
++          for (uint32_t index : bit::BitMask(cDirtyState[dxStage].srvMask[m]))
++            ctx->bindResourceImageView(vkStage, srvSlot + index + m * 64u, nullptr);
++        }
++
++        // Unbind all dirty unordered access views
++        VkShaderStageFlags uavStages = 0u;
++
++        if (dxStage == D3D11ShaderType::eCompute)
++          uavStages = VK_SHADER_STAGE_COMPUTE_BIT;
++        else if (dxStage == D3D11ShaderType::ePixel)
++          uavStages = VK_SHADER_STAGE_ALL_GRAPHICS;
++
++        if (uavStages) {
++          auto uavSlot = D3D11ShaderResourceMapping::computeUavBinding(dxStage, 0);
++          auto ctrSlot = D3D11ShaderResourceMapping::computeUavCounterBinding(dxStage, 0);
++
++          for (uint32_t index : bit::BitMask(cDirtyState[dxStage].uavMask)) {
++            ctx->bindResourceImageView(vkStage, uavSlot + index, nullptr);
++            ctx->bindResourceBufferView(vkStage, ctrSlot + index, nullptr);
++          }
++        }
++      }
++    });
++
++    // Since we set the DXVK context bindings to null, any bindings that are null
++    // on the D3D context are no longer dirty, so we can clear the respective bits.
++    for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++) {
++      auto stage = D3D11ShaderType(i);
++
++      for (uint32_t index : bit::BitMask(dirtyState[stage].cbvMask)) {
++        if (!m_state.cbv[stage].buffers[index].buffer.ptr())
++          dirtyState[stage].cbvMask &= ~(1u << index);
++      }
++
++      for (uint32_t index : bit::BitMask(dirtyState[stage].samplerMask)) {
++        if (!m_state.samplers[stage].samplers[index])
++          dirtyState[stage].samplerMask &= ~(1u << index);
++      }
++
++      for (uint32_t m = 0; m < dirtyState[stage].srvMask.size(); m++) {
++        for (uint32_t index : bit::BitMask(dirtyState[stage].srvMask[m])) {
++          if (!m_state.srv[stage].views[index + m * 64u].ptr())
++            dirtyState[stage].srvMask[m] &= ~(uint64_t(1u) << index);
++        }
++      }
++
++      if (stage == D3D11ShaderType::eCompute || stage == D3D11ShaderType::ePixel) {
++        auto& uavs = stage == D3D11ShaderType::eCompute ? m_state.uav.views : m_state.om.uavs;
++
++        for (uint32_t index : bit::BitMask(dirtyState[stage].uavMask)) {
++          if (!uavs[index].ptr())
++            dirtyState[stage].uavMask &= ~(uint64_t(1u) << index);
++        }
++      }
++
++      if (dirtyState[stage].empty())
++        m_state.lazy.shadersDirty.clr(stage);
++    }
++  }
++
++
++  void D3D11ImmediateContext::ConsiderFlush(
++          GpuFlushType                FlushType) {
++    // In stress test mode, behave as if this would always flush
++    if (DebugLazyBinding == Tristate::True)
++      ApplyDirtyNullBindings();
++
++    // A synchronization request comes from a poll that the application may repeat
++    // without submitting anything else (GetData, Map with DO_NOT_WAIT). In inline
++    // mode nothing else retires completed submissions then, and the submission
++    // fence below would keep the GPU busy forever: the heuristic would never flush
++    // the commands the application waits for (BD-214).
++    if (FlushType == GpuFlushType::ImplicitSynchronization)
++      m_device->retireCompletedSubmissions();
++
++    uint64_t chunkId = GetCurrentSequenceNumber();
++    uint64_t submissionId = m_submissionFence->value();
++
++    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost))
++      ExecuteFlush(FlushType, nullptr, false);
++  }
++
++
++  void D3D11ImmediateContext::ExecuteFlush(
++          GpuFlushType                FlushType,
++          HANDLE                      hEvent,
++          BOOL                        Synchronize) {
++    // Exit early if there's nothing to do
++    if (!GetPendingCsChunks() && !hEvent) {
++      if ((FlushType == GpuFlushType::ExplicitFlush || Synchronize) && m_device->useCsWorkerThread()) {
++        m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++        m_device->flushPendingWorkerSubmits();
++      }
++      if (Synchronize)
++        m_device->waitForSubmission(m_submissionId);
++      return;
++    }
++
++    m_hasPendingUnresolvedPass = false;
++
++    // Drain any CS-worker submissions accumulated before queuing another flush
++    if (m_device->useCsWorkerThread() && m_device->getPendingWorkerSubmits() > 0)
++      m_device->retireCompletedSubmissions();
++
++    // Throttle submissions to avoid queueing up too many command
++    // buffers in case the app never presents
++    if (m_submissionId >= MaxNumQueuedCommandBuffers) {
++      m_device->waitForSubmission(m_submissionId - MaxNumQueuedCommandBuffers);
++
++      if (m_device->useCsWorkerThread()
++       && m_submissionFence->value() + MaxNumQueuedCommandBuffers <= m_submissionId) {
++        m_device->retireCompletedSubmissions();
++        if (m_submissionFence->value() + MaxNumQueuedCommandBuffers <= m_submissionId) {
++          m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++          m_device->drainQueuedInlineSubmissions(MaxNumQueuedCommandBuffers - 1);
++        }
++      }
++    }
++
++    // Unbind unused resources
++    ApplyDirtyNullBindings();
++
++    // Signal the submission fence and flush the command list
++    uint64_t submissionId = ++m_submissionId;
++    m_flushCount.store(submissionId, std::memory_order_release);
++
++    if (hEvent) {
++      m_submissionFence->setCallback(submissionId, [hEvent] {
++        SetEvent(hEvent);
++      });
++    }
++
++    EmitCs<false>([
++      cSubmissionFence  = m_submissionFence,
++      cSubmissionId     = submissionId,
++      cStagingFence     = m_stagingBufferFence,
++      cStagingMemory    = GetStagingMemoryStatistics().allocatedTotal,
++      cFlushReason      = std::exchange(m_flushReason, std::string())
++    ] (DxvkContext* ctx) {
++      auto debugLabel = vk::makeLabel(0xff5959, cFlushReason.c_str());
++
++      ctx->signal(cSubmissionFence, cSubmissionId);
++      ctx->signal(cStagingFence, cStagingMemory);
++      ctx->flushCommandList(&debugLabel, cSubmissionId);
++    });
++
++    FlushCsChunk();
++
++    // Notify flush tracker about the flush
++    m_flushSeqNum = m_csSeqNum;
++    m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
++
++    // Flush tracker & worker submits when an explicit flush/present or sync runs
++    if (FlushType == GpuFlushType::ExplicitFlush || Synchronize) {
++      if (m_device->useCsWorkerThread()) {
++        m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++        m_device->flushPendingWorkerSubmits();
++      }
++    }
++
++    // If necessary, block calling thread until the
++    // Vulkan queue submission is performed.
++    if (Synchronize)
++      m_device->waitForSubmission(submissionId);
++
++    // Free local staging buffer so that we don't
++    // end up with a persistent allocation
++    ResetStagingBuffer();
++
++    // Reset counter for discarded memory in flight
++    m_discardMemoryOnFlush = m_discardMemoryCounter;
++
++    // Reset GPU execution cost estimate
++    m_estimatedCost = 0u;
++
++    // Notify the device that the context has been flushed,
++    // this resets some resource initialization heuristics.
++    m_parent->NotifyContextFlush();
++  }
++
++
++  void D3D11ImmediateContext::ThrottleAllocation() {
++    DxvkStagingBufferStats stats = GetStagingMemoryStatistics();
++
++    VkDeviceSize stagingMemoryInFlight = stats.allocatedTotal - m_stagingBufferFence->value();
++
++    if (stagingMemoryInFlight > stats.allocatedSinceLastReset + D3D11Initializer::MaxMemoryInFlight) {
++      // Stall calling thread to avoid situation where we keep growing the staging
++      // buffer indefinitely, but ignore the newly allocated amount so that we don't
++      // wait for the GPU to go fully idle in case of a large allocation.
++      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
++
++      m_device->waitForFence(*m_stagingBufferFence, stats.allocatedTotal -
++        stats.allocatedSinceLastReset - D3D11Initializer::MaxMemoryInFlight);
++    } else if (stats.allocatedSinceLastReset >= D3D11Initializer::MaxMemoryPerSubmission) {
++      // Flush somewhat aggressively if there's a lot of memory in flight
++      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
++    }
++  }
++
++
++  void D3D11ImmediateContext::ThrottleDiscard(
++          VkDeviceSize                Size) {
++    m_discardMemoryCounter += Size;
++
++    if (m_discardMemoryCounter - m_discardMemoryOnFlush >= D3D11Initializer::MaxMemoryPerSubmission)
++      ThrottleAllocation();
++  }
++
++
++  void D3D11ImmediateContext::NotifyRenderPassBoundary(bool IsMultisampled) {
++    // Doing this makes it less likely to flush during render passes
++    ConsiderFlush(GpuFlushType::ImplicitWeakHint);
++
++    if (m_device->perfHints().preferRenderPassOps) {
++      // Make sure that explicit flushes get ignored until the next resolve
++      m_hasPendingUnresolvedPass = m_hasPendingUnresolvedPass || IsMultisampled;
++
++      // On tilers, we want to avoid submitting during a render pass or a sequence
++      // of render passes as much as possible, but if a submission request has been
++      // rejected before, we should do it now in order to avoid read-back delays.
++      GpuFlushType pending = m_flushTracker.getPendingType();
++
++      if (pending != GpuFlushType::None)
++        ExecuteFlush(pending, nullptr, false);
++    }
++  }
++
++
++  void D3D11ImmediateContext::NotifyResolve() {
++    m_hasPendingUnresolvedPass = false;
++  }
++
++
++  void D3D11ImmediateContext::RequestFlush(
++          D3D11_CONTEXT_TYPE          ContextType,
++          HANDLE                      hEvent) {
++    D3D10DeviceLock lock = LockContext();
++
++    // If we're in tiler mode and a render pass hasn't been resolved yet,
++    // ignore explicit flushes. This is a very dirty heuristic to work
++    // around some Unity Engine performance issues.
++    if (!m_parent->Is11on12Device() && !hEvent
++     && (m_hasPendingUnresolvedPass || m_parent->GetOptions()->ignoreExplicitFlush))
++      return;
++
++    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
++      m_flushReason = hEvent ? "Explicit Flush (with event)" : "Explicit Flush";
++
++    if (m_parent->HasPendingInitCommands() && !GetPendingCsChunks())
++      m_parent->SubmitInitCommands();
++
++    ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, m_parent->Is11on12Device());
++    m_device->retireCompletedSubmissions();
++  }
++
++
+   void D3D11ImmediateContext::ForceFlushForMemoryPressure() {
+     if (m_parent->HasPendingInitCommands())
+       m_parent->SubmitInitCommands();
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index d0d94c3..1ac6d93 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -8,6 +8,10 @@
+ #include "d3d11_state_object.h"
+ #include "d3d11_video.h"
+ 
++#include <memory>
++#include <unordered_map>
++#include <vector>
++
+ namespace dxvk {
+ 
+   class D3D11Buffer;
+@@ -214,6 +218,15 @@ namespace dxvk {
+       const Rc<hud::Hud>&               Hud,
+       const Rc<DxvkImageView>&          DstView);
+ 
++    void RenderOverlayBitmap(
++      const Rc<DxvkImageView>&          DstView,
++            uint32_t                    Width,
++            uint32_t                    Height,
++            uint32_t                    MarginPx,
++            std::shared_ptr<const std::vector<uint8_t>> Pixels);
++
++    void DestroyOverlayBitmap();
++
+     bool HasPendingCommands() {
+       D3D10DeviceLock lock = LockContext();
+       return GetPendingCsChunks() != 0u;
+@@ -341,6 +354,13 @@ namespace dxvk {
+             D3D11Device*    pParent,
+       const Rc<DxvkDevice>& Device);
+ 
++    const DxvkPipelineLayout*                 m_overlayLayout = nullptr;
++    std::unordered_map<VkFormat, VkPipeline>  m_overlayPipelines;
++    Rc<DxvkSampler>                           m_overlaySamplerNearest;
++    Rc<DxvkSampler>                           m_overlaySamplerLinear;
++    Rc<DxvkImage>                             m_overlayImage;
++    Rc<DxvkImageView>                         m_overlayView;
++
+   };
+   
+ }
+diff --git a/src/ddi/ddi_device.cpp b/src/ddi/ddi_device.cpp
+index 8fa910b..1afdca8 100644
+--- a/src/ddi/ddi_device.cpp
++++ b/src/ddi/ddi_device.cpp
+@@ -6,6 +6,9 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstddef>
++#include <cstring>
++#include <cwchar>
+ 
+ namespace dxvk::ddi {
+ 
+@@ -118,6 +121,14 @@ namespace dxvk::ddi {
+       m_hud = nullptr;
+     }
+ 
++    if (m_pswOverlayFrames > 0u)
++      Logger::info(str::format("amdgpu_wddm_dxvk: PSWOverlay composited into ", m_pswOverlayFrames, " presented surfaces"));
++
++    ClosePswOverlayShm();
++
++    if (m_context != nullptr)
++      m_context->DestroyOverlayBitmap();
++
+     LogShaderStats();
+     LogMemoryStats();
+ 
+@@ -777,40 +788,44 @@ namespace dxvk::ddi {
+     if (m_hud != nullptr && pSource)
+       RenderHud(pSource, Subresource);
+ 
++    if (pSource)
++      RenderPswOverlay(pSource, Subresource);
++
+     SubmitFrame();
+     return CheckDeviceStatus();
+   }
+ 
+ 
+-  void Bc250DxvkDevice::RenderHud(
++  Rc<DxvkImageView> Bc250DxvkDevice::GetPresentColorAttachmentView(
+           ID3D11Resource*                   pSource,
+-          UINT                              Subresource) {
++          UINT                              Subresource) const {
++    if (!pSource)
++      return nullptr;
++
+     D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+     pSource->GetType(&dimension);
+ 
+     if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+-      return;
++      return nullptr;
+ 
+     D3D11CommonTexture* texture = GetCommonTexture(pSource);
+ 
+     if (!texture || texture->GetMapMode() != D3D11_COMMON_TEXTURE_MAP_MODE_NONE
+      || Subresource >= texture->CountSubresources())
+-      return;
++      return nullptr;
+ 
+     Rc<DxvkImage> image = texture->GetImage();
+ 
+-    // The HUD draws as a color attachment: an image without that usage, multisampled or of a format that
+-    // cannot be one presents without it
+     if (!(image->info().usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+      || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT)
+-      return;
++      return nullptr;
+ 
+     DxvkFormatFeatures features = m_dxvkDevice->getFormatFeatures(image->info().format);
+     VkFormatFeatureFlags2 tilingFeatures = image->info().tiling == VK_IMAGE_TILING_OPTIMAL
+       ? features.optimal : features.linear;
+ 
+     if (!(tilingFeatures & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT))
+-      return;
++      return nullptr;
+ 
+     VkImageSubresource subresource = texture->GetSubresourceFromIndex(VK_IMAGE_ASPECT_COLOR_BIT, Subresource);
+ 
+@@ -824,12 +839,195 @@ namespace dxvk::ddi {
+     key.layerIndex = subresource.arrayLayer;
+     key.layerCount = 1u;
+ 
+-    m_context->RenderHud(m_hud, image->createView(key));
++    return image->createView(key);
++  }
++
++
++  void Bc250DxvkDevice::RenderHud(
++          ID3D11Resource*                   pSource,
++          UINT                              Subresource) {
++    Rc<DxvkImageView> view = GetPresentColorAttachmentView(pSource, Subresource);
++    if (view == nullptr)
++      return;
++
++    m_context->RenderHud(m_hud, view);
+ 
+     if (!m_hudFrames++) {
+-      VkExtent3D extent = image->mipLevelExtent(subresource.mipLevel);
++      VkExtent3D extent = view->mipLevelExtent(0u);
+       Logger::info(str::format("amdgpu_wddm_dxvk: HUD drawn into the first presented surface ",
+-        extent.width, "x", extent.height, " format ", image->info().format));
++        extent.width, "x", extent.height, " format ", view->info().format));
++    }
++  }
++
++
++  namespace {
++    constexpr uint32_t kPswHudMagic   = 0x48575350u; // 'PSWH'
++    constexpr uint32_t kPswHudVersion = 1u;
++    constexpr uint32_t kPswHudMaxW    = 672u;
++    constexpr uint32_t kPswHudMaxH    = 576u;
++
++    struct PswHudShm {
++      volatile uint32_t magic;
++      volatile uint32_t version;
++      volatile LONG seq;
++      volatile LONG visible;
++      volatile DWORD targetPid;
++      volatile uint32_t width;
++      volatile uint32_t height;
++      volatile uint32_t marginPx;
++      volatile ULONGLONG updatedMs;
++      volatile DWORD umdActivePid;
++      volatile ULONGLONG umdActiveMs;
++      uint8_t pixels[kPswHudMaxW * kPswHudMaxH * 4u];
++    };
++    static_assert(offsetof(PswHudShm, updatedMs)   == 32u);
++    static_assert(offsetof(PswHudShm, umdActiveMs) == 48u);
++    static_assert(offsetof(PswHudShm, pixels)      == 56u);
++
++    bool IsShellProcessForOverlay() {
++      wchar_t path[MAX_PATH] = { };
++      DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
++      if (len == 0u || len >= MAX_PATH)
++        return false;
++
++      const wchar_t* slash = std::wcsrchr(path, L'\\');
++      const wchar_t* name  = slash ? (slash + 1) : path;
++
++      static constexpr const wchar_t* kSkip[] = {
++        L"dwm.exe", L"explorer.exe", L"PSWOverlay.exe", L"PSWDashboard.exe",
++        L"ShellHost.exe", L"SearchHost.exe", L"StartMenuExperienceHost.exe",
++        L"ApplicationFrameHost.exe", L"TextInputHost.exe", L"LockApp.exe"
++      };
++      for (const wchar_t* s : kSkip) {
++        if (_wcsicmp(name, s) == 0)
++          return true;
++      }
++      return false;
++    }
++  }
++
++
++  void Bc250DxvkDevice::ClosePswOverlayShm() {
++    if (m_pswOverlayView) {
++      if (!m_pswOverlayReadOnly) {
++        auto* shm = static_cast<PswHudShm*>(m_pswOverlayView);
++        if (shm->magic == kPswHudMagic && shm->umdActivePid == GetCurrentProcessId())
++          shm->umdActivePid = 0u;
++      }
++      UnmapViewOfFile(m_pswOverlayView);
++      m_pswOverlayView = nullptr;
++    }
++    if (m_pswOverlayMap) {
++      CloseHandle(m_pswOverlayMap);
++      m_pswOverlayMap = nullptr;
++    }
++    m_pswOverlayReadOnly = false;
++  }
++
++
++  void Bc250DxvkDevice::RenderPswOverlay(
++          ID3D11Resource*                   pSource,
++          UINT                              Subresource) {
++    if (!m_pswOverlayInit) {
++      m_pswOverlayInit = true;
++      m_pswOverlaySkip = IsShellProcessForOverlay();
++    }
++    if (m_pswOverlaySkip || m_context == nullptr)
++      return;
++
++    ULONGLONG nowMs = GetTickCount64();
++
++    if (!m_pswOverlayView) {
++      if (m_pswOverlayRetryMs != 0ull && (nowMs - m_pswOverlayRetryMs) < 1000ull)
++        return;
++      m_pswOverlayRetryMs = nowMs;
++
++      HANDLE hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, L"Local\\PSWloaderOverlayHud");
++      bool readOnly = false;
++      if (!hMap) {
++        hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PSWloaderOverlayHud");
++        readOnly = (hMap != nullptr);
++      }
++      if (!hMap)
++        return;
++
++      void* view = MapViewOfFile(hMap, readOnly ? FILE_MAP_READ : (FILE_MAP_READ | FILE_MAP_WRITE),
++        0u, 0u, sizeof(PswHudShm));
++      if (!view) {
++        CloseHandle(hMap);
++        return;
++      }
++
++      m_pswOverlayMap      = hMap;
++      m_pswOverlayView     = view;
++      m_pswOverlayReadOnly = readOnly;
++      m_pswOverlayUploadedOnce = false;
++    }
++
++    auto* shm = static_cast<PswHudShm*>(m_pswOverlayView);
++    if (shm->magic != kPswHudMagic || shm->version != kPswHudVersion)
++      return;
++
++    if (InterlockedCompareExchange(&shm->visible, 0, 0) == 0)
++      return;
++
++    ULONGLONG updatedMs = shm->updatedMs;
++    if (nowMs > updatedMs && (nowMs - updatedMs) > 3500ull)
++      return;
++
++    DWORD pid       = GetCurrentProcessId();
++    DWORD targetPid = shm->targetPid;
++    if (targetPid != 0u && targetPid != pid)
++      return;
++
++    uint32_t w = shm->width;
++    uint32_t h = shm->height;
++    if (!w || !h || w > kPswHudMaxW || h > kPswHudMaxH)
++      return;
++
++    Rc<DxvkImageView> dstView = GetPresentColorAttachmentView(pSource, Subresource);
++    if (dstView == nullptr)
++      return;
++
++    std::shared_ptr<const std::vector<uint8_t>> uploadPixels;
++    LONG curSeq = InterlockedCompareExchange(&shm->seq, 0, 0);
++
++    if (!m_pswOverlayUploadedOnce || curSeq != m_pswOverlaySeq || w != m_pswOverlayW || h != m_pswOverlayH) {
++      for (int attempt = 0; attempt < 2; ++attempt) {
++        LONG s1 = InterlockedCompareExchange(&shm->seq, 0, 0);
++        uint32_t cw = shm->width;
++        uint32_t ch = shm->height;
++        if (!cw || !ch || cw > kPswHudMaxW || ch > kPswHudMaxH)
++          return;
++
++        size_t bytes = size_t(cw) * size_t(ch) * 4u;
++        auto buf = std::make_shared<std::vector<uint8_t>>(bytes);
++        std::memcpy(buf->data(), shm->pixels, bytes);
++        MemoryBarrier();
++        LONG s2 = InterlockedCompareExchange(&shm->seq, 0, 0);
++        if (s1 == s2 || attempt == 1) {
++          m_pswOverlaySeq = s2;
++          m_pswOverlayW   = cw;
++          m_pswOverlayH   = ch;
++          m_pswOverlayUploadedOnce = true;
++          uploadPixels = std::move(buf);
++          break;
++        }
++      }
++    }
++
++    if (!m_pswOverlayReadOnly) {
++      shm->umdActivePid = pid;
++      MemoryBarrier();
++      shm->umdActiveMs  = nowMs;
++    }
++
++    m_context->RenderOverlayBitmap(dstView, m_pswOverlayW, m_pswOverlayH, shm->marginPx, std::move(uploadPixels));
++
++    if (!m_pswOverlayFrames++) {
++      VkExtent3D extent = dstView->mipLevelExtent(0u);
++      Logger::info(str::format("amdgpu_wddm_dxvk: PSWOverlay composited (", m_pswOverlayW, "x", m_pswOverlayH,
++        ") into presented surface ", extent.width, "x", extent.height, " format ", dstView->info().format));
+     }
+   }
+ 
+diff --git a/src/ddi/ddi_device.h b/src/ddi/ddi_device.h
+index 6ca6b35..968d510 100644
+--- a/src/ddi/ddi_device.h
++++ b/src/ddi/ddi_device.h
+@@ -212,6 +212,28 @@ namespace dxvk::ddi {
+             ID3D11Resource*                   pSource,
+             UINT                              Subresource);
+ 
++    Rc<DxvkImageView> GetPresentColorAttachmentView(
++            ID3D11Resource*                   pSource,
++            UINT                              Subresource) const;
++
++    void RenderPswOverlay(
++            ID3D11Resource*                   pSource,
++            UINT                              Subresource);
++
++    void ClosePswOverlayShm();
++
++    HANDLE                      m_pswOverlayMap = nullptr;
++    void*                       m_pswOverlayView = nullptr;
++    bool                        m_pswOverlayReadOnly = false;
++    bool                        m_pswOverlayInit = false;
++    bool                        m_pswOverlaySkip = false;
++    LONG                        m_pswOverlaySeq = 0;
++    bool                        m_pswOverlayUploadedOnce = false;
++    uint32_t                    m_pswOverlayW = 0u;
++    uint32_t                    m_pswOverlayH = 0u;
++    ULONGLONG                   m_pswOverlayRetryMs = 0ull;
++    uint64_t                    m_pswOverlayFrames = 0u;
++
+     // Deferred pipeline work within dxvk.inlinePipelineBudget; nothing if the budget is 0
+     void CompileDeferred(DxvkDeferredScope Scope);
+ 
+diff --git a/src/dxvk/hud/psw_hud_spv.h b/src/dxvk/hud/psw_hud_spv.h
+new file mode 100644
+index 0000000..e840b8a
+--- /dev/null
++++ b/src/dxvk/hud/psw_hud_spv.h
+@@ -0,0 +1,177 @@
++// Generated by glslangValidator for PSWOverlay composite shader
++#pragma once
++#include <cstdint>
++	// 1115.2.0
++	 #pragma once
++const uint32_t kPswHudVertSpv[] = {
++	0x07230203,0x00010000,0x0008000b,0x0000005f,0x00000000,0x00020011,0x00000001,0x0006000b,
++	0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
++	0x0008000f,0x00000000,0x00000004,0x6e69616d,0x00000000,0x0000000b,0x00000055,0x0000005d,
++	0x00030003,0x00000002,0x000001cc,0x00040005,0x00000004,0x6e69616d,0x00000000,0x00030005,
++	0x00000008,0x00786469,0x00060005,0x0000000b,0x565f6c67,0x65747265,0x646e4978,0x00007865,
++	0x00030005,0x00000010,0x00000075,0x00030005,0x00000020,0x00000076,0x00030005,0x0000002d,
++	0x00007675,0x00030005,0x00000031,0x00007870,0x00050005,0x00000034,0x68737550,0x61746144,
++	0x00000000,0x00050006,0x00000034,0x00000000,0x53747364,0x00657a69,0x00050006,0x00000034,
++	0x00000001,0x74636572,0x00736f50,0x00060006,0x00000034,0x00000002,0x74636572,0x657a6953,
++	0x00000000,0x00060006,0x00000034,0x00000003,0x706d6173,0x4972656c,0x00007864,0x00060006,
++	0x00000034,0x00000004,0x49747364,0x67725373,0x00000062,0x00030005,0x00000036,0x00000000,
++	0x00030005,0x00000044,0x0063646e,0x00060005,0x00000053,0x505f6c67,0x65567265,0x78657472,
++	0x00000000,0x00060006,0x00000053,0x00000000,0x505f6c67,0x7469736f,0x006e6f69,0x00070006,
++	0x00000053,0x00000001,0x505f6c67,0x746e696f,0x657a6953,0x00000000,0x00070006,0x00000053,
++	0x00000002,0x435f6c67,0x4470696c,0x61747369,0x0065636e,0x00070006,0x00000053,0x00000003,
++	0x435f6c67,0x446c6c75,0x61747369,0x0065636e,0x00030005,0x00000055,0x00000000,0x00040005,
++	0x0000005d,0x76755f6f,0x00000000,0x00040047,0x0000000b,0x0000000b,0x0000002a,0x00030047,
++	0x00000034,0x00000002,0x00050048,0x00000034,0x00000000,0x00000023,0x00000000,0x00050048,
++	0x00000034,0x00000001,0x00000023,0x00000008,0x00050048,0x00000034,0x00000002,0x00000023,
++	0x00000010,0x00050048,0x00000034,0x00000003,0x00000023,0x00000018,0x00050048,0x00000034,
++	0x00000004,0x00000023,0x0000001c,0x00030047,0x00000053,0x00000002,0x00050048,0x00000053,
++	0x00000000,0x0000000b,0x00000000,0x00050048,0x00000053,0x00000001,0x0000000b,0x00000001,
++	0x00050048,0x00000053,0x00000002,0x0000000b,0x00000003,0x00050048,0x00000053,0x00000003,
++	0x0000000b,0x00000004,0x00040047,0x0000005d,0x0000001e,0x00000000,0x00020013,0x00000002,
++	0x00030021,0x00000003,0x00000002,0x00040015,0x00000006,0x00000020,0x00000000,0x00040020,
++	0x00000007,0x00000007,0x00000006,0x00040015,0x00000009,0x00000020,0x00000001,0x00040020,
++	0x0000000a,0x00000001,0x00000009,0x0004003b,0x0000000a,0x0000000b,0x00000001,0x00030016,
++	0x0000000e,0x00000020,0x00040020,0x0000000f,0x00000007,0x0000000e,0x0004002b,0x00000006,
++	0x00000012,0x00000001,0x00020014,0x00000013,0x0004002b,0x00000006,0x00000016,0x00000002,
++	0x0004002b,0x00000006,0x0000001a,0x00000004,0x0004002b,0x0000000e,0x0000001d,0x3f800000,
++	0x0004002b,0x0000000e,0x0000001e,0x00000000,0x0004002b,0x00000006,0x00000027,0x00000005,
++	0x00040017,0x0000002b,0x0000000e,0x00000002,0x00040020,0x0000002c,0x00000007,0x0000002b,
++	0x00040017,0x00000032,0x00000006,0x00000002,0x00040017,0x00000033,0x00000009,0x00000002,
++	0x0007001e,0x00000034,0x00000032,0x00000033,0x00000032,0x00000006,0x00000006,0x00040020,
++	0x00000035,0x00000009,0x00000034,0x0004003b,0x00000035,0x00000036,0x00000009,0x0004002b,
++	0x00000009,0x00000037,0x00000001,0x00040020,0x00000038,0x00000009,0x00000033,0x0004002b,
++	0x00000009,0x0000003d,0x00000002,0x00040020,0x0000003e,0x00000009,0x00000032,0x0004002b,
++	0x00000009,0x00000046,0x00000000,0x0005002c,0x0000002b,0x0000004a,0x0000001d,0x0000001d,
++	0x0004002b,0x0000000e,0x0000004d,0x40000000,0x00040017,0x00000051,0x0000000e,0x00000004,
++	0x0004001c,0x00000052,0x0000000e,0x00000012,0x0006001e,0x00000053,0x00000051,0x0000000e,
++	0x00000052,0x00000052,0x00040020,0x00000054,0x00000003,0x00000053,0x0004003b,0x00000054,
++	0x00000055,0x00000003,0x00040020,0x0000005a,0x00000003,0x00000051,0x00040020,0x0000005c,
++	0x00000003,0x0000002b,0x0004003b,0x0000005c,0x0000005d,0x00000003,0x00050036,0x00000002,
++	0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,0x00000007,0x00000008,
++	0x00000007,0x0004003b,0x0000000f,0x00000010,0x00000007,0x0004003b,0x0000000f,0x00000020,
++	0x00000007,0x0004003b,0x0000002c,0x0000002d,0x00000007,0x0004003b,0x0000002c,0x00000031,
++	0x00000007,0x0004003b,0x0000002c,0x00000044,0x00000007,0x0004003d,0x00000009,0x0000000c,
++	0x0000000b,0x0004007c,0x00000006,0x0000000d,0x0000000c,0x0003003e,0x00000008,0x0000000d,
++	0x0004003d,0x00000006,0x00000011,0x00000008,0x000500aa,0x00000013,0x00000014,0x00000011,
++	0x00000012,0x0004003d,0x00000006,0x00000015,0x00000008,0x000500aa,0x00000013,0x00000017,
++	0x00000015,0x00000016,0x000500a6,0x00000013,0x00000018,0x00000014,0x00000017,0x0004003d,
++	0x00000006,0x00000019,0x00000008,0x000500aa,0x00000013,0x0000001b,0x00000019,0x0000001a,
++	0x000500a6,0x00000013,0x0000001c,0x00000018,0x0000001b,0x000600a9,0x0000000e,0x0000001f,
++	0x0000001c,0x0000001d,0x0000001e,0x0003003e,0x00000010,0x0000001f,0x0004003d,0x00000006,
++	0x00000021,0x00000008,0x000500aa,0x00000013,0x00000022,0x00000021,0x00000016,0x0004003d,
++	0x00000006,0x00000023,0x00000008,0x000500aa,0x00000013,0x00000024,0x00000023,0x0000001a,
++	0x000500a6,0x00000013,0x00000025,0x00000022,0x00000024,0x0004003d,0x00000006,0x00000026,
++	0x00000008,0x000500aa,0x00000013,0x00000028,0x00000026,0x00000027,0x000500a6,0x00000013,
++	0x00000029,0x00000025,0x00000028,0x000600a9,0x0000000e,0x0000002a,0x00000029,0x0000001d,
++	0x0000001e,0x0003003e,0x00000020,0x0000002a,0x0004003d,0x0000000e,0x0000002e,0x00000010,
++	0x0004003d,0x0000000e,0x0000002f,0x00000020,0x00050050,0x0000002b,0x00000030,0x0000002e,
++	0x0000002f,0x0003003e,0x0000002d,0x00000030,0x00050041,0x00000038,0x00000039,0x00000036,
++	0x00000037,0x0004003d,0x00000033,0x0000003a,0x00000039,0x0004006f,0x0000002b,0x0000003b,
++	0x0000003a,0x0004003d,0x0000002b,0x0000003c,0x0000002d,0x00050041,0x0000003e,0x0000003f,
++	0x00000036,0x0000003d,0x0004003d,0x00000032,0x00000040,0x0000003f,0x00040070,0x0000002b,
++	0x00000041,0x00000040,0x00050085,0x0000002b,0x00000042,0x0000003c,0x00000041,0x00050081,
++	0x0000002b,0x00000043,0x0000003b,0x00000042,0x0003003e,0x00000031,0x00000043,0x0004003d,
++	0x0000002b,0x00000045,0x00000031,0x00050041,0x0000003e,0x00000047,0x00000036,0x00000046,
++	0x0004003d,0x00000032,0x00000048,0x00000047,0x00040070,0x0000002b,0x00000049,0x00000048,
++	0x0007000c,0x0000002b,0x0000004b,0x00000001,0x00000028,0x00000049,0x0000004a,0x00050088,
++	0x0000002b,0x0000004c,0x00000045,0x0000004b,0x0005008e,0x0000002b,0x0000004e,0x0000004c,
++	0x0000004d,0x00050050,0x0000002b,0x0000004f,0x0000001d,0x0000001d,0x00050083,0x0000002b,
++	0x00000050,0x0000004e,0x0000004f,0x0003003e,0x00000044,0x00000050,0x0004003d,0x0000002b,
++	0x00000056,0x00000044,0x00050051,0x0000000e,0x00000057,0x00000056,0x00000000,0x00050051,
++	0x0000000e,0x00000058,0x00000056,0x00000001,0x00070050,0x00000051,0x00000059,0x00000057,
++	0x00000058,0x0000001e,0x0000001d,0x00050041,0x0000005a,0x0000005b,0x00000055,0x00000046,
++	0x0003003e,0x0000005b,0x00000059,0x0004003d,0x0000002b,0x0000005e,0x0000002d,0x0003003e,
++	0x0000005d,0x0000005e,0x000100fd,0x00010038
++};
++
++	// 1115.2.0
++	 #pragma once
++const uint32_t kPswHudFragSpv[] = {
++	0x07230203,0x00010000,0x0008000b,0x0000006e,0x00000000,0x00020011,0x00000001,0x00020011,
++	0x000014b6,0x0008000a,0x5f565053,0x5f545845,0x63736564,0x74706972,0x695f726f,0x7865646e,
++	0x00676e69,0x0006000b,0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,
++	0x00000000,0x00000001,0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000024,
++	0x0000006c,0x00030010,0x00000004,0x00000007,0x00030003,0x00000002,0x000001cc,0x00080004,
++	0x455f4c47,0x6e5f5458,0x6e756e6f,0x726f6669,0x75715f6d,0x66696c61,0x00726569,0x00040005,
++	0x00000004,0x6e69616d,0x00000000,0x00030005,0x00000009,0x00000063,0x00050005,0x0000000c,
++	0x75685f73,0x78655464,0x00000000,0x00050005,0x00000011,0x61735f73,0x656c706d,0x00007372,
++	0x00050005,0x00000016,0x68737550,0x61746144,0x00000000,0x00050006,0x00000016,0x00000000,
++	0x53747364,0x00657a69,0x00050006,0x00000016,0x00000001,0x74636572,0x00736f50,0x00060006,
++	0x00000016,0x00000002,0x74636572,0x657a6953,0x00000000,0x00060006,0x00000016,0x00000003,
++	0x706d6173,0x4972656c,0x00007864,0x00060006,0x00000016,0x00000004,0x49747364,0x67725373,
++	0x00000062,0x00030005,0x00000018,0x00000000,0x00040005,0x00000024,0x76755f76,0x00000000,
++	0x00030005,0x0000003b,0x00000073,0x00030005,0x00000046,0x00006f6c,0x00030005,0x0000004b,
++	0x00006968,0x00030005,0x00000056,0x006e696c,0x00040005,0x0000006c,0x6f635f6f,0x00726f6c,
++	0x00040047,0x0000000c,0x00000021,0x00000000,0x00040047,0x0000000c,0x00000022,0x00000001,
++	0x00040047,0x00000011,0x00000021,0x00000000,0x00040047,0x00000011,0x00000022,0x00000000,
++	0x00030047,0x00000016,0x00000002,0x00050048,0x00000016,0x00000000,0x00000023,0x00000000,
++	0x00050048,0x00000016,0x00000001,0x00000023,0x00000008,0x00050048,0x00000016,0x00000002,
++	0x00000023,0x00000010,0x00050048,0x00000016,0x00000003,0x00000023,0x00000018,0x00050048,
++	0x00000016,0x00000004,0x00000023,0x0000001c,0x00040047,0x00000024,0x0000001e,0x00000000,
++	0x00040047,0x0000006c,0x0000001e,0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,
++	0x00000002,0x00030016,0x00000006,0x00000020,0x00040017,0x00000007,0x00000006,0x00000004,
++	0x00040020,0x00000008,0x00000007,0x00000007,0x00090019,0x0000000a,0x00000006,0x00000001,
++	0x00000000,0x00000000,0x00000000,0x00000001,0x00000000,0x00040020,0x0000000b,0x00000000,
++	0x0000000a,0x0004003b,0x0000000b,0x0000000c,0x00000000,0x0002001a,0x0000000e,0x0003001d,
++	0x0000000f,0x0000000e,0x00040020,0x00000010,0x00000000,0x0000000f,0x0004003b,0x00000010,
++	0x00000011,0x00000000,0x00040015,0x00000012,0x00000020,0x00000000,0x00040017,0x00000013,
++	0x00000012,0x00000002,0x00040015,0x00000014,0x00000020,0x00000001,0x00040017,0x00000015,
++	0x00000014,0x00000002,0x0007001e,0x00000016,0x00000013,0x00000015,0x00000013,0x00000012,
++	0x00000012,0x00040020,0x00000017,0x00000009,0x00000016,0x0004003b,0x00000017,0x00000018,
++	0x00000009,0x0004002b,0x00000014,0x00000019,0x00000003,0x00040020,0x0000001a,0x00000009,
++	0x00000012,0x00040020,0x0000001d,0x00000000,0x0000000e,0x0003001b,0x00000020,0x0000000a,
++	0x00040017,0x00000022,0x00000006,0x00000002,0x00040020,0x00000023,0x00000001,0x00000022,
++	0x0004003b,0x00000023,0x00000024,0x00000001,0x0004002b,0x00000006,0x00000026,0x00000000,
++	0x00020014,0x00000028,0x0004002b,0x00000014,0x00000029,0x00000004,0x0004002b,0x00000012,
++	0x0000002c,0x00000000,0x0004002b,0x00000012,0x00000030,0x00000003,0x00040020,0x00000031,
++	0x00000007,0x00000006,0x0004002b,0x00000006,0x00000034,0x3a03126f,0x00040017,0x00000039,
++	0x00000006,0x00000003,0x00040020,0x0000003a,0x00000007,0x00000039,0x0004002b,0x00000006,
++	0x00000042,0x3f800000,0x0004002b,0x00000006,0x00000048,0x414eb852,0x0004002b,0x00000006,
++	0x0000004d,0x3d6147ae,0x0004002b,0x00000006,0x00000050,0x3f870a3d,0x0004002b,0x00000006,
++	0x00000053,0x4019999a,0x0006002c,0x00000039,0x00000054,0x00000053,0x00000053,0x00000053,
++	0x0004002b,0x00000006,0x0000005a,0x3d25aee6,0x0006002c,0x00000039,0x0000005b,0x0000005a,
++	0x0000005a,0x0000005a,0x00040017,0x0000005c,0x00000028,0x00000003,0x0004002b,0x00000012,
++	0x00000065,0x00000001,0x0004002b,0x00000012,0x00000068,0x00000002,0x00040020,0x0000006b,
++	0x00000003,0x00000007,0x0004003b,0x0000006b,0x0000006c,0x00000003,0x00050036,0x00000002,
++	0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,0x00000008,0x00000009,
++	0x00000007,0x0004003b,0x0000003a,0x0000003b,0x00000007,0x0004003b,0x0000003a,0x00000046,
++	0x00000007,0x0004003b,0x0000003a,0x0000004b,0x00000007,0x0004003b,0x0000003a,0x00000056,
++	0x00000007,0x0004003d,0x0000000a,0x0000000d,0x0000000c,0x00050041,0x0000001a,0x0000001b,
++	0x00000018,0x00000019,0x0004003d,0x00000012,0x0000001c,0x0000001b,0x00050041,0x0000001d,
++	0x0000001e,0x00000011,0x0000001c,0x0004003d,0x0000000e,0x0000001f,0x0000001e,0x00050056,
++	0x00000020,0x00000021,0x0000000d,0x0000001f,0x0004003d,0x00000022,0x00000025,0x00000024,
++	0x00070058,0x00000007,0x00000027,0x00000021,0x00000025,0x00000002,0x00000026,0x0003003e,
++	0x00000009,0x00000027,0x00050041,0x0000001a,0x0000002a,0x00000018,0x00000029,0x0004003d,
++	0x00000012,0x0000002b,0x0000002a,0x000500ab,0x00000028,0x0000002d,0x0000002b,0x0000002c,
++	0x000300f7,0x0000002f,0x00000000,0x000400fa,0x0000002d,0x0000002e,0x0000002f,0x000200f8,
++	0x0000002e,0x00050041,0x00000031,0x00000032,0x00000009,0x00000030,0x0004003d,0x00000006,
++	0x00000033,0x00000032,0x000500ba,0x00000028,0x00000035,0x00000033,0x00000034,0x000200f9,
++	0x0000002f,0x000200f8,0x0000002f,0x000700f5,0x00000028,0x00000036,0x0000002d,0x00000005,
++	0x00000035,0x0000002e,0x000300f7,0x00000038,0x00000000,0x000400fa,0x00000036,0x00000037,
++	0x00000038,0x000200f8,0x00000037,0x0004003d,0x00000007,0x0000003c,0x00000009,0x0008004f,
++	0x00000039,0x0000003d,0x0000003c,0x0000003c,0x00000000,0x00000001,0x00000002,0x00050041,
++	0x00000031,0x0000003e,0x00000009,0x00000030,0x0004003d,0x00000006,0x0000003f,0x0000003e,
++	0x00060050,0x00000039,0x00000040,0x0000003f,0x0000003f,0x0000003f,0x00050088,0x00000039,
++	0x00000041,0x0000003d,0x00000040,0x00060050,0x00000039,0x00000043,0x00000026,0x00000026,
++	0x00000026,0x00060050,0x00000039,0x00000044,0x00000042,0x00000042,0x00000042,0x0008000c,
++	0x00000039,0x00000045,0x00000001,0x0000002b,0x00000041,0x00000043,0x00000044,0x0003003e,
++	0x0000003b,0x00000045,0x0004003d,0x00000039,0x00000047,0x0000003b,0x00060050,0x00000039,
++	0x00000049,0x00000048,0x00000048,0x00000048,0x00050088,0x00000039,0x0000004a,0x00000047,
++	0x00000049,0x0003003e,0x00000046,0x0000004a,0x0004003d,0x00000039,0x0000004c,0x0000003b,
++	0x00060050,0x00000039,0x0000004e,0x0000004d,0x0000004d,0x0000004d,0x00050081,0x00000039,
++	0x0000004f,0x0000004c,0x0000004e,0x00060050,0x00000039,0x00000051,0x00000050,0x00000050,
++	0x00000050,0x00050088,0x00000039,0x00000052,0x0000004f,0x00000051,0x0007000c,0x00000039,
++	0x00000055,0x00000001,0x0000001a,0x00000052,0x00000054,0x0003003e,0x0000004b,0x00000055,
++	0x0004003d,0x00000039,0x00000057,0x0000004b,0x0004003d,0x00000039,0x00000058,0x00000046,
++	0x0004003d,0x00000039,0x00000059,0x0000003b,0x000500bc,0x0000005c,0x0000005d,0x00000059,
++	0x0000005b,0x000600a9,0x00000039,0x0000005e,0x0000005d,0x00000058,0x00000057,0x0003003e,
++	0x00000056,0x0000005e,0x0004003d,0x00000039,0x0000005f,0x00000056,0x00050041,0x00000031,
++	0x00000060,0x00000009,0x00000030,0x0004003d,0x00000006,0x00000061,0x00000060,0x0005008e,
++	0x00000039,0x00000062,0x0000005f,0x00000061,0x00050041,0x00000031,0x00000063,0x00000009,
++	0x0000002c,0x00050051,0x00000006,0x00000064,0x00000062,0x00000000,0x0003003e,0x00000063,
++	0x00000064,0x00050041,0x00000031,0x00000066,0x00000009,0x00000065,0x00050051,0x00000006,
++	0x00000067,0x00000062,0x00000001,0x0003003e,0x00000066,0x00000067,0x00050041,0x00000031,
++	0x00000069,0x00000009,0x00000068,0x00050051,0x00000006,0x0000006a,0x00000062,0x00000002,
++	0x0003003e,0x00000069,0x0000006a,0x000200f9,0x00000038,0x000200f8,0x00000038,0x0004003d,
++	0x00000007,0x0000006d,0x00000009,0x0003003e,0x0000006c,0x0000006d,0x000100fd,0x00010038
++};
+-- 
+2.47.3
+

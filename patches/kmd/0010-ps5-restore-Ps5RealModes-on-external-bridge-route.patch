@@ -1,0 +1,59 @@
+From cd4bdd3f546fe183fcbec98050c9ac50b31d0456 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Mon, 14 Dec 2026 09:13:47 +0100
+Subject: [PATCH 10/18] ps5: restore Ps5RealModes on external bridge route
+
+---
+ driver/kmd/connector.c | 7 +++++++
+ driver/kmd/modeset.c   | 9 ++++++---
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
+index 72521e32..e7148a6d 100644
+--- a/driver/kmd/connector.c
++++ b/driver/kmd/connector.c
+@@ -805,7 +805,14 @@ NTSTATUS ConnectorStart(BC250_DEVICE* Device)
+         // External bridge owns HPD and link programming; never arm direct DCN HPD0 or open CONNECTOR_LINK.
+         c->StartPreserved = 1;
+         GuardLog("connector: external bridge route; direct HPD0 and CONNECTOR_LINK skipped");
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++        status = ConnectorStartInherited(Device);
++        c->LastStatus = c->StartStatus = status;
++        if (!NT_SUCCESS(status)) InterlockedIncrement(&c->Refusals);
++        return status;
++#else
+         return c->LastStatus = c->StartStatus = STATUS_SUCCESS;
++#endif
+     }
+     if (Device->DisplayStart == BC250_DISPLAY_START_NO_POST) {
+         // BD-341: no firmware display, so no inherited pipe to keep, no timing to plan from and nothing on the wire.
+diff --git a/driver/kmd/modeset.c b/driver/kmd/modeset.c
+index dbc28d80..70182679 100644
+--- a/driver/kmd/modeset.c
++++ b/driver/kmd/modeset.c
+@@ -759,7 +759,7 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+     BC250_MODESET* m = &Device->Modeset;
+     ULONG requested = GuardReadSetting(MODESET_SETTING, BC250_DISPLAY_MODES_SCALED);
+ #if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
+-    if (requested == BC250_DISPLAY_MODES_OFF && Ps5EdidDescriptorSetting() == 1) requested = BC250_DISPLAY_MODES_DESCRIPTOR;
++    if (Ps5EdidDescriptorSetting() == 1) requested = BC250_DISPLAY_MODES_DESCRIPTOR;
+ #endif
+     ULONG maxLevel = BC250_DISPLAY_MODES_OFF;
+ #if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
+@@ -883,8 +883,11 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+                      Device->Post.Width, Device->Post.Height);
+         m->DescriptorServed = m->EdidValid;
+ 
+-        if (Device->InheritedTmds || m->InheritedFixed ||
+-            (Device->Profile != NULL && Device->Profile->DisplayRoute == BC250_DISPLAY_EXTERNAL_BRIDGE)) {
++        if (Device->InheritedTmds || m->InheritedFixed
++#if !defined(BC250_PS5)
++            || (Device->Profile != NULL && Device->Profile->DisplayRoute == BC250_DISPLAY_EXTERNAL_BRIDGE)
++#endif
++           ) {
+             GuardLog("display modes: EDID HDMI %u max sink TMDS %lu kHz; inherited output timing and transform retained",
+                 (UINT)m->Info.Hdmi, m->Info.MaxTmdsClockKhz);
+             // The PLL/PHY and any firmware scaler still belong to the inherited mode. Do not claim
+-- 
+2.47.3
+

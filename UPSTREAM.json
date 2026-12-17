@@ -1,0 +1,66 @@
+{
+  "repository": "https://github.com/D-Ogi/amdgpu-wddm",
+  "tag": "v0.7.216.119-tester.39v7",
+  "commit": "eaa04353f5a9383e7d8dd3d42bd37495c79b5d61",
+  "kmd_driver_version": "0.7.216.1318",
+  "umd_package_version": "40.7.216.119",
+  "catalog_id": "f38d7690403c0ffdcfed0664d7a01db8b0c3c1a36f39de44ece6cf14d2c66e74",
+  "compile_defines": [
+    "BC250_PS5=1",
+    "BC250_PS5_STAGE=5",
+    "BC250_PS5_MMIO_KEEP=0",
+    "BC250_PS5_SCALED_MODES=1",
+    "BC250_PS5_DPAUDIO=1"
+  ],
+  "umd_repositories": {
+    "amdgpu-wddm": {
+      "repository": "https://github.com/D-Ogi/amdgpu-wddm",
+      "commit": "eaa04353f5a9383e7d8dd3d42bd37495c79b5d61",
+      "patches_dir": "patches/umd/amdgpu-wddm",
+      "targets": [
+        "d3d12/amdgpu_wddm_d3d12.dll",
+        "wow64/d3d12/amdgpu_wddm_d3d1232.dll",
+        "adl/atiadlxx.dll",
+        "wow64/adl/atiadlxy.dll"
+      ]
+    },
+    "vkd3d-proton": {
+      "repository": "https://github.com/D-Ogi/vkd3d-proton",
+      "commit": "484617be01ee1688072e3ba1f517b94bb7c19229",
+      "engine_abi": "1.14",
+      "patches_dir": "patches/umd/vkd3d-proton",
+      "targets": [
+        "d3d12/amdgpu_wddm_vkd3d.dll",
+        "wow64/d3d12/amdgpu_wddm_vkd3d32.dll"
+      ]
+    },
+    "mesa-amdgpu-wddm": {
+      "repository": "https://github.com/D-Ogi/mesa-amdgpu-wddm",
+      "commit": "46464220f6110228b3e81b2a16d3031d1a21d1e6",
+      "vulkan_x64_commit": "735969fe5b3e786038c6635252e1036dd63d68e7",
+      "vulkan_x86_commit": "22ca648dc0fd9e667be26d6506ad061bd249d733",
+      "zink_desktop_commit": "761bc638b2d2700c61155fd384d72aeaba8e6b86",
+      "zink_opengl_commit": "8ed290efc7e45669624445bc3642b7b022a89f58",
+      "patches_dir": "patches/umd/mesa-amdgpu-wddm",
+      "targets": [
+        "d3d12/amdgpu_wddm_radv_d3d12.dll",
+        "d3d11/amdgpu_wddm_radv_d3d11.dll",
+        "wow64/d3d12/amdgpu_wddm_radv_d3d1232.dll",
+        "wow64/d3d11/amdgpu_wddm_radv_d3d1132.dll",
+        "vulkan/vulkan_radeon.dll",
+        "wow64/vulkan/vulkan_radeon32.dll",
+        "opengl/amdgpu_wddm_gl.dll"
+      ]
+    },
+    "dxvk": {
+      "repository": "https://github.com/D-Ogi/dxvk",
+      "commit": "4d255d725e02b875a6849c628e02c7b569f4ddbb",
+      "patches_dir": "patches/umd/dxvk",
+      "optional_patches_dir": "patches/umd/dxvk/optional",
+      "targets": [
+        "d3d11/amdgpu_wddm_dxvk.dll",
+        "wow64/d3d11/amdgpu_wddm_dxvk32.dll"
+      ]
+    }
+  }
+}

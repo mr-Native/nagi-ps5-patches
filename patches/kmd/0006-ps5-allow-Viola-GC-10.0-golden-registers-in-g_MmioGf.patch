@@ -1,0 +1,85 @@
+From 6a48cd4ebe830a09a935975d81b7093aaa3eed22 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sun, 13 Dec 2026 06:04:51 +0100
+Subject: [PATCH 06/18] ps5: allow Viola GC 10.0 golden registers in
+ g_MmioGfxAllow
+
+---
+ driver/kmd/gen_regs.py      | 12 +++++++++++-
+ driver/kmd/regs.generated.h | 11 ++++++++++-
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/driver/kmd/gen_regs.py b/driver/kmd/gen_regs.py
+index 6c3d78ba..345c7a74 100644
+--- a/driver/kmd/gen_regs.py
++++ b/driver/kmd/gen_regs.py
+@@ -146,7 +146,17 @@ SEQUENCES = [
+       # BD-188 D-2: the power-loss witness. Written with a pattern as the last act
+       # of a way down whose power goes and read at D0 before any restore. No driver step, ring test or UMD writes it
+       # (the producer check of that section); E07 already used it as a scratch control.
+-      ("GC", "mmSCRATCH_REG1", "not traced: power-loss witness, E07")]
++      ("GC", "mmSCRATCH_REG1", "not traced: power-loss witness, E07"),
++      # PS5 Pro (Viola, GC 10.0): golden_settings_gc_10_0_viola[] in driver/shim/bc250_gfx.c (9 registers not in Cyan Skillfish E03 trace)
++      ("GC", "mmDB_DFSM_CONFIG", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmDB_DFSM_PRIMS_IN_FLIGHT", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmGE_PC_CNTL", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmGE_PRIV_CONTROL", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmGFX_PIPE_CONTROL", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmGUS_DRAM_COMBINE_RD_WR_EN", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmPA_SC_BINNER_TIMEOUT_COUNTER", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmSQ_CONFIG", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola"),
++      ("GC", "mmSQC_CONFIG", "not traced: PS5 Pro Viola golden_settings_gc_10_0_viola")]
+      + VMID_PAGE_TABLE_BASE),
+     # M6: navi10_ih_irq_init() on unit A, 0.252832 to 0.252845 s: the IH ring's registers, the dummy read address and
+     # the bus master bit of the interrupt controller, the IH doorbell range. 19 accesses, nothing else in the window.
+diff --git a/driver/kmd/regs.generated.h b/driver/kmd/regs.generated.h
+index 9d45a9c4..f44f9470 100644
+--- a/driver/kmd/regs.generated.h
++++ b/driver/kmd/regs.generated.h
+@@ -1878,7 +1878,7 @@ static const unsigned long g_MmioPspAllow[BC250_MMIO_PSP_ALLOW_COUNT] = {
+ 
+ // E11: what amdgpu wrote on unit A in this step (E03 trace, 0.0375 to 0.0385 s, 0.2495 to 0.2528 s, 0.5496 to 0.551 s, 1.56 to 1.562 s, names matching
+ // ^(GC\.(?!GCVM_|GCMC_)|GC\.GCVM_INVALIDATE_ENG17_(REQ|ACK)$|GC\.GCMC_VM_CACHEABLE_DRAM_ADDRESS_END$|MMHUB\.MMVM_INVALIDATE_ENG17_(REQ|ACK|SEM)$|NBIO\.(RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN|BIF_SDMA[01]_DOORBELL_RANGE|BIF_BX_DEV0_EPF0_VF0_DOORBELL_SELFRING_GPA_APER_(BASE_LOW|BASE_HIGH|CNTL))$)), plus the registers it only polled. For the kernel command alone.
+-#define BC250_MMIO_GFX_ALLOW_COUNT 317
++#define BC250_MMIO_GFX_ALLOW_COUNT 326
+ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+     0x03780ul,   // NBIO.RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN
+     0x0384Cul,   // NBIO.BIF_BX_DEV0_EPF0_VF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH
+@@ -1972,11 +1972,17 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+     0x08680ul,   // GC.CP_STAT
+     0x086D8ul,   // GC.CP_ME_CNTL
+     0x088C8ul,   // GC.VGT_ESGS_RING_SIZE
++    0x08914ul,   // GC.GE_PC_CNTL (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
+     0x08920ul,   // GC.GE_FAST_CLKS
++    0x08990ul,   // GC.GE_PRIV_CONTROL (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
++    0x089B4ul,   // GC.GFX_PIPE_CONTROL (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
+     0x089BCul,   // GC.CC_GC_SHADER_ARRAY_CONFIG
+     0x089C0ul,   // GC.GC_USER_SHADER_ARRAY_CONFIG
+     0x08B30ul,   // GC.PA_SC_BINNER_EVENT_CNTL_0
++    0x08B40ul,   // GC.PA_SC_BINNER_TIMEOUT_COUNTER (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
+     0x08BF0ul,   // GC.PA_SC_ENHANCE
++    0x08C00ul,   // GC.SQ_CONFIG (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
++    0x08C04ul,   // GC.SQC_CONFIG (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
+     0x08C28ul,   // GC.SH_MEM_BASES
+     0x08C30ul,   // GC.SQ_ARB_CONFIG
+     0x08C34ul,   // GC.SH_MEM_CONFIG
+@@ -1990,6 +1996,8 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+     0x0983Cul,   // GC.DB_DEBUG4
+     0x09868ul,   // GC.DB_LAST_OF_BURST_CONFIG
+     0x0986Cul,   // GC.DB_RING_CONTROL
++    0x098C0ul,   // GC.DB_DFSM_CONFIG (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
++    0x098CCul,   // GC.DB_DFSM_PRIMS_IN_FLIGHT (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
+     0x098F4ul,   // GC.CC_RB_BACKEND_DISABLE
+     0x098F8ul,   // GC.GB_ADDR_CONFIG
+     0x09A08ul,   // GC.CB_HW_CONTROL_4
+@@ -2156,6 +2164,7 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+     0x30800ul,   // GC.GRBM_GFX_INDEX
+     0x30900ul,   // GC.VGT_ESGS_RING_SIZE_UMD
+     0x30A04ul,   // GC.PA_SC_LINE_STIPPLE_STATE
++    0x3307Cul,   // GC.GUS_DRAM_COMBINE_RD_WR_EN (not traced: PS5 Pro Viola golden_settings_gc_10_0_viola)
+     0x33410ul,   // GC.GL1_DRAM_BURST_CTRL
+     0x33440ul,   // GC.GL1_PIPE_STEER
+     0x33610ul,   // GC.CH_DRAM_BURST_CTRL
+-- 
+2.47.3
+

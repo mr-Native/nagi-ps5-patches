@@ -1,0 +1,32 @@
+From 821a835c3604c3d63305cc8bf5a20e939700a82d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 03:29:12 +0100
+Subject: [PATCH 17/18] ps5: offer composed source mode formats on split-mirror
+
+---
+ driver/kmd/display.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/driver/kmd/display.c b/driver/kmd/display.c
+index af16ab22..43d465f6 100644
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -1202,8 +1202,15 @@ static NTSTATUS FillSignalInfo(_In_ const BC250_DEVICE* Device, _Out_ D3DKMDT_VI
+ // ConnectorTargetPlanned.
+ static ULONG DisplaySourcePlanned(const BC250_DEVICE* Device)
+ {
++#if defined(BC250_PS5)
++    // PS5 split-mirror drives pipe 0+3 plane format programming even on InheritedFixed starts.
++    const int fixedPipe = (Device->Modeset.InheritedFixed &&
++        !(!Device->VidPnFlipEnabled && Device->Ps5SplitMirror)) ? 1 : 0;
++    return Bc250SourcePlanClasses(Device->ComposedSourceModes, Device->DcnPlaneFormats, fixedPipe);
++#else
+     return Bc250SourcePlanClasses(Device->ComposedSourceModes, Device->DcnPlaneFormats,
+                                   Device->Modeset.InheritedFixed);
++#endif
+ }
+ 
+ // Display modes (modeset.c): every size of this start's mode list, each in every pixel format of display_modes.h.
+-- 
+2.47.3
+

@@ -1,0 +1,2285 @@
+From 1e12eb4d1476de8104628f1d3b556cd2a8f9f376 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sat, 12 Dec 2026 03:15:08 +0100
+Subject: [PATCH 01/18] ps5: platform hardware bring-up (direct ucode load,
+ VBIOS POST, Viola FW/CU, StateV2 Factory)
+
+---
+ driver/kmd/bc250kmd.h            |  12 +
+ driver/kmd/bc250kmd_escape.h     |   1 +
+ driver/kmd/board_provider.c      |   3 +
+ driver/kmd/chip_table_gen.h      |   2 +-
+ driver/kmd/gfx.c                 |   1 +
+ driver/kmd/guard.c               | 112 ++++++-
+ driver/kmd/hwinfo.c              |   9 +
+ driver/kmd/mmio.c                |  13 +
+ driver/kmd/ps5_direct_load.c     | 146 +++++++++
+ driver/kmd/ps5_platform.c        |   5 +
+ driver/kmd/ps5_post.c            | 242 +++++++++++++++
+ driver/kmd/ps5lab/gc10-regs.h    | 506 +++++++++++++++++++++++++++++++
+ driver/kmd/ps5lab/gfx-cp-ucode.c |  98 ++++++
+ driver/kmd/ps5lab/gfx-cp-ucode.h |  20 ++
+ driver/kmd/ps5lab/gfx10-ucode.c  |  81 +++++
+ driver/kmd/ps5lab/gfx10-ucode.h  |  39 +++
+ driver/kmd/ps5lab/gfxhub-gart.h  |   7 +
+ driver/kmd/ps5lab/ps5lab-glue.c  |   3 +
+ driver/kmd/psp.c                 | 192 +++++++++++-
+ driver/kmd/smu.c                 |   8 +
+ driver/kmd/state_kernel.c        |  67 +++-
+ driver/kmd/vram.c                |  19 ++
+ driver/shim/bc250_cu_mode.c      |  11 +-
+ driver/shim/bc250_gfx.c          | 146 ++++++++-
+ driver/shim/include/amdgpu.h     |   1 +
+ 25 files changed, 1718 insertions(+), 26 deletions(-)
+ create mode 100644 driver/kmd/ps5_direct_load.c
+ create mode 100644 driver/kmd/ps5_post.c
+ create mode 100644 driver/kmd/ps5lab/gc10-regs.h
+ create mode 100644 driver/kmd/ps5lab/gfx-cp-ucode.c
+ create mode 100644 driver/kmd/ps5lab/gfx-cp-ucode.h
+ create mode 100644 driver/kmd/ps5lab/gfx10-ucode.c
+ create mode 100644 driver/kmd/ps5lab/gfx10-ucode.h
+ create mode 100644 driver/kmd/ps5lab/gfxhub-gart.h
+ create mode 100644 driver/kmd/ps5lab/ps5lab-glue.c
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 8a3e1cc0..b231c492 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -514,6 +514,7 @@ typedef struct _BC250_DEVICE {
+     PVOID Gfx;                          // gfx.c, the same
+     PVOID Ih;                           // ih.c, NULL unless the EnableIh gate was open at start
+     BOOLEAN FullWddm;                   // DriverEntry found EnableFullWddm open and gave dxgkrnl the full table
++    BOOLEAN Ps5ViolaFw;                 // PS5 Pro (13DA/13DC) running native viola_*.bin firmware (60 CUs)
+     BOOLEAN ComposedSourceModes;        // display_modes.h: offer the composed formats' source modes too (full table,
+                                         // OfferComposedSourceModes not 0; read at WddmStart)
+     ULONG CommittedSourceFormat;        // D3DDDIFORMAT of the last committed source mode, for the commit log
+@@ -797,6 +798,8 @@ void GuardMarkStopUnconfirmed(void);        // a remove after an unconfirmed GPU
+ BOOLEAN GuardStopUnconfirmedThisBoot(void);  // TRUE when an earlier image of this boot left that mark
+ void GuardReleaseStart(void);       // orderly stop of a started device: give the count back in a confirmed boot (BD-090)
+ void GuardLog(_In_z_ const char* Format, ...);                  // DbgPrintEx and the log ring; IRQL <= DISPATCH_LEVEL
++void GuardTrailFlush(void);                                      // display trail -> Ps5Modes\DisplayTrail (PASSIVE)
++void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Modes\<Name> = Value (PASSIVE)
+ ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
+ ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
+ // EnableHardwarePointer (REG_DWORD under Parameters, read only in DriverEntry, both flavours, absent = 1): the
+@@ -980,6 +983,15 @@ _IRQL_requires_(PASSIVE_LEVEL) void HangDetectorResume(void);
+ NTSTATUS MmioStart(_Inout_ BC250_DEVICE* Device);
+ void MmioStop(_Inout_ BC250_DEVICE* Device);
+ NTSTATUS MmioRead(_In_ const BC250_DEVICE* Device, ULONG Offset, _Out_ ULONG* Value);
++void Ps5PostLoadImage(_In_ PDRIVER_OBJECT DriverObject);
++void Ps5PostFreeImage(void);
++NTSTATUS Ps5PostAsic(_Inout_ BC250_DEVICE* Device);
++NTSTATUS Ps5AtomRunTable(_Inout_ BC250_DEVICE* Device, ULONG Root, PVOID Params, ULONG Bytes);
++#if defined(BC250_PS5)
++void Ps5DirectGpaOverride(_In_ volatile ULONG* Mmio);
++NTSTATUS Ps5DirectLoadArm(void);
++NTSTATUS Ps5DirectLoadOne(_In_ volatile ULONG* Mmio, ULONG Type, const UCHAR* Blob, ULONG Len, ULONGLONG McAddr);
++#endif
+ NTSTATUS MmioWrite(_In_ const BC250_DEVICE* Device, ULONG Offset, ULONG Value);
+ NTSTATUS MmioGartRead(_In_ const BC250_DEVICE* Device, ULONG Offset, _Out_ ULONG* Value);
+ NTSTATUS MmioGartWrite(_In_ const BC250_DEVICE* Device, ULONG Offset, ULONG Value);
+diff --git a/driver/kmd/bc250kmd_escape.h b/driver/kmd/bc250kmd_escape.h
+index 0686b0df..7c21fbc6 100644
+--- a/driver/kmd/bc250kmd_escape.h
++++ b/driver/kmd/bc250kmd_escape.h
+@@ -1267,6 +1267,7 @@ typedef struct _BC250_ESCAPE_GART {
+ #define BC250_PSP_STATE_RING 1u             // the PSP has been told about our ring
+ #define BC250_PSP_STATE_TMR 2u              // the PSP has been told about our TMR
+ #define BC250_PSP_STATE_GART 4u             // the GART sequence is enabled (LOAD needs it)
++#define BC250_PSP_STATE_DIRECT 8u           // PS5: direct microcode load completed (no PSP ring/TMR)
+ #define BC250_PSP_MAX_WRITES 32
+ #define BC250_PSP_MAX_COMMANDS 16
+ 
+diff --git a/driver/kmd/board_provider.c b/driver/kmd/board_provider.c
+index ad678df1..ddb43c8f 100644
+--- a/driver/kmd/board_provider.c
++++ b/driver/kmd/board_provider.c
+@@ -20,6 +20,9 @@ void BoardProviderBind(BC250_DEVICE* device)
+ {
+     BOOLEAN allowed = (BOOLEAN)bc250_board_supported((unsigned)InterlockedCompareExchange(
+         &device->BoardMemoryProviderId, 0, 0));
++#if defined(BC250_PS5)
++    allowed = FALSE;        /* PS5: no BC-250 SuperIO/CMOS/SMU board owners */
++#endif
+     device->Hwmon.BoardAllowed = allowed;
+     device->Smu.BoardAllowed = allowed;
+ }
+diff --git a/driver/kmd/chip_table_gen.h b/driver/kmd/chip_table_gen.h
+index b0246c1b..be6cf717 100644
+--- a/driver/kmd/chip_table_gen.h
++++ b/driver/kmd/chip_table_gen.h
+@@ -22,7 +22,7 @@ static PCWSTR ChipTableLookup(USHORT DeviceId)
+         return L"Bonaire";
+     case 0x9870: case 0x9874: case 0x9875: case 0x9876: case 0x9877:
+         return L"Carrizo";
+-    case 0x13DB: case 0x13F9: case 0x13FA: case 0x13FB: case 0x13FC: case 0x13FE: case 0x143F:
++    case 0x13DA: case 0x13DB: case 0x13DC: case 0x13F9: case 0x13FA: case 0x13FB: case 0x13FC: case 0x13FE: case 0x143F:
+         return L"Cyan Skillfish";
+     case 0x73E0: case 0x73E1: case 0x73E2: case 0x73E3: case 0x73E8: case 0x73E9: case 0x73EA: case 0x73EB: case 0x73EC: case 0x73ED: case 0x73EF: case 0x73FF:
+         return L"Dimgrey Cavefish";
+diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
+index c2f87f6b..4f6a0f95 100644
+--- a/driver/kmd/gfx.c
++++ b/driver/kmd/gfx.c
+@@ -410,6 +410,7 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
+         }
+     }
+     inputs.max_backends_per_se = 2;
++    Adev->ps5_viola_fw = Gfx->Sequence.Device->Ps5ViolaFw ? true : false;
+     inputs.async_gfx_ring = true;       // the trace: no CP_RB0 programming, a KIQ MAP_QUEUES for the gfx queue
+     // Full WDDM uses AMD's no-GFXOFF startup policy until its power lifecycle
+     // is implemented. This selects the original RLC-SMU handshake-off branch;
+diff --git a/driver/kmd/guard.c b/driver/kmd/guard.c
+index 67558d71..fe1b4375 100644
+--- a/driver/kmd/guard.c
++++ b/driver/kmd/guard.c
+@@ -142,6 +142,78 @@ static NTSTATUS WriteDword(HANDLE Key, PCWSTR Name, ULONG Value)
+     return ZwSetValueKey(Key, &name, 0, REG_DWORD, &Value, sizeof(Value));
+ }
+ 
++void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value)
++{
++    HANDLE parameters, key;
++    UNICODE_STRING name;
++    OBJECT_ATTRIBUTES attributes;
++    NTSTATUS status;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !DriverStateReady()) return;
++    if (!NT_SUCCESS(OpenParameters(&parameters))) return;
++    RtlInitUnicodeString(&name, L"Ps5Modes");
++    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parameters, NULL);
++    status = ZwCreateKey(&key, KEY_WRITE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
++    ZwClose(parameters);
++    if (!NT_SUCCESS(status)) return;
++    (void)WriteDword(key, Name, Value);
++    ZwClose(key);
++}
++
++#define TRAIL_LINES 48u
++#define TRAIL_TEXT 128u
++static char g_Trail[TRAIL_LINES][TRAIL_TEXT];
++static ULONG g_TrailNext;
++static volatile LONG g_TrailDirty;
++static BOOLEAN TrailWanted(const char* L)
++{
++    return strncmp(L, "ps5 hotplug", 11) == 0 || strncmp(L, "ps5 hpmode", 10) == 0 || strncmp(L, "ps5 genmode", 11) == 0 ||
++           strncmp(L, "ps5 realmode", 12) == 0 || strncmp(L, "dpaudio: bridge", 15) == 0;
++}
++static void TrailAdd(const char* Line, ULONG Ms)
++{
++    RtlStringCbPrintfA(g_Trail[g_TrailNext % TRAIL_LINES], TRAIL_TEXT, "%lu.%03lu %s", Ms / 1000ul, Ms % 1000ul, Line);
++    g_TrailNext++;
++    InterlockedExchange(&g_TrailDirty, 1);
++}
++void GuardTrailFlush(void)
++{
++    static char snap[TRAIL_LINES][TRAIL_TEXT];
++    static FAST_MUTEX lock; static volatile LONG lockInit;
++    HANDLE parameters, key;
++    UNICODE_STRING name;
++    OBJECT_ATTRIBUTES attributes;
++    KIRQL irql;
++    ULONG n, first, i, chars = 1, at = 0;
++    WCHAR* multi;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_LogReady || !DriverStateReady()) return;
++    if (InterlockedCompareExchange(&lockInit, 1, 0) == 0) ExInitializeFastMutex(&lock);
++    if (InterlockedExchange(&g_TrailDirty, 0) == 0) return;
++    ExAcquireFastMutex(&lock);
++    KeAcquireSpinLock(&g_LogLock, &irql);
++    n = g_TrailNext < TRAIL_LINES ? g_TrailNext : TRAIL_LINES;
++    first = g_TrailNext - n;
++    for (i = 0; i < n; i++) RtlCopyMemory(snap[i], g_Trail[(first + i) % TRAIL_LINES], TRAIL_TEXT);
++    KeReleaseSpinLock(&g_LogLock, irql);
++    for (i = 0; i < n; i++) { snap[i][TRAIL_TEXT - 1] = 0; chars += (ULONG)strlen(snap[i]) + 1; }
++    multi = ExAllocatePool2(POOL_FLAG_PAGED, chars * sizeof(WCHAR), 'lTrP');
++    if (multi != NULL) {
++        for (i = 0; i < n; i++) { const char* c = snap[i]; while (*c) multi[at++] = (WCHAR)(UCHAR)*c++; multi[at++] = 0; }
++        multi[at++] = 0;
++        if (NT_SUCCESS(OpenParameters(&parameters))) {
++            RtlInitUnicodeString(&name, L"Ps5Modes");
++            InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parameters, NULL);
++            if (NT_SUCCESS(ZwCreateKey(&key, KEY_WRITE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
++                RtlInitUnicodeString(&name, L"DisplayTrail");
++                (void)ZwSetValueKey(key, &name, 0, REG_MULTI_SZ, multi, at * sizeof(WCHAR));
++                ZwClose(key);
++            }
++            ZwClose(parameters);
++        }
++        ExFreePoolWithTag(multi, 'lTrP');
++    }
++    ExReleaseFastMutex(&lock);
++}
+ NTSTATUS GuardInit(_In_ PDRIVER_OBJECT DriverObject)
+ {
+     NTSTATUS status;
+@@ -155,6 +227,7 @@ NTSTATUS GuardInit(_In_ PDRIVER_OBJECT DriverObject)
+         g_KeepRoot = NULL;
+         GuardLog("keeplog: shared directory unavailable 0x%08X", (ULONG)status);
+     }
++    Ps5PostLoadImage(DriverObject);     /* PS5 port: no-op below stage 3 and off-PS5 */
+     status = DriverStateInit(DriverObject);
+     if (!NT_SUCCESS(status)) GuardCleanup();
+     return status;
+@@ -163,6 +236,7 @@ NTSTATUS GuardInit(_In_ PDRIVER_OBJECT DriverObject)
+ void GuardCleanup(void)
+ {
+     if (g_KeepRoot != NULL) { ZwClose(g_KeepRoot); g_KeepRoot = NULL; }
++    Ps5PostFreeImage();
+     DriverStateClose();
+ }
+ 
+@@ -206,9 +280,40 @@ BC250_STAGE GuardLastStage(void)
+ #define BC250_SETTING_FAILURE_LINES 32
+ static LONG g_SettingReadFailures;
+ 
++#if defined(BC250_PS5)
++#ifndef BC250_PS5_STAGE
++#define BC250_PS5_STAGE 0
++#endif
++static const struct { PCWSTR Name; ULONG Value; } g_Ps5Gate[] = {
++    { L"EnableNativeSmu", 0 }, { L"EnableHwmon", 0 }, { L"EnableFanControl", 0 }, { L"CpuTune", 0 }, { L"DpmMode", 0 },
++    { L"EnableSmuMetrics", 0 }, { L"EnableHangBugcheck", 0 },
++#if !(defined(BC250_PS5_DPAUDIO) && BC250_PS5_DPAUDIO && BC250_PS5_STAGE >= 5)
++    { L"EnableDpAudio", 0 }, { L"EnableDpAudioStream", 0 },
++    { L"EnableDpAudioEndpoint", 0 }, { L"EnableDpAudioContainerId", 0 },
++#endif
++    { L"EnableMmio", BC250_PS5_STAGE >= 1 }, { L"EnableMmioWrite", BC250_PS5_STAGE >= 5 }, { L"EnableDcnWrite", BC250_PS5_STAGE >= 5 }, { L"EnableVidPnFlip", 0 },
++    { L"EnableVram", BC250_PS5_STAGE >= 2 }, { L"EnableVramWrite", BC250_PS5_STAGE >= 5 }, { L"EnableGart", BC250_PS5_STAGE >= 5 }, { L"EnablePsp", BC250_PS5_STAGE >= 5 }, { L"EnableGfx", BC250_PS5_STAGE >= 5 },
++    { L"EnableIh", BC250_PS5_STAGE >= 5 }, { L"EnableGpuVa", BC250_PS5_STAGE >= 5 }, { L"EnableGpuSubmit", BC250_PS5_STAGE >= 5 }, { L"EnablePagingNode", BC250_PS5_STAGE >= 5 }, { L"EnableComputeQueue", BC250_PS5_STAGE >= 5 },
++#if !(defined(BC250_PS5_SCALED_MODES) && BC250_PS5_SCALED_MODES)
++    { L"EnableDisplayModes", 0 },
++#endif
++    { L"BootLogo", 0 },
++    { L"KeepLog", 1 },
++};
++static BOOLEAN Ps5GateOverride(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
++{
++    for (ULONG i = 0; i < RTL_NUMBER_OF(g_Ps5Gate); i++)
++        if (wcscmp(Name, g_Ps5Gate[i].Name) == 0) { *Value = g_Ps5Gate[i].Value; return TRUE; }
++    return FALSE;
++}
++#endif
+ ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default)
+ {
+-    ULONG value=0;NTSTATUS status=DriverStateNumber(L"",Name,TRUE,&value);
++    ULONG value=0;NTSTATUS status;
++#if defined(BC250_PS5)
++    if (Ps5GateOverride(Name, &value)) return value;
++#endif
++    status=DriverStateNumber(L"",Name,TRUE,&value);
+     if(NT_SUCCESS(status))return value;
+     if(status==STATUS_OBJECT_NAME_NOT_FOUND)return Default;
+     if(InterlockedIncrement(&g_SettingReadFailures)<=BC250_SETTING_FAILURE_LINES)
+@@ -974,6 +1079,7 @@ void GuardLog(_In_z_ const char* Format, ...)
+ 
+     KeAcquireSpinLock(&g_LogLock, &irql);
+     now = KeQueryInterruptTime();       // inside the lock, so that the times rise with the sequence numbers
++    if (TrailWanted(line)) TrailAdd(line, (ULONG)((now - g_LogStart) / 10000ull));
+     // BD-097: a summary's own lines go beside the ring, for the thread that claimed the diversion and for no
+     // other. Their sequence numbers are the summary space's, so a reader can tell them from a ring line. A DPC
+     // of that same thread's processor is not that thread's work: its line stays in the ring (see the claim above).
+@@ -2006,7 +2112,11 @@ void GuardRecordStartStarted(void)
+     GuardStartStep(NULL);
+     g_StartStatus = STATUS_SUCCESS;
+     g_StartResult = BC250_START_RESULT_STARTED;
++#if defined(BC250_PS5)
++    StartRecordWrite(L"started", TRUE, STATUS_SUCCESS);
++#else
+     StartRecordWrite(L"started", FALSE, STATUS_SUCCESS);
++#endif
+ }
+ 
+ // The start record in memory, for DxgkDdiCollectDiagnosticInfo (diag_collect.c). No lock, any IRQL, any thread:
+diff --git a/driver/kmd/hwinfo.c b/driver/kmd/hwinfo.c
+index df568d68..a7def7f6 100644
+--- a/driver/kmd/hwinfo.c
++++ b/driver/kmd/hwinfo.c
+@@ -83,6 +83,15 @@ void HardwareInfoWrite(BC250_DEVICE* Device, const UCHAR* VbiosBytes, ULONG Vbio
+         profileChip[i] = L'\0';
+         chip = profileChip;
+     }
++#if defined(BC250_PS5)
++    if (deviceId == 0x13DA || deviceId == 0x13DC) {
++        chip = L"AMD Viola";
++        RtlStringCchCopyW(adapter, RTL_NUMBER_OF(adapter), L"AMD Viola (PS5 Pro Custom GPU)");
++    } else if (deviceId == 0x13FC || deviceId == 0x13DB || deviceId == 0x13F9 || deviceId == 0x13FA || deviceId == 0x13FB) {
++        chip = L"AMD Oberon";
++        RtlStringCchCopyW(adapter, RTL_NUMBER_OF(adapter), L"AMD Oberon (PS5 Custom GPU)");
++    } else
++#endif
+     if (chip)
+         RtlStringCchPrintfW(adapter, RTL_NUMBER_OF(adapter), L"AMD %s", chip);
+     else if (deviceId)
+diff --git a/driver/kmd/mmio.c b/driver/kmd/mmio.c
+index daab0c6c..b441e95e 100644
+--- a/driver/kmd/mmio.c
++++ b/driver/kmd/mmio.c
+@@ -148,6 +148,10 @@ NTSTATUS MmioStart(_Inout_ BC250_DEVICE* Device)
+     Device->DcnScanoutRemaps = 0;
+     Device->DcnScanoutMapFailed = 0;
+     RtlZeroMemory(&Device->DcnBlitMaps, sizeof(Device->DcnBlitMaps));    // BD-289: released by DcnUnmapScanout too
++#if defined(BC250_PS5) && (!defined(BC250_PS5_STAGE) || BC250_PS5_STAGE < 1)
++    GuardLog("mmio: PS5 port stage 0, register BAR not mapped");
++    return STATUS_SUCCESS;
++#endif
+     if (GuardReadSetting(L"EnableMmio", 0) != 1) return STATUS_SUCCESS;        // the gate is closed: M3 behaviour
+ 
+     status = FindRegisterBar(Device, &start);
+@@ -178,6 +182,15 @@ NTSTATUS MmioStart(_Inout_ BC250_DEVICE* Device)
+     Device->VidPnFlipEnabled = Device->DcnWriteEnabled && (GuardReadSetting(L"EnableVidPnFlip", 0) == 1);
+     GuardLog("mmio: BAR5 at 0x%08X mapped, writes %s, dcn writes %s, vidpn flip %s", start.LowPart, Device->MmioWriteEnabled ? "allowed" : "off",
+              Device->DcnWriteEnabled ? "allowed" : "off", Device->VidPnFlipEnabled ? "allowed" : "off");
++#if defined(BC250_PS5)
++    GuardLog("mmio: PS5 stage 1 probe GRBM_STATUS=0x%08X OTG0_CONTROL=0x%08X OTG1_CONTROL=0x%08X",
++             Device->Mmio[BC250_REG_GC_GRBM_STATUS / 4], Device->Mmio[BC250_REG_DMU_OTG0_OTG_CONTROL / 4],
++             Device->Mmio[BC250_REG_DMU_OTG1_OTG_CONTROL / 4]);
++#if (!defined(BC250_PS5_MMIO_KEEP) || BC250_PS5_MMIO_KEEP == 0) && BC250_PS5_STAGE < 2
++    MmioStop(Device);
++    GuardLog("mmio: PS5 stage 1a, probe done, register BAR unmapped again");
++#endif
++#endif
+     return STATUS_SUCCESS;
+ }
+ 
+diff --git a/driver/kmd/ps5_direct_load.c b/driver/kmd/ps5_direct_load.c
+new file mode 100644
+index 00000000..d31511b8
+--- /dev/null
++++ b/driver/kmd/ps5_direct_load.c
+@@ -0,0 +1,146 @@
++// PS5 port (08.11.2026): direct (non-PSP) microcode load for the PS5 GPU, replacing Nagi's PSP path.
++//
++// The PS5 cannot use the BC-250 PSP firmware load. PS5 Linux (CONFIG_X86_PS5) uses AMDGPU_FW_LOAD_DIRECT; our lab
++// driver proved the same sequence on this exact console (SDMA G3 + GFX G4 passed, fast15/evidence). This wraps the
++// proven, self-contained lab loader (kmd/ps5lab/gfx10-ucode.c, GPL-2.0, amdgpu-derived) with a ps5_reg_ops over
++// Nagi's BAR5 mapping. Compiled only on the PS5 build; executed only behind BC250_PS5_POST_EXECUTE, inside the full
++// WDDM start where the GFX engine is being brought up (NOT in display-only, where it would reset the live desktop).
++//
++// Register indices are DWORDs: lab dword d == Device->Mmio[d] (byte offset d*4), identical to Nagi's MmioRead.
++#include <ntifs.h>
++#include "bc250kmd.h"
++
++#if defined(BC250_PS5)
++#include "ps5lab/gfx10-ucode.h"
++#include "ps5lab/gfx-cp-ucode.h"
++
++static uint32_t Ps5RegRd(void *ctx, uint32_t dw)
++{
++    return READ_REGISTER_ULONG((PULONG)&((volatile ULONG *)ctx)[dw]);
++}
++static void Ps5RegWr(void *ctx, uint32_t dw, uint32_t value)
++{
++    WRITE_REGISTER_ULONG((PULONG)&((volatile ULONG *)ctx)[dw], value);
++}
++
++static BOOLEAN s_Ps5MecLoaded = FALSE;
++
++// Arm the verified fixed GC segment bases (0x1260/0xA000) the lab loader needs; refuses any other value.
++NTSTATUS Ps5DirectLoadArm(void)
++{
++    s_Ps5MecLoaded = FALSE;
++    if (ps5_set_gc_bases(PS5_GC_SEG0_FIXED, PS5_GC_SEG1_FIXED) != 0) {
++        GuardLog("ps5direct: gc bases refused");
++        return STATUS_DEVICE_CONFIGURATION_ERROR;
++    }
++    GuardLog("ps5direct: gc bases armed 0x%X/0x%X", PS5_GC_SEG0_FIXED, PS5_GC_SEG1_FIXED);
++    return STATUS_SUCCESS;
++}
++
++// gfx_v10_0_disable_gpa_mode (FW_LOAD_DIRECT): set GPA_OVERRIDE (bit 3) in CPG/CPC_PSP_DEBUG. On the PS5 this was
++// the cause of the GFX IP-2 hang (lab fast17-28) and MUST run before the GFX engine is brought up.
++#define PS5_REG_CPG_PSP_DEBUG (PS5_GC_SEG1 + 0x5c10u)
++#define PS5_REG_CPC_PSP_DEBUG (PS5_GC_SEG1 + 0x5c11u)
++#define PS5_GPA_OVERRIDE 0x8u
++void Ps5DirectGpaOverride(_In_ volatile ULONG *Mmio)
++{
++    ULONG cpg, cpc;
++    if (!PS5_GC_BASES_SET) { GuardLog("ps5direct: gpa override skipped, gc bases unset"); return; }
++    cpg = READ_REGISTER_ULONG((PULONG)&Mmio[PS5_REG_CPG_PSP_DEBUG]);
++    cpc = READ_REGISTER_ULONG((PULONG)&Mmio[PS5_REG_CPC_PSP_DEBUG]);
++    WRITE_REGISTER_ULONG((PULONG)&Mmio[PS5_REG_CPG_PSP_DEBUG], cpg | PS5_GPA_OVERRIDE);
++    WRITE_REGISTER_ULONG((PULONG)&Mmio[PS5_REG_CPC_PSP_DEBUG], cpc | PS5_GPA_OVERRIDE);
++    GuardLog("ps5direct: gpa override, CPG 0x%08X->0x%08X CPC 0x%08X->0x%08X", cpg, cpg | PS5_GPA_OVERRIDE, cpc, cpc | PS5_GPA_OVERRIDE);
++}
++
++// Parse one firmware blob's header (handles the $PS1 wrapper like PS5 Linux) and log the version; a cheap,
++// side-effect-free check that the DriverStore blob is the expected ucode before any register write.
++NTSTATUS Ps5DirectInspect(_In_z_ const char *Name, _In_reads_bytes_(Len) const UCHAR *Blob, _In_ ULONG Len)
++{
++    struct ps5_ucode_info info;
++    int rc = ps5_ucode_parse(Blob, Len, &info);
++    if (rc != 0) { GuardLog("ps5direct: %s parse failed rc %d", Name, rc); return STATUS_INVALID_IMAGE_FORMAT; }
++    GuardLog("ps5direct: %s ver 0x%X size %u dw off %u ip %u.%u hdr %u ps5signed %u",
++             Name, info.version, info.size_dwords, info.offset_bytes, info.ip_major, info.ip_minor,
++             info.header_major, info.ps5_signed);
++    return STATUS_SUCCESS;
++}
++
++#if defined(BC250_PS5_POST_EXECUTE) && BC250_PS5_POST_EXECUTE
++// The real direct load, GFX bring-up order (amdgpu gfx_v10 + lab G4): RLC, then SDMA. CP/MEC follow in the ring
++// bring-up (gfx-cp-ucode). Executed only in the full WDDM start after ASIC_Init (ps5_post) and the GPA override.
++NTSTATUS Ps5DirectLoadGfx(_In_ volatile ULONG *Mmio, _In_reads_bytes_(RlcLen) const UCHAR *Rlc, _In_ ULONG RlcLen,
++                          _In_reads_bytes_(SdmaLen) const UCHAR *Sdma, _In_ ULONG SdmaLen)
++{
++    struct ps5_reg_ops ops = { (void *)Mmio, Ps5RegRd, Ps5RegWr };
++    int rc;
++    if (!PS5_GC_BASES_SET) return STATUS_DEVICE_NOT_READY;
++    rc = ps5_rlc_load(&ops, Rlc, RlcLen);
++    GuardLog("ps5direct: rlc_load rc %d", rc);
++    if (rc != 0) return STATUS_UNSUCCESSFUL;
++    rc = ps5_sdma_load(&ops, 0, Sdma, SdmaLen);
++    GuardLog("ps5direct: sdma0_load rc %d", rc);
++    return rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
++// CP (PFP/ME/CE) + MEC microcode. gpuAddr = GART-visible address where the caller already staged the payload.
++NTSTATUS Ps5DirectLoadCp(_In_ volatile ULONG *Mmio, _In_ unsigned Engine, _In_reads_bytes_(Len) const UCHAR *Blob,
++                         _In_ ULONG Len, _In_ ULONGLONG GpuAddr)
++{
++    struct ps5_reg_ops ops = { (void *)Mmio, Ps5RegRd, Ps5RegWr };
++    int rc;
++    if (!PS5_GC_BASES_SET) return STATUS_DEVICE_NOT_READY;
++    rc = ps5_cp_load(&ops, (enum ps5_cp_engine)Engine, Blob, Len, GpuAddr, 10000);
++    GuardLog("ps5direct: cp_load engine %u rc %d", Engine, rc);
++    return rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
++NTSTATUS Ps5DirectLoadMec(_In_ volatile ULONG *Mmio, _In_reads_bytes_(Len) const UCHAR *Blob, _In_ ULONG Len,
++                          _In_ ULONGLONG GpuAddr)
++{
++    struct ps5_reg_ops ops = { (void *)Mmio, Ps5RegRd, Ps5RegWr };
++    int rc;
++    if (!PS5_GC_BASES_SET) return STATUS_DEVICE_NOT_READY;
++    rc = ps5_mec_load(&ops, Blob, Len, GpuAddr, 10000);
++    GuardLog("ps5direct: mec_load rc %d", rc);
++    return rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++#endif /* BC250_PS5_POST_EXECUTE: the combined wrappers above are optional; Ps5DirectLoadOne below is always built */
++
++// Dispatch one firmware image to the right direct loader, mirroring what the PSP's LOAD_IP_FW would do. type =
++// psp_gfx_fw_type (1 ME, 2 PFP, 3 CE, 4 MEC, 8 RLC_G, 9 SDMA0, 10 SDMA1). blob = full file (header), McAddr = where
++// LayOut staged the stripped payload (CP/MEC read their IC from there). RLC/SDMA load via backdoor (no McAddr).
++NTSTATUS Ps5DirectLoadOne(_In_ volatile ULONG *Mmio, _In_ ULONG Type, _In_reads_bytes_(Len) const UCHAR *Blob,
++                          _In_ ULONG Len, _In_ ULONGLONG McAddr)
++{
++    struct ps5_reg_ops ops = { (void *)Mmio, Ps5RegRd, Ps5RegWr };
++    int rc = -1;
++    if (!PS5_GC_BASES_SET) return STATUS_DEVICE_NOT_READY;
++    switch (Type) {
++    case 8:  rc = ps5_rlc_load(&ops, Blob, Len); break;                 /* RLC_G */
++    case 9:  rc = ps5_sdma_load(&ops, 0, Blob, Len); break;             /* SDMA0 */
++    case 10: rc = ps5_sdma_load(&ops, 1, Blob, Len); break;            /* SDMA1 */
++    case 2:  rc = ps5_cp_load(&ops, PS5_CP_PFP, Blob, Len, McAddr, 10000); break;
++    case 1:  rc = ps5_cp_load(&ops, PS5_CP_ME,  Blob, Len, McAddr, 10000); break;
++    case 3:  rc = ps5_cp_load(&ops, PS5_CP_CE,  Blob, Len, McAddr, 10000); break;
++    case 4:                                                             /* MEC1 / MEC2 */
++        if (!s_Ps5MecLoaded) {
++            rc = ps5_mec_load(&ops, Blob, Len, McAddr, 10000);
++            if (rc == 0) s_Ps5MecLoaded = TRUE;
++        } else {
++            GuardLog("ps5direct: fw type 4 (MEC2 identical to MEC1) already loaded, skipping redundant load");
++            return STATUS_SUCCESS;
++        }
++        break;
++    case 5: /* CP_MEC_ME1_JT */
++    case 6: /* CP_MEC_ME2_JT */
++        GuardLog("ps5direct: fw type %u (MEC JT) included in MEC load, acknowledged", Type);
++        return STATUS_SUCCESS;
++    default:
++        GuardLog("ps5direct: unknown fw type %u refused", Type);
++        return STATUS_NOT_SUPPORTED;
++    }
++    GuardLog("ps5direct: load type %u (%u bytes, mc 0x%llX) rc %d", Type, Len, McAddr, rc);
++    return rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++#endif /* BC250_PS5 */
+diff --git a/driver/kmd/ps5_platform.c b/driver/kmd/ps5_platform.c
+index f3e7782a..c3f335c7 100644
+--- a/driver/kmd/ps5_platform.c
++++ b/driver/kmd/ps5_platform.c
+@@ -555,6 +555,10 @@ static const BC250_DISPLAY_BRIDGE_OPS g_Bc250Ps5BridgeOps = {
+ 
+ BOOLEAN Ps5PlatformBind(struct _BC250_DEVICE* Device)
+ {
++#if defined(BC250_PS5)
++    UNREFERENCED_PARAMETER(Device);
++    return FALSE;
++#else
+     if (!Device || !Device->Profile) return FALSE;
+     if (Device->Profile->PlatformKind != BC250_PLATFORM_PS5_OBERON ||
+         Device->Profile->DisplayRoute != BC250_DISPLAY_EXTERNAL_BRIDGE) {
+@@ -562,4 +566,5 @@ BOOLEAN Ps5PlatformBind(struct _BC250_DEVICE* Device)
+     }
+     Device->DisplayBridgeOps = &g_Bc250Ps5BridgeOps;
+     return TRUE;
++#endif
+ }
+diff --git a/driver/kmd/ps5_post.c b/driver/kmd/ps5_post.c
+new file mode 100644
+index 00000000..5e54b6d8
+--- /dev/null
++++ b/driver/kmd/ps5_post.c
+@@ -0,0 +1,242 @@
++// PS5 port (08.11.2026): VBIOS ASIC_Init ("GPU posting") on the PS5 GPU before any owner touches memory.
++//
++// Why: after the GameOS handoff the PS5 GPU is not posted; every GC memory request hangs (fast15, 07.11.2026). Our
++// ps5gpulab proved the cure on this console: ATOM command table 0 (ASIC_Init) from the platform VBIOS with parameters
++// {0x00004E20, 0x20004E20} - 3948 steps, 52 reads, 213 writes, status 0; it programs GCMC/MMHUB FB location
++// 0xF400..0xF41F (512 MiB at MC 0xF4_0000_0000). The BC-250 does not need this because its BIOS posts the GPU.
++//
++// Source of the image: ps5-vbios.bin next to bc250kmd.sys (driver image directory), read once in DriverEntry
++// (Ps5PostLoadImage); v10.14 falls back to \SystemRoot\System32\drivers\ps5-vbios.bin. The PS5 ROM's PCIR names 1002:13E9, not the PnP id 13FC. Register policy = the proven lab
++// policy: any DWORD inside BAR5; PLL/MC paths of the interpreter stay unsupported (atom_no_read/write).
++#include <ntifs.h>
++#include "bc250kmd.h"
++#include "../shim/bc250_atom.h"
++#include "regs.generated.h"
++#ifndef BC250_BAR5_LENGTH
++#define BC250_BAR5_LENGTH 0x80000ul   /* = mmio.c */
++#endif
++
++#if defined(BC250_PS5)
++#ifndef BC250_PS5_STAGE
++#define BC250_PS5_STAGE 0
++#endif
++#define PS5_POST_TAG 'tsP5'
++#define PS5_VBIOS_MAX (128u * 1024u)
++#define PS5_VBIOS_DEVICE 0x13E9u
++
++static UCHAR* g_Ps5Vbios;
++static ULONG g_Ps5VbiosLength;
++
++void Ps5PostLoadImage(_In_ PDRIVER_OBJECT DriverObject)
++{
++    HANDLE dir = NULL, file = NULL;
++    OBJECT_ATTRIBUTES attributes;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++    FILE_STANDARD_INFORMATION info;
++    NTSTATUS status;
++
++    if (BC250_PS5_STAGE < 3 || g_Ps5Vbios != NULL) return;
++    /* v10.14: 1) next to bc250kmd.sys (driver store, older packages), 2) \SystemRoot\System32\drivers\ps5-vbios.bin
++     * (v1.0 packages: the VBIOS is per console and cannot be in the host-signed catalog; the installer copies it there). */
++    status = IoGetDriverDirectory(DriverObject, DriverDirectoryImage, 0, &dir);
++    if (NT_SUCCESS(status)) {
++        RtlInitUnicodeString(&name, L"ps5-vbios.bin");
++        InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dir, NULL);
++        status = ZwCreateFile(&file, GENERIC_READ | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
++                              FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
++        ZwClose(dir);
++    }
++    if (!NT_SUCCESS(status)) {
++        NTSTATUS first = status;
++        RtlInitUnicodeString(&name, L"\\SystemRoot\\System32\\drivers\\ps5-vbios.bin");
++        InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
++        status = ZwCreateFile(&file, GENERIC_READ | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
++                              FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
++        if (!NT_SUCCESS(status)) {
++            GuardLog("ps5post: ps5-vbios.bin not opened (driver store 0x%08X, System32\\drivers 0x%08X)", (ULONG)first, (ULONG)status);
++            return;
++        }
++        GuardLog("ps5post: ps5-vbios.bin from System32\\drivers");
++    }
++    status = ZwQueryInformationFile(file, &io, &info, sizeof(info), FileStandardInformation);
++    if (NT_SUCCESS(status) && (info.EndOfFile.QuadPart < 512 || info.EndOfFile.QuadPart > PS5_VBIOS_MAX)) status = STATUS_INVALID_IMAGE_FORMAT;
++    if (NT_SUCCESS(status)) {
++        g_Ps5Vbios = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)info.EndOfFile.QuadPart, PS5_POST_TAG);
++        if (g_Ps5Vbios == NULL) status = STATUS_INSUFFICIENT_RESOURCES;
++    }
++    if (NT_SUCCESS(status)) {
++        LARGE_INTEGER offset = {0};
++        status = ZwReadFile(file, NULL, NULL, NULL, &io, g_Ps5Vbios, (ULONG)info.EndOfFile.QuadPart, &offset, NULL);
++        if (NT_SUCCESS(status) && io.Information != (ULONG_PTR)info.EndOfFile.QuadPart) status = STATUS_END_OF_FILE;
++    }
++    ZwClose(file);
++    if (!NT_SUCCESS(status)) {
++        if (g_Ps5Vbios) { ExFreePoolWithTag(g_Ps5Vbios, PS5_POST_TAG); g_Ps5Vbios = NULL; }
++        GuardLog("ps5post: ps5-vbios.bin not read 0x%08X", (ULONG)status);
++        return;
++    }
++    g_Ps5VbiosLength = (ULONG)info.EndOfFile.QuadPart;
++    GuardLog("ps5post: ps5-vbios.bin loaded, %lu bytes", g_Ps5VbiosLength);
++}
++
++void Ps5PostFreeImage(void)
++{
++    if (g_Ps5Vbios) { ExFreePoolWithTag(g_Ps5Vbios, PS5_POST_TAG); g_Ps5Vbios = NULL; g_Ps5VbiosLength = 0; }
++}
++
++typedef struct { volatile ULONG* Mmio; } PS5_POST_IO;
++static int PostOwned(void* c) { UNREFERENCED_PARAMETER(c); return KeGetCurrentIrql() == PASSIVE_LEVEL; }
++static int PostAllowed(void* c, uint32_t dword, int write) { UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(write); return dword < BC250_BAR5_LENGTH / 4; }
++static int PostRead(void* c, uint32_t dword, uint32_t* v) { *v = READ_REGISTER_ULONG((PULONG)&((PS5_POST_IO*)c)->Mmio[dword]); return 0; }
++static int PostWrite(void* c, uint32_t dword, uint32_t v) { WRITE_REGISTER_ULONG((PULONG)&((PS5_POST_IO*)c)->Mmio[dword], v); return 0; }
++static uint64_t PostNowUs(void* c) { UNREFERENCED_PARAMETER(c); return KeQueryInterruptTime() / 10; }
++static int PostDelayUs(void* c, uint32_t us)
++{
++    UNREFERENCED_PARAMETER(c);
++    if (us <= 50) KeStallExecutionProcessor(us);
++    else { LARGE_INTEGER t; t.QuadPart = -10ll * (LONGLONG)us; KeDelayExecutionThread(KernelMode, FALSE, &t); }
++    return 0;
++}
++
++/* 0.7.216.1252: Base/Slim PS5 VBIOS carries PCIR 1002:13E9; PS5 Pro (Viola, 53760-byte ROM) may carry its
++ * own PCI device ID (13DA/13DC) or another PS5 13xx ID. Try 13E9 first, then the adapter's PCI Device ID
++ * and known PS5/Pro GPU IDs while still enforcing full 55AA/ATOM/checksum/vendor 0x1002 validation. */
++static BC250_ATOM_STATUS Ps5OpenVbios(_In_ const BC250_DEVICE* Device, _Out_ BC250_ATOM_IMAGE* Image)
++{
++    BC250_ATOM_STATUS s = Bc250AtomImageOpen(g_Ps5Vbios, g_Ps5VbiosLength, 0x1002, PS5_VBIOS_DEVICE, Image);
++    if (s == BC250_ATOM_IDENTITY_MISMATCH) {
++        UCHAR pci[2] = { 0 };
++        ULONG got = 0;
++        USHORT devId = 0;
++        if (Device && Device->Dxgk.DxgkCbReadDeviceSpace &&
++            NT_SUCCESS(Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle,
++                DXGK_WHICHSPACE_CONFIG, pci, 2, 2, &got)) && got == 2) {
++            devId = (USHORT)pci[0] | ((USHORT)pci[1] << 8);
++            if (devId != 0 && devId != PS5_VBIOS_DEVICE)
++                s = Bc250AtomImageOpen(g_Ps5Vbios, g_Ps5VbiosLength, 0x1002, devId, Image);
++        }
++        if (s == BC250_ATOM_IDENTITY_MISMATCH) {
++            static const USHORT kAltIds[] = { 0x13DAu, 0x13DCu, 0x13DBu, 0x13FCu, 0x13FEu, 0x13E8u };
++            for (ULONG i = 0; i < RTL_NUMBER_OF(kAltIds); i++) {
++                s = Bc250AtomImageOpen(g_Ps5Vbios, g_Ps5VbiosLength, 0x1002, kAltIds[i], Image);
++                if (s != BC250_ATOM_IDENTITY_MISMATCH) break;
++            }
++        }
++    }
++    return s;
++}
++
++NTSTATUS Ps5PostAsic(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_ATOM_IMAGE image;
++    BC250_ATOM_PLAN* plan = NULL;
++    void* workspace = NULL;
++    BC250_ATOM_RESULT result;
++    BC250_ATOM_STATUS s;
++    NTSTATUS status = STATUS_SUCCESS;
++    PS5_POST_IO ctx;
++    BC250_ATOM_CALLBACKS io;
++    BC250_ATOM_LIMITS limits = { 100000u, 2000000u, 2000000u };   // Instructions, DelayUs, ElapsedUs; shim hard-caps elapsed at 2 s
++    uint32_t params[2] = { 0x00004E20u, 0x20004E20u };   // engine 200 MHz; memory 200 MHz + DRAM self-refresh exit
++
++    if (BC250_PS5_STAGE < 3) return STATUS_SUCCESS;
++    // POST changes display state. A display-only fallback must never execute it.
++    if (BC250_PS5_STAGE >= 5 && !WddmFullTableSelected()) return STATUS_SUCCESS;
++    if (Device->Mmio == NULL) { GuardLog("ps5post: skipped, no BAR5"); return BC250_PS5_STAGE >= 5 ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS; }
++    if (g_Ps5Vbios == NULL) { GuardLog("ps5post: skipped, no VBIOS image"); return BC250_PS5_STAGE >= 5 ? STATUS_INVALID_IMAGE_FORMAT : STATUS_SUCCESS; }
++    RtlZeroMemory(&result, sizeof(result));
++    s = Ps5OpenVbios(Device, &image);
++    if (s != BC250_ATOM_OK) {
++        /* v10.15: name the reason; the image check covers only the declared ROM length (byte 2 x 512), bytes behind it are ignored */
++        static const char* const names[] = { "ok", "argument", "bounds (ROM length/PCIR/ATOM header)", "signature (no 55AA/ATOM)",
++            "checksum (8-bit sum over the ROM image is not 0 - raw shadow copy? use firmware r5.19 or later)", "identity mismatch (not 1002:13E9)" };
++        GuardLog("ps5post: image refused, atom status %u = %s (file %lu bytes, ROM image %lu bytes)", (UINT)s,
++                 (UINT)s < RTL_NUMBER_OF(names) ? names[s] : "other", g_Ps5VbiosLength,
++                 g_Ps5VbiosLength >= 3 ? (ULONG)g_Ps5Vbios[2] * 512u : 0ul);
++        return BC250_PS5_STAGE >= 5 ? STATUS_INVALID_IMAGE_FORMAT : STATUS_SUCCESS;
++    }
++    plan = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*plan), PS5_POST_TAG);
++    workspace = ExAllocatePool2(POOL_FLAG_NON_PAGED, Bc250AtomContextSize(), PS5_POST_TAG);
++    if (plan == NULL || workspace == NULL) { GuardLog("ps5post: no memory"); status = STATUS_INSUFFICIENT_RESOURCES; goto done; }
++    s = Bc250AtomPreflight(&image, 0, plan);
++    if (s != BC250_ATOM_OK) {
++        GuardLog("ps5post: ASIC_Init preflight refused, status %u table %u offset 0x%X", (UINT)s, plan->FailedTable, plan->FailedOffset);
++        goto done;
++    }
++    ctx.Mmio = Device->Mmio;
++    io.Context = &ctx; io.Owned = PostOwned; io.Allowed = PostAllowed; io.Read = PostRead; io.Write = PostWrite;
++    io.NowUs = PostNowUs; io.DelayUs = PostDelayUs;
++    /* Stage 3 default is a DRY RUN: the preflight above already proved Nagi's ATOM interpreter accepts the PS5 VBIOS
++     * and can plan ASIC_Init (table 0). We deliberately do NOT execute it in the display-only KMD: ASIC_Init writes the
++     * DCN/display block and would reset the live desktop (GameOS already posted the GPU; VRAM is programmed, FB 0xF400).
++     * The real POST belongs in the full-WDDM direct-load path. Build with BC250_PS5_POST_EXECUTE=1 to run it there. */
++    (void)io; (void)params; (void)limits; (void)result; (void)s;
++    GuardLog("ps5post: dry run OK, ASIC_Init table planned (%lu tables, FailedOffset 0x%X), GRBM_STATUS 0x%08X FB 0x%08X..0x%08X",
++             plan->TableCount, plan->FailedOffset, Device->Mmio[BC250_REG_GC_GRBM_STATUS / 4],
++             Device->Mmio[BC250_REG_GC_GCMC_VM_FB_LOCATION_BASE / 4], Device->Mmio[BC250_REG_GC_GCMC_VM_FB_LOCATION_TOP / 4]);
++#if (defined(BC250_PS5_POST_EXECUTE) && BC250_PS5_POST_EXECUTE) || (defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5)
++    if (!WddmFullTableSelected()) { status = STATUS_INVALID_DEVICE_STATE; goto done; }
++    ctx.Mmio = Device->Mmio;
++    io.Context = &ctx; io.Owned = PostOwned; io.Allowed = PostAllowed; io.Read = PostRead; io.Write = PostWrite;
++    io.NowUs = PostNowUs; io.DelayUs = PostDelayUs;
++    GuardLog("ps5post: ASIC_Init EXECUTE, before GRBM_STATUS 0x%08X", Device->Mmio[BC250_REG_GC_GRBM_STATUS / 4]);
++    s = Bc250AtomExecute(workspace, Bc250AtomContextSize(), &image, 0, plan, &io, &limits, params, sizeof(params), &result);
++    if (s != BC250_ATOM_OK) status = STATUS_DEVICE_HARDWARE_ERROR;
++    GuardLog("ps5post: ASIC_Init status %u, %lu instr, %lu reads, %lu writes, %lu us delay, %llu us, last reg 0x%X table %lu off 0x%X",
++             (UINT)s, result.Instructions, result.Reads, result.Writes, result.DelayUs, result.ElapsedUs, result.Register,
++             result.Table, result.Offset);
++    GuardLog("ps5post: after GRBM_STATUS 0x%08X FB_BASE 0x%08X FB_TOP 0x%08X", Device->Mmio[BC250_REG_GC_GRBM_STATUS / 4],
++             Device->Mmio[BC250_REG_GC_GCMC_VM_FB_LOCATION_BASE / 4], Device->Mmio[BC250_REG_GC_GCMC_VM_FB_LOCATION_TOP / 4]);
++#endif
++done:
++    if (workspace) ExFreePoolWithTag(workspace, PS5_POST_TAG);
++    if (plan) ExFreePoolWithTag(plan, PS5_POST_TAG);
++    return BC250_PS5_STAGE >= 5 ? status : STATUS_SUCCESS; // preserve the stage-3 diagnostic-only contract
++}
++
++/* v10.18 (G05 K4): one ATOM command table of the platform VBIOS with the POST register policy (any DWORD inside BAR5),
++ * for the hotplug mode change: table 12 SetPixelClock, the firmware's call (ps5-native-dp-video.h Ps5NativeDpArmTiming,
++ * Ps5AtomExecute(Pci,Rom,65536,12,Clock,4)). PASSIVE only. */
++NTSTATUS Ps5AtomRunTable(_Inout_ BC250_DEVICE* Device, ULONG Root, _Inout_updates_bytes_(Bytes) PVOID Params, ULONG Bytes)
++{
++    BC250_ATOM_IMAGE image;
++    BC250_ATOM_PLAN* plan = NULL;
++    void* workspace = NULL;
++    BC250_ATOM_RESULT result;
++    BC250_ATOM_STATUS s;
++    PS5_POST_IO ctx;
++    BC250_ATOM_CALLBACKS io;
++    BC250_ATOM_LIMITS limits = { 100000u, 2000000u, 2000000u };
++    NTSTATUS status = STATUS_DEVICE_HARDWARE_ERROR;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
++    if (Device->Mmio == NULL || g_Ps5Vbios == NULL) return STATUS_DEVICE_NOT_READY;
++    RtlZeroMemory(&result, sizeof(result));
++    if (Ps5OpenVbios(Device, &image) != BC250_ATOM_OK) return STATUS_INVALID_IMAGE_FORMAT;
++    plan = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*plan), PS5_POST_TAG);
++    workspace = ExAllocatePool2(POOL_FLAG_NON_PAGED, Bc250AtomContextSize(), PS5_POST_TAG);
++    if (plan == NULL || workspace == NULL) { status = STATUS_INSUFFICIENT_RESOURCES; goto done; }
++    s = Bc250AtomPreflight(&image, Root, plan);
++    if (s != BC250_ATOM_OK) {
++        GuardLog("ps5 atom: table %lu preflight refused, status %u table %u offset 0x%X", Root, (UINT)s, plan->FailedTable, plan->FailedOffset);
++        status = STATUS_NOT_SUPPORTED; goto done;
++    }
++    ctx.Mmio = Device->Mmio;
++    io.Context = &ctx; io.Owned = PostOwned; io.Allowed = PostAllowed; io.Read = PostRead; io.Write = PostWrite;
++    io.NowUs = PostNowUs; io.DelayUs = PostDelayUs;
++    s = Bc250AtomExecute(workspace, Bc250AtomContextSize(), &image, Root, plan, &io, &limits, Params, Bytes, &result);
++    GuardLog("ps5 atom: table %lu status %u, %lu instr, %lu reads, %lu writes, %llu us", Root, (UINT)s, result.Instructions,
++             result.Reads, result.Writes, result.ElapsedUs);
++    if (s == BC250_ATOM_OK) status = STATUS_SUCCESS;
++done:
++    if (workspace) ExFreePoolWithTag(workspace, PS5_POST_TAG);
++    if (plan) ExFreePoolWithTag(plan, PS5_POST_TAG);
++    return status;
++}
++#else
++NTSTATUS Ps5AtomRunTable(_Inout_ BC250_DEVICE* Device, ULONG Root, PVOID Params, ULONG Bytes)
++{ UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Root); UNREFERENCED_PARAMETER(Params); UNREFERENCED_PARAMETER(Bytes); return STATUS_NOT_SUPPORTED; }
++void Ps5PostLoadImage(_In_ PDRIVER_OBJECT DriverObject) { UNREFERENCED_PARAMETER(DriverObject); }
++void Ps5PostFreeImage(void) { }
++NTSTATUS Ps5PostAsic(_Inout_ BC250_DEVICE* Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
++#endif
+diff --git a/driver/kmd/ps5lab/gc10-regs.h b/driver/kmd/ps5lab/gc10-regs.h
+new file mode 100644
+index 00000000..47cfbcbc
+--- /dev/null
++++ b/driver/kmd/ps5lab/gc10-regs.h
+@@ -0,0 +1,506 @@
++/* gc10-regs.h - GENERATED by gen-gc10-regs.py from amdgpu gc_10_1_0_{offset,sh_mask,default}.h. Do not edit. */
++#ifndef PS5_GC10_REGS_H
++#define PS5_GC10_REGS_H
++#define mmGCMC_VM_FB_LOCATION_BASE 0x1720u
++#define mmGCMC_VM_FB_LOCATION_BASE_BASE_IDX 0
++#define mmGCMC_VM_FB_LOCATION_TOP 0x1721u
++#define mmGCMC_VM_FB_LOCATION_TOP_BASE_IDX 0
++#define mmGCMC_VM_FB_OFFSET 0x170bu
++#define mmGCMC_VM_FB_OFFSET_BASE_IDX 0
++#define mmGCMC_VM_AGP_BASE 0x1724u
++#define mmGCMC_VM_AGP_BASE_BASE_IDX 0
++#define mmGCMC_VM_AGP_BOT 0x1723u
++#define mmGCMC_VM_AGP_BOT_BASE_IDX 0
++#define mmGCMC_VM_AGP_TOP 0x1722u
++#define mmGCMC_VM_AGP_TOP_BASE_IDX 0
++#define mmGCMC_VM_SYSTEM_APERTURE_LOW_ADDR 0x1725u
++#define mmGCMC_VM_SYSTEM_APERTURE_LOW_ADDR_BASE_IDX 0
++#define mmGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR 0x1726u
++#define mmGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR_BASE_IDX 0
++#define mmGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB 0x170cu
++#define mmGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB_BASE_IDX 0
++#define mmGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB 0x170du
++#define mmGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB_BASE_IDX 0
++#define mmGCMC_VM_MX_L1_TLB_CNTL 0x1727u
++#define mmGCMC_VM_MX_L1_TLB_CNTL_BASE_IDX 0
++#define mmGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 0x168bu
++#define mmGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0x168cu
++#define mmGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0x16abu
++#define mmGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0x16acu
++#define mmGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x16cbu
++#define mmGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0x16ccu
++#define mmGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_CONTEXT0_CNTL 0x1620u
++#define mmGCVM_CONTEXT0_CNTL_BASE_IDX 0
++#define mmGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32 0x15efu
++#define mmGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32 0x15f0u
++#define mmGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_L2_PROTECTION_FAULT_CNTL2 0x15e9u
++#define mmGCVM_L2_PROTECTION_FAULT_CNTL2_BASE_IDX 0
++#define mmGCVM_L2_CNTL 0x15e0u
++#define mmGCVM_L2_CNTL_BASE_IDX 0
++#define mmGCVM_L2_CNTL2 0x15e1u
++#define mmGCVM_L2_CNTL2_BASE_IDX 0
++#define mmGCVM_L2_CNTL3 0x15e2u
++#define mmGCVM_L2_CNTL3_BASE_IDX 0
++#define mmGCVM_L2_CNTL4 0x15f8u
++#define mmGCVM_L2_CNTL4_BASE_IDX 0
++#define mmGCVM_L2_CNTL5 0x1601u
++#define mmGCVM_L2_CNTL5_BASE_IDX 0
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32 0x15f2u
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32 0x15f3u
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32 0x15f4u
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32 0x15f5u
++#define mmGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32 0x15f6u
++#define mmGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32_BASE_IDX 0
++#define mmGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32 0x15f7u
++#define mmGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32_BASE_IDX 0
++#define mmGCVM_CONTEXT1_CNTL 0x1621u
++#define mmGCVM_CONTEXT1_CNTL_BASE_IDX 0
++#define mmGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32 0x16adu
++#define mmGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32 0x16aeu
++#define mmGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32 0x16cdu
++#define mmGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32 0x16ceu
++#define mmGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32 0x1667u
++#define mmGCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32_BASE_IDX 0
++#define mmGCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32 0x1668u
++#define mmGCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32_BASE_IDX 0
++#define mmGCVM_INVALIDATE_ENG0_REQ 0x1643u
++#define mmGCVM_INVALIDATE_ENG0_REQ_BASE_IDX 0
++#define mmGCVM_INVALIDATE_ENG0_ACK 0x1655u
++#define mmGCVM_INVALIDATE_ENG0_ACK_BASE_IDX 0
++#define mmGCVM_INVALIDATE_ENG1_REQ 0x1644u
++#define mmGCVM_INVALIDATE_ENG1_REQ_BASE_IDX 0
++#define mmGCVM_CONTEXT2_CNTL 0x1622u
++#define mmGCVM_CONTEXT2_CNTL_BASE_IDX 0
++#define mmGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32 0x168du
++#define mmGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32 0x168eu
++#define mmGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32_BASE_IDX 0
++#define mmGCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32 0x1669u
++#define mmGCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32_BASE_IDX 0
++#define mmGRBM_STATUS 0x0da4u
++#define mmGRBM_STATUS_BASE_IDX 0
++#define mmSDMA0_SEM_WAIT_FAIL_TIMER_CNTL 0x0021u
++#define mmSDMA0_SEM_WAIT_FAIL_TIMER_CNTL_BASE_IDX 0
++#define mmSDMA0_GFX_RB_CNTL 0x0080u
++#define mmSDMA0_GFX_RB_CNTL_BASE_IDX 0
++#define mmSDMA0_GFX_RB_RPTR 0x0083u
++#define mmSDMA0_GFX_RB_RPTR_BASE_IDX 0
++#define mmSDMA0_GFX_RB_RPTR_HI 0x0084u
++#define mmSDMA0_GFX_RB_RPTR_HI_BASE_IDX 0
++#define mmSDMA0_GFX_RB_WPTR 0x0085u
++#define mmSDMA0_GFX_RB_WPTR_BASE_IDX 0
++#define mmSDMA0_GFX_RB_WPTR_HI 0x0086u
++#define mmSDMA0_GFX_RB_WPTR_HI_BASE_IDX 0
++#define mmSDMA0_GFX_RB_WPTR_POLL_ADDR_LO 0x00b3u
++#define mmSDMA0_GFX_RB_WPTR_POLL_ADDR_LO_BASE_IDX 0
++#define mmSDMA0_GFX_RB_WPTR_POLL_ADDR_HI 0x00b2u
++#define mmSDMA0_GFX_RB_WPTR_POLL_ADDR_HI_BASE_IDX 0
++#define mmSDMA0_GFX_RB_WPTR_POLL_CNTL 0x0087u
++#define mmSDMA0_GFX_RB_WPTR_POLL_CNTL_BASE_IDX 0
++#define mmSDMA0_GFX_RB_RPTR_ADDR_HI 0x0088u
++#define mmSDMA0_GFX_RB_RPTR_ADDR_HI_BASE_IDX 0
++#define mmSDMA0_GFX_RB_RPTR_ADDR_LO 0x0089u
++#define mmSDMA0_GFX_RB_RPTR_ADDR_LO_BASE_IDX 0
++#define mmSDMA0_GFX_RB_BASE 0x0081u
++#define mmSDMA0_GFX_RB_BASE_BASE_IDX 0
++#define mmSDMA0_GFX_RB_BASE_HI 0x0082u
++#define mmSDMA0_GFX_RB_BASE_HI_BASE_IDX 0
++#define mmSDMA0_GFX_MINOR_PTR_UPDATE 0x00b5u
++#define mmSDMA0_GFX_MINOR_PTR_UPDATE_BASE_IDX 0
++#define mmSDMA0_GFX_DOORBELL 0x0092u
++#define mmSDMA0_GFX_DOORBELL_BASE_IDX 0
++#define mmSDMA0_CNTL 0x001cu
++#define mmSDMA0_CNTL_BASE_IDX 0
++#define mmSDMA0_UTCL1_CNTL 0x003cu
++#define mmSDMA0_UTCL1_CNTL_BASE_IDX 0
++#define mmSDMA0_UTCL1_PAGE 0x0048u
++#define mmSDMA0_UTCL1_PAGE_BASE_IDX 0
++#define mmSDMA0_GFX_IB_CNTL 0x008au
++#define mmSDMA0_GFX_IB_CNTL_BASE_IDX 0
++#define mmSDMA0_F32_CNTL 0x002au
++#define mmSDMA0_F32_CNTL_BASE_IDX 0
++#define mmCP_ME_CNTL 0x0f56u
++#define mmCP_ME_CNTL_BASE_IDX 0
++#define mmCP_PFP_IC_OP_CNTL 0x5843u
++#define mmCP_PFP_IC_OP_CNTL_BASE_IDX 1
++#define mmCP_PFP_IC_BASE_CNTL 0x5842u
++#define mmCP_PFP_IC_BASE_CNTL_BASE_IDX 1
++#define mmCP_PFP_IC_BASE_LO 0x5840u
++#define mmCP_PFP_IC_BASE_LO_BASE_IDX 1
++#define mmCP_PFP_IC_BASE_HI 0x5841u
++#define mmCP_PFP_IC_BASE_HI_BASE_IDX 1
++#define mmCP_HYP_PFP_UCODE_ADDR 0x5814u
++#define mmCP_HYP_PFP_UCODE_ADDR_BASE_IDX 1
++#define mmCP_HYP_PFP_UCODE_DATA 0x5815u
++#define mmCP_HYP_PFP_UCODE_DATA_BASE_IDX 1
++#define mmCP_ME_IC_OP_CNTL 0x5847u
++#define mmCP_ME_IC_OP_CNTL_BASE_IDX 1
++#define mmCP_ME_IC_BASE_CNTL 0x5846u
++#define mmCP_ME_IC_BASE_CNTL_BASE_IDX 1
++#define mmCP_ME_IC_BASE_LO 0x5844u
++#define mmCP_ME_IC_BASE_LO_BASE_IDX 1
++#define mmCP_ME_IC_BASE_HI 0x5845u
++#define mmCP_ME_IC_BASE_HI_BASE_IDX 1
++#define mmCP_HYP_ME_UCODE_ADDR 0x5816u
++#define mmCP_HYP_ME_UCODE_ADDR_BASE_IDX 1
++#define mmCP_HYP_ME_UCODE_DATA 0x5817u
++#define mmCP_HYP_ME_UCODE_DATA_BASE_IDX 1
++#define mmCP_CE_IC_OP_CNTL 0x584bu
++#define mmCP_CE_IC_OP_CNTL_BASE_IDX 1
++#define mmCP_CE_IC_BASE_CNTL 0x584au
++#define mmCP_CE_IC_BASE_CNTL_BASE_IDX 1
++#define mmCP_CE_IC_BASE_LO 0x5848u
++#define mmCP_CE_IC_BASE_LO_BASE_IDX 1
++#define mmCP_CE_IC_BASE_HI 0x5849u
++#define mmCP_CE_IC_BASE_HI_BASE_IDX 1
++#define mmCP_HYP_CE_UCODE_ADDR 0x5818u
++#define mmCP_HYP_CE_UCODE_ADDR_BASE_IDX 1
++#define mmCP_HYP_CE_UCODE_DATA 0x5819u
++#define mmCP_HYP_CE_UCODE_DATA_BASE_IDX 1
++#define mmCP_RB_WPTR_DELAY 0x0f61u
++#define mmCP_RB_WPTR_DELAY_BASE_IDX 0
++#define mmCP_RB_VMID 0x1df1u
++#define mmCP_RB_VMID_BASE_IDX 0
++#define mmGRBM_GFX_CNTL 0x0dc2u
++#define mmGRBM_GFX_CNTL_BASE_IDX 0
++#define mmCP_RB0_CNTL 0x1de1u
++#define mmCP_RB0_CNTL_BASE_IDX 0
++#define mmCP_RB0_WPTR 0x1df4u
++#define mmCP_RB0_WPTR_BASE_IDX 0
++#define mmCP_RB0_WPTR_HI 0x1df5u
++#define mmCP_RB0_WPTR_HI_BASE_IDX 0
++#define mmCP_RB0_RPTR 0x0f60u
++#define mmCP_RB0_RPTR_BASE_IDX 0
++#define mmCP_RB0_RPTR_ADDR 0x1de3u
++#define mmCP_RB0_RPTR_ADDR_BASE_IDX 0
++#define mmCP_RB0_RPTR_ADDR_HI 0x1de4u
++#define mmCP_RB0_RPTR_ADDR_HI_BASE_IDX 0
++#define mmCP_RB_WPTR_POLL_ADDR_LO 0x1e8bu
++#define mmCP_RB_WPTR_POLL_ADDR_LO_BASE_IDX 0
++#define mmCP_RB_WPTR_POLL_ADDR_HI 0x1e8cu
++#define mmCP_RB_WPTR_POLL_ADDR_HI_BASE_IDX 0
++#define mmCP_RB0_BASE 0x1de0u
++#define mmCP_RB0_BASE_BASE_IDX 0
++#define mmCP_RB0_BASE_HI 0x1e51u
++#define mmCP_RB0_BASE_HI_BASE_IDX 0
++#define mmCP_RB_ACTIVE 0x1f40u
++#define mmCP_RB_ACTIVE_BASE_IDX 0
++#define mmCP_RB_DOORBELL_CONTROL 0x1e8du
++#define mmCP_RB_DOORBELL_CONTROL_BASE_IDX 0
++#define mmCP_MAX_CONTEXT 0x1e4eu
++#define mmCP_MAX_CONTEXT_BASE_IDX 0
++#define mmCP_DEVICE_ID 0x1debu
++#define mmCP_DEVICE_ID_BASE_IDX 0
++#define mmCP_STAT 0x0f40u
++#define mmCP_STAT_BASE_IDX 0
++#define mmSCRATCH_REG0 0x2040u
++#define mmSCRATCH_REG0_BASE_IDX 1
++#define mmRLC_CNTL 0x4c00u
++#define mmRLC_CNTL_BASE_IDX 1
++#define mmRLC_CGCG_CGLS_CTRL 0x4c49u
++#define mmRLC_CGCG_CGLS_CTRL_BASE_IDX 1
++#define mmRLC_PG_CNTL 0x4c43u
++#define mmRLC_PG_CNTL_BASE_IDX 1
++#define mmRLC_CSIB_ADDR_HI 0x4ca3u
++#define mmRLC_CSIB_ADDR_HI_BASE_IDX 1
++#define mmRLC_CSIB_ADDR_LO 0x4ca2u
++#define mmRLC_CSIB_ADDR_LO_BASE_IDX 1
++#define mmRLC_CSIB_LENGTH 0x4ca4u
++#define mmRLC_CSIB_LENGTH_BASE_IDX 1
++#define mmRLC_SPM_MC_CNTL 0x4c71u
++#define mmRLC_SPM_MC_CNTL_BASE_IDX 1
++#define mmRLC_STAT 0x4c04u
++#define mmRLC_STAT_BASE_IDX 1
++#define mmCC_RB_BACKEND_DISABLE 0x13ddu
++#define mmCC_RB_BACKEND_DISABLE_BASE_IDX 0
++#define mmGC_USER_RB_BACKEND_DISABLE 0x147fu
++#define mmGC_USER_RB_BACKEND_DISABLE_BASE_IDX 0
++#define mmPA_SC_TILE_STEERING_OVERRIDE 0x00d7u
++#define mmPA_SC_TILE_STEERING_OVERRIDE_BASE_IDX 1
++#define mmSDMA0_STATUS_REG 0x0025u
++#define mmSDMA0_STATUS_REG_BASE_IDX 0
++#define mmSDMA0_STATUS1_REG 0x0026u
++#define mmSDMA0_STATUS1_REG_BASE_IDX 0
++#define mmSDMA0_GFX_CONTEXT_STATUS 0x0091u
++#define mmSDMA0_GFX_CONTEXT_STATUS_BASE_IDX 0
++#define mmSDMA0_UCODE_ADDR 0x5880u
++#define mmSDMA0_UCODE_ADDR_BASE_IDX 1
++#define mmGCVM_L2_PROTECTION_FAULT_STATUS 0x15ecu
++#define mmGCVM_L2_PROTECTION_FAULT_STATUS_BASE_IDX 0
++#define mmGCVM_L2_PROTECTION_FAULT_ADDR_LO32 0x15edu
++#define mmGCVM_L2_PROTECTION_FAULT_ADDR_LO32_BASE_IDX 0
++#define mmGCVM_L2_PROTECTION_FAULT_ADDR_HI32 0x15eeu
++#define mmGCVM_L2_PROTECTION_FAULT_ADDR_HI32_BASE_IDX 0
++#define mmGRBM_SOFT_RESET 0x0da8u
++#define mmGRBM_SOFT_RESET_BASE_IDX 0
++#define mmSDMA0_CLK_CTRL 0x001bu
++#define mmSDMA0_CLK_CTRL_BASE_IDX 0
++#define mmSDMA0_POWER_CNTL 0x001au
++#define mmSDMA0_POWER_CNTL_BASE_IDX 0
++#define mmCP_CPC_IC_OP_CNTL 0x584fu
++#define mmCP_CPC_IC_OP_CNTL_BASE_IDX 1
++#define mmCP_CPC_IC_BASE_CNTL 0x584eu
++#define mmCP_CPC_IC_BASE_CNTL_BASE_IDX 1
++#define mmCP_CPC_IC_BASE_LO 0x584cu
++#define mmCP_CPC_IC_BASE_LO_BASE_IDX 1
++#define mmCP_CPC_IC_BASE_HI 0x584du
++#define mmCP_CPC_IC_BASE_HI_BASE_IDX 1
++#define mmCP_MEC_ME1_UCODE_ADDR 0x581au
++#define mmCP_MEC_ME1_UCODE_ADDR_BASE_IDX 1
++#define mmCP_MEC_ME1_UCODE_DATA 0x581bu
++#define mmCP_MEC_ME1_UCODE_DATA_BASE_IDX 1
++#define mmCP_MEC_CNTL 0x0e2du
++#define mmCP_MEC_CNTL_BASE_IDX 0
++#define GCMC_VM_MX_L1_TLB_CNTL__ENABLE_L1_TLB__SHIFT 0x0u
++#define GCMC_VM_MX_L1_TLB_CNTL__ENABLE_L1_TLB_MASK 0x00000001u
++#define GCMC_VM_MX_L1_TLB_CNTL__SYSTEM_ACCESS_MODE__SHIFT 0x3u
++#define GCMC_VM_MX_L1_TLB_CNTL__SYSTEM_ACCESS_MODE_MASK 0x00000018u
++#define GCMC_VM_MX_L1_TLB_CNTL__ENABLE_ADVANCED_DRIVER_MODEL__SHIFT 0x6u
++#define GCMC_VM_MX_L1_TLB_CNTL__ENABLE_ADVANCED_DRIVER_MODEL_MASK 0x00000040u
++#define GCMC_VM_MX_L1_TLB_CNTL__SYSTEM_APERTURE_UNMAPPED_ACCESS__SHIFT 0x5u
++#define GCMC_VM_MX_L1_TLB_CNTL__SYSTEM_APERTURE_UNMAPPED_ACCESS_MASK 0x00000020u
++#define GCMC_VM_MX_L1_TLB_CNTL__MTYPE__SHIFT 0xbu
++#define GCMC_VM_MX_L1_TLB_CNTL__MTYPE_MASK 0x00003800u
++#define GCVM_L2_CNTL__ENABLE_L2_CACHE__SHIFT 0x0u
++#define GCVM_L2_CNTL__ENABLE_L2_CACHE_MASK 0x00000001u
++#define GCVM_L2_CNTL__ENABLE_L2_FRAGMENT_PROCESSING__SHIFT 0x1u
++#define GCVM_L2_CNTL__ENABLE_L2_FRAGMENT_PROCESSING_MASK 0x00000002u
++#define GCVM_L2_CNTL__ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY__SHIFT 0xbu
++#define GCVM_L2_CNTL__ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY_MASK 0x00000800u
++#define GCVM_L2_CNTL__L2_PDE0_CACHE_TAG_GENERATION_MODE__SHIFT 0x8u
++#define GCVM_L2_CNTL__L2_PDE0_CACHE_TAG_GENERATION_MODE_MASK 0x00000100u
++#define GCVM_L2_CNTL__PDE_FAULT_CLASSIFICATION__SHIFT 0x12u
++#define GCVM_L2_CNTL__PDE_FAULT_CLASSIFICATION_MASK 0x00040000u
++#define GCVM_L2_CNTL__CONTEXT1_IDENTITY_ACCESS_MODE__SHIFT 0x13u
++#define GCVM_L2_CNTL__CONTEXT1_IDENTITY_ACCESS_MODE_MASK 0x00180000u
++#define GCVM_L2_CNTL__IDENTITY_MODE_FRAGMENT_SIZE__SHIFT 0x15u
++#define GCVM_L2_CNTL__IDENTITY_MODE_FRAGMENT_SIZE_MASK 0x03E00000u
++#define GCVM_L2_CNTL2__INVALIDATE_ALL_L1_TLBS__SHIFT 0x0u
++#define GCVM_L2_CNTL2__INVALIDATE_ALL_L1_TLBS_MASK 0x00000001u
++#define GCVM_L2_CNTL2__INVALIDATE_L2_CACHE__SHIFT 0x1u
++#define GCVM_L2_CNTL2__INVALIDATE_L2_CACHE_MASK 0x00000002u
++#define GCVM_L2_CNTL3__BANK_SELECT__SHIFT 0x0u
++#define GCVM_L2_CNTL3__BANK_SELECT_MASK 0x0000003Fu
++#define GCVM_L2_CNTL3__L2_CACHE_BIGK_FRAGMENT_SIZE__SHIFT 0xfu
++#define GCVM_L2_CNTL3__L2_CACHE_BIGK_FRAGMENT_SIZE_MASK 0x000F8000u
++#define GCVM_L2_CNTL4__VMC_TAP_PDE_REQUEST_PHYSICAL__SHIFT 0x6u
++#define GCVM_L2_CNTL4__VMC_TAP_PDE_REQUEST_PHYSICAL_MASK 0x00000040u
++#define GCVM_L2_CNTL4__VMC_TAP_PTE_REQUEST_PHYSICAL__SHIFT 0x7u
++#define GCVM_L2_CNTL4__VMC_TAP_PTE_REQUEST_PHYSICAL_MASK 0x00000080u
++#define GCVM_L2_CNTL5__L2_CACHE_SMALLK_FRAGMENT_SIZE__SHIFT 0x0u
++#define GCVM_L2_CNTL5__L2_CACHE_SMALLK_FRAGMENT_SIZE_MASK 0x0000001Fu
++#define GCVM_CONTEXT0_CNTL__ENABLE_CONTEXT__SHIFT 0x0u
++#define GCVM_CONTEXT0_CNTL__ENABLE_CONTEXT_MASK 0x00000001u
++#define GCVM_CONTEXT0_CNTL__PAGE_TABLE_DEPTH__SHIFT 0x1u
++#define GCVM_CONTEXT0_CNTL__PAGE_TABLE_DEPTH_MASK 0x00000006u
++#define GCVM_CONTEXT0_CNTL__RETRY_PERMISSION_OR_INVALID_PAGE_FAULT__SHIFT 0x7u
++#define GCVM_CONTEXT0_CNTL__RETRY_PERMISSION_OR_INVALID_PAGE_FAULT_MASK 0x00000080u
++#define GCVM_L2_PROTECTION_FAULT_CNTL2__ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY__SHIFT 0x12u
++#define GCVM_L2_PROTECTION_FAULT_CNTL2__ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY_MASK 0x00040000u
++#define GCVM_CONTEXT1_CNTL__ENABLE_CONTEXT__SHIFT 0x0u
++#define GCVM_CONTEXT1_CNTL__ENABLE_CONTEXT_MASK 0x00000001u
++#define GCVM_CONTEXT1_CNTL__PAGE_TABLE_DEPTH__SHIFT 0x1u
++#define GCVM_CONTEXT1_CNTL__PAGE_TABLE_DEPTH_MASK 0x00000006u
++#define GCVM_CONTEXT1_CNTL__RANGE_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0xau
++#define GCVM_CONTEXT1_CNTL__RANGE_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00000400u
++#define GCVM_CONTEXT1_CNTL__DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0xcu
++#define GCVM_CONTEXT1_CNTL__DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00001000u
++#define GCVM_CONTEXT1_CNTL__PDE0_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0xeu
++#define GCVM_CONTEXT1_CNTL__PDE0_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00004000u
++#define GCVM_CONTEXT1_CNTL__VALID_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0x10u
++#define GCVM_CONTEXT1_CNTL__VALID_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00010000u
++#define GCVM_CONTEXT1_CNTL__READ_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0x12u
++#define GCVM_CONTEXT1_CNTL__READ_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00040000u
++#define GCVM_CONTEXT1_CNTL__WRITE_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0x14u
++#define GCVM_CONTEXT1_CNTL__WRITE_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00100000u
++#define GCVM_CONTEXT1_CNTL__EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT__SHIFT 0x16u
++#define GCVM_CONTEXT1_CNTL__EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT_MASK 0x00400000u
++#define GCVM_CONTEXT1_CNTL__PAGE_TABLE_BLOCK_SIZE__SHIFT 0x3u
++#define GCVM_CONTEXT1_CNTL__PAGE_TABLE_BLOCK_SIZE_MASK 0x00000078u
++#define GCVM_CONTEXT1_CNTL__RETRY_PERMISSION_OR_INVALID_PAGE_FAULT__SHIFT 0x7u
++#define GCVM_CONTEXT1_CNTL__RETRY_PERMISSION_OR_INVALID_PAGE_FAULT_MASK 0x00000080u
++#define GCMC_VM_FB_LOCATION_BASE__FB_BASE__SHIFT 0x0u
++#define GCMC_VM_FB_LOCATION_BASE__FB_BASE_MASK 0x00FFFFFFu
++#define GCVM_INVALIDATE_ENG0_REQ__PER_VMID_INVALIDATE_REQ__SHIFT 0x0u
++#define GCVM_INVALIDATE_ENG0_REQ__PER_VMID_INVALIDATE_REQ_MASK 0x0000FFFFu
++#define GCVM_INVALIDATE_ENG0_REQ__FLUSH_TYPE__SHIFT 0x10u
++#define GCVM_INVALIDATE_ENG0_REQ__FLUSH_TYPE_MASK 0x00070000u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PTES__SHIFT 0x13u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PTES_MASK 0x00080000u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE0__SHIFT 0x14u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE0_MASK 0x00100000u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE1__SHIFT 0x15u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE1_MASK 0x00200000u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE2__SHIFT 0x16u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE2_MASK 0x00400000u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L1_PTES__SHIFT 0x17u
++#define GCVM_INVALIDATE_ENG0_REQ__INVALIDATE_L1_PTES_MASK 0x00800000u
++#define GCVM_INVALIDATE_ENG0_REQ__CLEAR_PROTECTION_FAULT_STATUS_ADDR__SHIFT 0x18u
++#define GCVM_INVALIDATE_ENG0_REQ__CLEAR_PROTECTION_FAULT_STATUS_ADDR_MASK 0x01000000u
++#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE__SHIFT 0x0u
++#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_MASK 0x00000001u
++#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE__SHIFT 0x1u
++#define CP_PFP_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK 0x00000002u
++#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE__SHIFT 0x0u
++#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_MASK 0x00000001u
++#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE__SHIFT 0x1u
++#define CP_CPC_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK 0x00000002u
++#define CP_CPC_IC_BASE_CNTL__CACHE_POLICY__SHIFT 0x18u
++#define CP_CPC_IC_BASE_CNTL__CACHE_POLICY_MASK 0x03000000u
++#define CP_CPC_IC_BASE_CNTL__EXE_DISABLE__SHIFT 0x17u
++#define CP_CPC_IC_BASE_CNTL__EXE_DISABLE_MASK 0x00800000u
++#define CP_CPC_IC_BASE_CNTL__ADDRESS_CLAMP__SHIFT 0x4u
++#define CP_CPC_IC_BASE_CNTL__ADDRESS_CLAMP_MASK 0x00000010u
++#define CP_MEC_CNTL__MEC_ME1_HALT__SHIFT 0x1eu
++#define CP_MEC_CNTL__MEC_ME1_HALT_MASK 0x40000000u
++#define CP_MEC_CNTL__MEC_ME2_HALT__SHIFT 0x1cu
++#define CP_MEC_CNTL__MEC_ME2_HALT_MASK 0x10000000u
++#define CP_PFP_IC_BASE_CNTL__VMID__SHIFT 0x0u
++#define CP_PFP_IC_BASE_CNTL__VMID_MASK 0x0000000Fu
++#define CP_PFP_IC_BASE_CNTL__CACHE_POLICY__SHIFT 0x18u
++#define CP_PFP_IC_BASE_CNTL__CACHE_POLICY_MASK 0x03000000u
++#define CP_PFP_IC_BASE_CNTL__EXE_DISABLE__SHIFT 0x17u
++#define CP_PFP_IC_BASE_CNTL__EXE_DISABLE_MASK 0x00800000u
++#define CP_PFP_IC_BASE_CNTL__ADDRESS_CLAMP__SHIFT 0x4u
++#define CP_PFP_IC_BASE_CNTL__ADDRESS_CLAMP_MASK 0x00000010u
++#define CP_ME_IC_OP_CNTL__INVALIDATE_CACHE__SHIFT 0x0u
++#define CP_ME_IC_OP_CNTL__INVALIDATE_CACHE_MASK 0x00000001u
++#define CP_ME_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE__SHIFT 0x1u
++#define CP_ME_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK 0x00000002u
++#define CP_ME_IC_BASE_CNTL__VMID__SHIFT 0x0u
++#define CP_ME_IC_BASE_CNTL__VMID_MASK 0x0000000Fu
++#define CP_ME_IC_BASE_CNTL__CACHE_POLICY__SHIFT 0x18u
++#define CP_ME_IC_BASE_CNTL__CACHE_POLICY_MASK 0x03000000u
++#define CP_ME_IC_BASE_CNTL__EXE_DISABLE__SHIFT 0x17u
++#define CP_ME_IC_BASE_CNTL__EXE_DISABLE_MASK 0x00800000u
++#define CP_ME_IC_BASE_CNTL__ADDRESS_CLAMP__SHIFT 0x4u
++#define CP_ME_IC_BASE_CNTL__ADDRESS_CLAMP_MASK 0x00000010u
++#define CP_CE_IC_OP_CNTL__INVALIDATE_CACHE__SHIFT 0x0u
++#define CP_CE_IC_OP_CNTL__INVALIDATE_CACHE_MASK 0x00000001u
++#define CP_CE_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE__SHIFT 0x1u
++#define CP_CE_IC_OP_CNTL__INVALIDATE_CACHE_COMPLETE_MASK 0x00000002u
++#define CP_CE_IC_BASE_CNTL__VMID__SHIFT 0x0u
++#define CP_CE_IC_BASE_CNTL__VMID_MASK 0x0000000Fu
++#define CP_CE_IC_BASE_CNTL__CACHE_POLICY__SHIFT 0x18u
++#define CP_CE_IC_BASE_CNTL__CACHE_POLICY_MASK 0x03000000u
++#define CP_CE_IC_BASE_CNTL__EXE_DISABLE__SHIFT 0x17u
++#define CP_CE_IC_BASE_CNTL__EXE_DISABLE_MASK 0x00800000u
++#define CP_CE_IC_BASE_CNTL__ADDRESS_CLAMP__SHIFT 0x4u
++#define CP_CE_IC_BASE_CNTL__ADDRESS_CLAMP_MASK 0x00000010u
++#define CP_ME_CNTL__ME_HALT__SHIFT 0x1cu
++#define CP_ME_CNTL__ME_HALT_MASK 0x10000000u
++#define CP_ME_CNTL__PFP_HALT__SHIFT 0x1au
++#define CP_ME_CNTL__PFP_HALT_MASK 0x04000000u
++#define CP_ME_CNTL__CE_HALT__SHIFT 0x18u
++#define CP_ME_CNTL__CE_HALT_MASK 0x01000000u
++#define SDMA0_GFX_RB_CNTL__RB_ENABLE__SHIFT 0x0u
++#define SDMA0_GFX_RB_CNTL__RB_ENABLE_MASK 0x00000001u
++#define SDMA0_GFX_RB_CNTL__RB_SIZE__SHIFT 0x1u
++#define SDMA0_GFX_RB_CNTL__RB_SIZE_MASK 0x0000003Eu
++#define SDMA0_GFX_RB_CNTL__RPTR_WRITEBACK_ENABLE__SHIFT 0xcu
++#define SDMA0_GFX_RB_CNTL__RPTR_WRITEBACK_ENABLE_MASK 0x00001000u
++#define SDMA0_GFX_RB_WPTR_POLL_CNTL__F32_POLL_ENABLE__SHIFT 0x2u
++#define SDMA0_GFX_RB_WPTR_POLL_CNTL__F32_POLL_ENABLE_MASK 0x00000004u
++#define SDMA0_GFX_DOORBELL__ENABLE__SHIFT 0x1cu
++#define SDMA0_GFX_DOORBELL__ENABLE_MASK 0x10000000u
++#define SDMA0_CNTL__UTC_L1_ENABLE__SHIFT 0x1u
++#define SDMA0_CNTL__UTC_L1_ENABLE_MASK 0x00000002u
++#define SDMA0_CNTL__MIDCMD_PREEMPT_ENABLE__SHIFT 0x5u
++#define SDMA0_CNTL__MIDCMD_PREEMPT_ENABLE_MASK 0x00000020u
++#define SDMA0_UTCL1_CNTL__RESP_MODE__SHIFT 0x9u
++#define SDMA0_UTCL1_CNTL__RESP_MODE_MASK 0x00000E00u
++#define SDMA0_UTCL1_CNTL__REDO_DELAY__SHIFT 0x1u
++#define SDMA0_UTCL1_CNTL__REDO_DELAY_MASK 0x0000003Eu
++#define SDMA0_GFX_IB_CNTL__IB_ENABLE__SHIFT 0x0u
++#define SDMA0_GFX_IB_CNTL__IB_ENABLE_MASK 0x00000001u
++#define SDMA0_F32_CNTL__HALT__SHIFT 0x0u
++#define SDMA0_F32_CNTL__HALT_MASK 0x00000001u
++#define GRBM_SOFT_RESET__SOFT_RESET_SDMA0__SHIFT 0x17u
++#define GRBM_SOFT_RESET__SOFT_RESET_SDMA0_MASK 0x00800000u
++#define GRBM_SOFT_RESET__SOFT_RESET_SDMA1__SHIFT 0x18u
++#define GRBM_SOFT_RESET__SOFT_RESET_SDMA1_MASK 0x01000000u
++#define SDMA0_POWER_CNTL__MEM_POWER_OVERRIDE__SHIFT 0x8u
++#define SDMA0_POWER_CNTL__MEM_POWER_OVERRIDE_MASK 0x00000100u
++#define GCMC_VM_FB_LOCATION_TOP__FB_TOP__SHIFT 0x0u
++#define GCMC_VM_FB_LOCATION_TOP__FB_TOP_MASK 0x00FFFFFFu
++#define CP_RB0_CNTL__RB_BUFSZ__SHIFT 0x0u
++#define CP_RB0_CNTL__RB_BUFSZ_MASK 0x0000003Fu
++#define CP_RB0_CNTL__RB_BLKSZ__SHIFT 0x8u
++#define CP_RB0_CNTL__RB_BLKSZ_MASK 0x00003F00u
++#define GRBM_GFX_CNTL__PIPEID__SHIFT 0x0u
++#define GRBM_GFX_CNTL__PIPEID_MASK 0x00000003u
++#define CP_RB_DOORBELL_CONTROL__DOORBELL_EN__SHIFT 0x1eu
++#define CP_RB_DOORBELL_CONTROL__DOORBELL_EN_MASK 0x40000000u
++#define CP_RB_RPTR_ADDR_HI__RB_RPTR_ADDR_HI__SHIFT 0x0u
++#define CP_RB_RPTR_ADDR_HI__RB_RPTR_ADDR_HI_MASK 0x0000FFFFu
++#define RLC_CNTL__RLC_ENABLE_F32__SHIFT 0x0u
++#define RLC_CNTL__RLC_ENABLE_F32_MASK 0x00000001u
++#define RLC_SPM_MC_CNTL__RLC_SPM_VMID__SHIFT 0x0u
++#define RLC_SPM_MC_CNTL__RLC_SPM_VMID_MASK 0x0000000Fu
++#define CC_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT 0x10u
++#define CC_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK 0x00FF0000u
++#define GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT 0x10u
++#define GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK 0x00FF0000u
++#define PA_SC_TILE_STEERING_OVERRIDE__NUM_SC__SHIFT 0xcu
++#define PA_SC_TILE_STEERING_OVERRIDE__NUM_SC_MASK 0x00003000u
++#define PA_SC_TILE_STEERING_OVERRIDE__NUM_RB_PER_SC__SHIFT 0x10u
++#define PA_SC_TILE_STEERING_OVERRIDE__NUM_RB_PER_SC_MASK 0x00030000u
++#define PA_SC_TILE_STEERING_OVERRIDE__NUM_PACKER_PER_SC__SHIFT 0x14u
++#define PA_SC_TILE_STEERING_OVERRIDE__NUM_PACKER_PER_SC_MASK 0x00100000u
++#define mmGCVM_L2_CNTL3_DEFAULT 0x80100007u
++#define mmGCVM_L2_CNTL4_DEFAULT 0x000000c1u
++#define mmGCVM_L2_CNTL5_DEFAULT 0x00003fe0u
++#define SDMA_OP_WRITE 2u
++#define SDMA_OP_FENCE 5u
++#define SDMA_SUBOP_WRITE_LINEAR 0u
++#define SDMA_PKT_HEADER_op_shift 0u
++#define SDMA_PKT_HEADER_sub_op_shift 8u
++#define SDMA_PKT_WRITE_UNTILED_DW_3_count_mask 0x000FFFFFu
++#define PACKET_TYPE3 3u
++#define PACKET3_SET_UCONFIG_REG 0x79u
++#define PACKET3_SET_UCONFIG_REG_START 0x0000c000u
++#define PACKET3_SET_UCONFIG_REG_END 0x0000c400u
++#define PACKET3_SET_BASE 0x11u
++#define CE_PARTITION_BASE 3u
++#define PACKET3_INDIRECT_BUFFER 0x3Fu
++#define PACKET3_RELEASE_MEM 0x49u
++#define PACKET3_WRITE_DATA 0x37u
++#define PACKET3_WAIT_REG_MEM 0x3Cu
++#define WRITE_DATA_DST_SEL(x) ((uint32_t)(x) << 8)
++#define WRITE_DATA_ENGINE_SEL(x) ((uint32_t)(x) << 30)
++#define WAIT_REG_MEM_FUNCTION(x) ((uint32_t)(x) << 0)
++#define WAIT_REG_MEM_MEM_SPACE(x) ((uint32_t)(x) << 4)
++#define WAIT_REG_MEM_OPERATION(x) ((uint32_t)(x) << 6)
++#define WAIT_REG_MEM_ENGINE(x) ((uint32_t)(x) << 8)
++#define WR_CONFIRM (1u << 20)
++#define PACKET3_RELEASE_MEM_GCR_SEQ (1u << 22)
++#define PACKET3_RELEASE_MEM_GCR_GL2_WB (1u << 21)
++#define PACKET3_RELEASE_MEM_GCR_GLM_INV (1u << 13)
++#define PACKET3_RELEASE_MEM_GCR_GLM_WB (1u << 12)
++#define PACKET3_RELEASE_MEM_EVENT_TYPE(x) ((uint32_t)(x) << 0)
++#define PACKET3_RELEASE_MEM_EVENT_INDEX(x) ((uint32_t)(x) << 8)
++#define PACKET3_RELEASE_MEM_CACHE_POLICY(x) ((uint32_t)(x) << 25)
++#define PACKET3_RELEASE_MEM_DATA_SEL(x) ((uint32_t)(x) << 29)
++#define PACKET3_RELEASE_MEM_INT_SEL(x) ((uint32_t)(x) << 24)
++#define CACHE_FLUSH_AND_INV_TS_EVENT 0x00000014u
++#define GFX_10_1__SRCID__CP_EOP_INTERRUPT 181u
++#define SOC15_IH_CLIENTID_GRBM_CP 0x14u
++#define CACHE_READ_POLICY_L2__DEFAULT 0x00000002u
++#define CACHE_WRITE_POLICY_L2__DEFAULT 0x00000003u
++#endif
+diff --git a/driver/kmd/ps5lab/gfx-cp-ucode.c b/driver/kmd/ps5lab/gfx-cp-ucode.c
+new file mode 100644
+index 00000000..a66f4814
+--- /dev/null
++++ b/driver/kmd/ps5lab/gfx-cp-ucode.c
+@@ -0,0 +1,98 @@
++/* gfx-cp-ucode v1.2 - see gfx-cp-ucode.h */
++#include "gfx-cp-ucode.h"
++#include "gfxhub-gart.h"
++#include "gc10-regs.h"
++
++#define R(name) ps5_gc_reg(mm##name, mm##name##_BASE_IDX)
++#define SETF(v, reg, f, x) (((v) & ~reg##__##f##_MASK) | (((uint32_t)(x) << reg##__##f##__SHIFT) & reg##__##f##_MASK))
++#define GETF(v, reg, f) (((v) & reg##__##f##_MASK) >> reg##__##f##__SHIFT)
++
++static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
++
++void ps5_cp_gfx_halt(const struct ps5_reg_ops *o, int halt)
++{
++    uint32_t t = o->rd(o->ctx, R(CP_ME_CNTL));
++    t = SETF(t, CP_ME_CNTL, ME_HALT, halt ? 1 : 0);
++    t = SETF(t, CP_ME_CNTL, PFP_HALT, halt ? 1 : 0);
++    t = SETF(t, CP_ME_CNTL, CE_HALT, halt ? 1 : 0);
++    o->wr(o->ctx, R(CP_ME_CNTL), t);
++}
++
++/* one macro body per engine keeps every register/field name generator-checked */
++#define CP_LOAD(E)                                                                                    \
++    do {                                                                                              \
++        uint32_t t = o->rd(o->ctx, R(CP_##E##_IC_OP_CNTL));                                           \
++        o->wr(o->ctx, R(CP_##E##_IC_OP_CNTL), SETF(t, CP_##E##_IC_OP_CNTL, INVALIDATE_CACHE, 1));     \
++        unsigned i = 0;                                                                               \
++        for (; i < max_polls; i++)                                                                    \
++            if (GETF(o->rd(o->ctx, R(CP_##E##_IC_OP_CNTL)), CP_##E##_IC_OP_CNTL, INVALIDATE_CACHE_COMPLETE) == 1) break; \
++        if (i >= max_polls) return -2;                                                                \
++        t = o->rd(o->ctx, R(CP_##E##_IC_BASE_CNTL));                                                  \
++        t = SETF(t, CP_##E##_IC_BASE_CNTL, VMID, 0);                                                  \
++        t = SETF(t, CP_##E##_IC_BASE_CNTL, CACHE_POLICY, 0);                                          \
++        t = SETF(t, CP_##E##_IC_BASE_CNTL, EXE_DISABLE, 0);                                           \
++        t = SETF(t, CP_##E##_IC_BASE_CNTL, ADDRESS_CLAMP, 1);                                         \
++        o->wr(o->ctx, R(CP_##E##_IC_BASE_CNTL), t);                                                   \
++        o->wr(o->ctx, R(CP_##E##_IC_BASE_LO), (uint32_t)gpu_addr & 0xFFFFF000u);                      \
++        o->wr(o->ctx, R(CP_##E##_IC_BASE_HI), (uint32_t)(gpu_addr >> 32));                            \
++        o->wr(o->ctx, R(CP_HYP_##E##_UCODE_ADDR), 0);                                                 \
++        for (uint32_t k = 0; k < jt_size; k++)                                                        \
++            o->wr(o->ctx, R(CP_HYP_##E##_UCODE_DATA), le32(blob + u.offset_bytes + 4 * (jt_off + k))); \
++        o->wr(o->ctx, R(CP_HYP_##E##_UCODE_ADDR), u.version);                                         \
++    } while (0)
++
++int ps5_cp_load(const struct ps5_reg_ops *o, enum ps5_cp_engine e, const uint8_t *blob, size_t len,
++                uint64_t gpu_addr, unsigned max_polls)
++{
++    struct ps5_ucode_info u;
++    if (!PS5_GC_BASES_SET) return -9;
++    if (ps5_ucode_parse(blob, len, &u) || u.header_major != 1 || u.ip_major != 10 || (gpu_addr & 0xfff) || len < 44) return -1;
++    uint32_t jt_off = le32(blob + 36), jt_size = le32(blob + 40);   /* gfx_firmware_header_v1_0 */
++    if ((uint64_t)(jt_off + jt_size) * 4 > u.size_dwords * 4ull) return -1;
++    switch (e) {
++    case PS5_CP_PFP: CP_LOAD(PFP); break;
++    case PS5_CP_ME: CP_LOAD(ME); break;
++    case PS5_CP_CE: CP_LOAD(CE); break;
++    default: return -1;
++    }
++    return 0;
++}
++
++void ps5_mec_enable(const struct ps5_reg_ops *o, int enable)
++{
++    uint32_t t = 0;
++    if (!enable) { t = SETF(t, CP_MEC_CNTL, MEC_ME1_HALT, 1); t = SETF(t, CP_MEC_CNTL, MEC_ME2_HALT, 1); }
++    o->wr(o->ctx, R(CP_MEC_CNTL), t);
++}
++
++int ps5_mec_load(const struct ps5_reg_ops *o, const uint8_t *blob, size_t len, uint64_t gpu_addr, unsigned max_polls)
++{
++    struct ps5_ucode_info u;
++    if (!PS5_GC_BASES_SET) return -9;
++    if (ps5_ucode_parse(blob, len, &u) || u.header_major != 1 || u.ip_major != 10 || (gpu_addr & 0xfff) || len < 44) return -1;
++    uint32_t jt_off = le32(blob + 36), jt_size = le32(blob + 40);
++    /* v1.2: on the PS5 the MEC jump table ends 0x100 bytes past the stripped image (= past the file); amdgpu reads
++     * the page-rounded firmware buffer there, i.e. zeros. Same here; only a table starting outside is rejected. */
++    if (jt_size > 0x1000 || (uint64_t)u.offset_bytes + (uint64_t)jt_off * 4 >= len) return -1;
++    ps5_mec_enable(o, 0);
++    uint32_t t = o->rd(o->ctx, R(CP_CPC_IC_OP_CNTL));
++    o->wr(o->ctx, R(CP_CPC_IC_OP_CNTL), SETF(t, CP_CPC_IC_OP_CNTL, INVALIDATE_CACHE, 1));
++    unsigned i = 0;
++    for (; i < max_polls; i++)
++        if (GETF(o->rd(o->ctx, R(CP_CPC_IC_OP_CNTL)), CP_CPC_IC_OP_CNTL, INVALIDATE_CACHE_COMPLETE) == 1) break;
++    if (i >= max_polls) return -2;
++    t = o->rd(o->ctx, R(CP_CPC_IC_BASE_CNTL));
++    t = SETF(t, CP_CPC_IC_BASE_CNTL, CACHE_POLICY, 0);
++    t = SETF(t, CP_CPC_IC_BASE_CNTL, EXE_DISABLE, 0);
++    t = SETF(t, CP_CPC_IC_BASE_CNTL, ADDRESS_CLAMP, 1);
++    o->wr(o->ctx, R(CP_CPC_IC_BASE_CNTL), t);
++    o->wr(o->ctx, R(CP_CPC_IC_BASE_LO), (uint32_t)gpu_addr & 0xFFFFF000u);
++    o->wr(o->ctx, R(CP_CPC_IC_BASE_HI), (uint32_t)(gpu_addr >> 32));
++    o->wr(o->ctx, R(CP_MEC_ME1_UCODE_ADDR), 0);
++    for (uint32_t k = 0; k < jt_size; k++) {
++        uint64_t at = (uint64_t)u.offset_bytes + 4ull * (jt_off + k);
++        o->wr(o->ctx, R(CP_MEC_ME1_UCODE_DATA), at + 4 <= len ? le32(blob + at) : 0);
++    }
++    o->wr(o->ctx, R(CP_MEC_ME1_UCODE_ADDR), u.version);
++    return 0;
++}
+diff --git a/driver/kmd/ps5lab/gfx-cp-ucode.h b/driver/kmd/ps5lab/gfx-cp-ucode.h
+new file mode 100644
+index 00000000..7c485b0d
+--- /dev/null
++++ b/driver/kmd/ps5lab/gfx-cp-ucode.h
+@@ -0,0 +1,20 @@
++/* gfx-cp-ucode v1.1 - GFX10 CP (PFP/ME/CE) microcode via instruction-cache base + jump table,
++ * mirroring amdgpu gfx_v10_0_cp_gfx_load_{pfp,me,ce}_microcode() and gfx_v10_0_cp_gfx_enable().
++ * The caller copies the ucode payload into GPU-visible memory (GART) at gpu_addr (4 KiB aligned)
++ * before calling ps5_cp_load(). GPL-2.0-only (amdgpu-derived). */
++#ifndef PS5_GFX_CP_UCODE_H
++#define PS5_GFX_CP_UCODE_H
++#include "gfx10-ucode.h"
++
++enum ps5_cp_engine { PS5_CP_PFP = 0, PS5_CP_ME = 1, PS5_CP_CE = 2 };
++
++void ps5_cp_gfx_halt(const struct ps5_reg_ops *ops, int halt);
++/* returns 0, -1 bad blob/args, -2 instruction-cache invalidation timeout */
++int ps5_cp_load(const struct ps5_reg_ops *ops, enum ps5_cp_engine e, const uint8_t *blob, size_t len,
++                uint64_t gpu_addr, unsigned max_polls);
++/* v1.1 MEC (compute) microcode like gfx_v10_0_cp_compute_load_microcode(): halts MEC1/2, invalidates the CPC
++ * instruction cache, sets the CPC IC base, writes the MEC1 jump table. 0, -1 bad blob, -2 IC timeout */
++int ps5_mec_load(const struct ps5_reg_ops *ops, const uint8_t *blob, size_t len, uint64_t gpu_addr, unsigned max_polls);
++/* gfx_v10_0_cp_compute_enable(): CP_MEC_CNTL = 0 (run) or both halt bits */
++void ps5_mec_enable(const struct ps5_reg_ops *ops, int enable);
++#endif
+diff --git a/driver/kmd/ps5lab/gfx10-ucode.c b/driver/kmd/ps5lab/gfx10-ucode.c
+new file mode 100644
+index 00000000..673f7243
+--- /dev/null
++++ b/driver/kmd/ps5lab/gfx10-ucode.c
+@@ -0,0 +1,81 @@
++/* gfx10-ucode v1.3 - see gfx10-ucode.h */
++#include "gfx10-ucode.h"
++
++uint32_t ps5_gc_seg[2];
++/* v1.2: only the verified fixed Cyan Skillfish bases are accepted; anything else leaves the
++ * module disarmed (every entry point then returns -9 without touching a register). */
++int ps5_set_gc_bases(uint32_t seg0, uint32_t seg1)
++{
++    if (seg0 != PS5_GC_SEG0_FIXED || seg1 != PS5_GC_SEG1_FIXED) { ps5_gc_seg[0] = ps5_gc_seg[1] = 0; return -9; }
++    ps5_gc_seg[0] = seg0; ps5_gc_seg[1] = seg1; return 0;
++}
++
++#define mmSDMA0_F32_CNTL 0x002au          /* base idx 0 */
++#define mmSDMA0_UCODE_ADDR 0x5880u        /* base idx 1 (HYP_DEC range 0x5880..0x5893) */
++#define mmSDMA0_UCODE_DATA 0x5881u
++#define SDMA0_HYP_DEC_REG_START 0x5880u
++#define SDMA0_HYP_DEC_REG_END 0x5893u
++#define SDMA1_HYP_DEC_REG_OFFSET 0x20u
++#define SDMA1_REG_OFFSET 0x600u
++#define mmRLC_CNTL 0x4c00u                /* base idx 1 */
++#define mmRLC_GPM_UCODE_ADDR 0x5b61u      /* base idx 1 */
++#define mmRLC_GPM_UCODE_DATA 0x5b62u
++#define RLCG_UCODE_LOADING_START_ADDRESS 0x2000u
++
++static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
++static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
++
++int ps5_ucode_parse(const uint8_t *b, size_t len, struct ps5_ucode_info *o)
++{
++    if (!b || !o || len < 32) return -1;
++    uint32_t size = le32(b), hsize = le32(b + 4);
++    o->header_major = le16(b + 8);
++    o->ip_major = le16(b + 12); o->ip_minor = le16(b + 14);
++    o->version = le32(b + 16);
++    uint32_t usize = le32(b + 20), uoff = le32(b + 24);
++    if (size != len || hsize > size || (usize & 3) || uoff < hsize || (uint64_t)uoff + usize > size) return -2;
++    /* v1.3 PS5: the image is wrapped in a 0x100-byte "$PS1" signature head and a 0x100-byte signature tail.
++     * PS5 Linux strips both (amdgpu_sdma.c / gfx_v10_0_patch_ucode under CONFIG_X86_PS5: offset += 0x100,
++     * size -= 0x200). Loading them unstripped shifts the microcode by 0x100 bytes (G3 v0.5/v0.6 on hardware:
++     * engine running, ring fetch never completes). */
++    o->ps5_signed = 0;
++    if (usize >= 0x200 + 4 && b[uoff + 16] == '$' && b[uoff + 17] == 'P' && b[uoff + 18] == 'S' && b[uoff + 19] == '1') {
++        uoff += 0x100; usize -= 0x200; o->ps5_signed = 1;
++    }
++    o->size_dwords = usize / 4; o->offset_bytes = uoff;
++    return 0;
++}
++
++uint32_t ps5_sdma_reg(unsigned inst, uint32_t internal)
++{
++    if (internal >= SDMA0_HYP_DEC_REG_START && internal <= SDMA0_HYP_DEC_REG_END)
++        return PS5_GC_SEG1 + internal + (inst ? SDMA1_HYP_DEC_REG_OFFSET : 0);
++    return PS5_GC_SEG0 + internal + (inst ? SDMA1_REG_OFFSET : 0);
++}
++
++int ps5_sdma_load(const struct ps5_reg_ops *ops, unsigned inst, const uint8_t *blob, size_t len)
++{
++    struct ps5_ucode_info u;
++    if (!PS5_GC_BASES_SET) return -9;
++    if (inst > 1 || ps5_ucode_parse(blob, len, &u) || u.ip_major != 5) return -1;
++    uint32_t f32 = ops->rd(ops->ctx, ps5_sdma_reg(inst, mmSDMA0_F32_CNTL));
++    ops->wr(ops->ctx, ps5_sdma_reg(inst, mmSDMA0_F32_CNTL), f32 | 1u);          /* HALT */
++    ops->wr(ops->ctx, ps5_sdma_reg(inst, mmSDMA0_UCODE_ADDR), 0);
++    for (uint32_t i = 0; i < u.size_dwords; i++)
++        ops->wr(ops->ctx, ps5_sdma_reg(inst, mmSDMA0_UCODE_DATA), le32(blob + u.offset_bytes + 4 * i));
++    ops->wr(ops->ctx, ps5_sdma_reg(inst, mmSDMA0_UCODE_ADDR), u.version);
++    return 0;
++}
++
++int ps5_rlc_load(const struct ps5_reg_ops *ops, const uint8_t *blob, size_t len)
++{
++    struct ps5_ucode_info u;
++    if (!PS5_GC_BASES_SET) return -9;
++    if (ps5_ucode_parse(blob, len, &u) || u.header_major != 2 || u.ip_major != 10) return -1;
++    ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_CNTL, ops->rd(ops->ctx, PS5_GC_SEG1 + mmRLC_CNTL) & ~1u);   /* RLC_ENABLE_F32=0 */
++    ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_ADDR, RLCG_UCODE_LOADING_START_ADDRESS);
++    for (uint32_t i = 0; i < u.size_dwords; i++)
++        ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_DATA, le32(blob + u.offset_bytes + 4 * i));
++    ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_ADDR, u.version);
++    return 0;
++}
+diff --git a/driver/kmd/ps5lab/gfx10-ucode.h b/driver/kmd/ps5lab/gfx10-ucode.h
+new file mode 100644
+index 00000000..130a10a7
+--- /dev/null
++++ b/driver/kmd/ps5lab/gfx10-ucode.h
+@@ -0,0 +1,39 @@
++/* gfx10-ucode v1.0 - direct (non-PSP) microcode load for the PS5 GPU (Cyan Skillfish 2,
++ * GC 10.1.3 / SDMA 5.0.1), mirroring amdgpu sdma_v5_0_load_microcode() and
++ * gfx_v10_0_rlc_load_microcode(). Portable: used by ps5kmd and by host unit tests.
++ * Register indices are dwords (MMIO byte offset = index * 4). GPL-2.0-only (amdgpu-derived). */
++#ifndef PS5_GFX10_UCODE_H
++#define PS5_GFX10_UCODE_H
++#include <stddef.h>
++#include <stdint.h>
++
++struct ps5_reg_ops {
++    void *ctx;
++    uint32_t (*rd)(void *ctx, uint32_t dw);
++    void (*wr)(void *ctx, uint32_t dw, uint32_t value);
++};
++
++/* v1.2 (correction of v1.1): the PS5 GPU is 1002:13FC. amdgpu sets AMD_APU_IS_CYAN_SKILLFISH2 only for
++ * 13FE/143F, so PS5 Linux uses cyan_skillfish_reg_base_init() = the FIXED bases of
++ * cyan_skillfish_ip_offset.h (no ip_discovery in sysfs; dmesg shows the fixed block list). Hardware proof:
++ * the native DCN registers HUBP0_DCHUBP_CNTL 0xEACC, DPG0_DPG_CONTROL 0x13450 and DP0_DP_SEC_CNTL 0x157AC
++ * equal (DMU seg2 0x34C0 + index) * 4. The bases stay a runtime arm (explicit opt-in), but
++ * ps5_set_gc_bases() accepts only these verified values. */
++#define PS5_GC_SEG0_FIXED 0x00001260u
++#define PS5_GC_SEG1_FIXED 0x0000A000u
++extern uint32_t ps5_gc_seg[2];
++#define PS5_GC_SEG0 (ps5_gc_seg[0])
++#define PS5_GC_SEG1 (ps5_gc_seg[1])
++#define PS5_GC_BASES_SET (ps5_gc_seg[0] != 0 && ps5_gc_seg[1] != 0)
++int ps5_set_gc_bases(uint32_t seg0, uint32_t seg1);
++
++struct ps5_ucode_info {
++    uint32_t version, size_dwords, offset_bytes, ip_major, ip_minor, header_major;
++    uint32_t ps5_signed;           /* v1.3: 1 = "$PS1" head/tail stripped like PS5 Linux */
++};
++
++int ps5_ucode_parse(const uint8_t *blob, size_t len, struct ps5_ucode_info *out);
++uint32_t ps5_sdma_reg(unsigned inst, uint32_t internal);
++int ps5_sdma_load(const struct ps5_reg_ops *ops, unsigned inst, const uint8_t *blob, size_t len);
++int ps5_rlc_load(const struct ps5_reg_ops *ops, const uint8_t *blob, size_t len);
++#endif
+diff --git a/driver/kmd/ps5lab/gfxhub-gart.h b/driver/kmd/ps5lab/gfxhub-gart.h
+new file mode 100644
+index 00000000..35496f7d
+--- /dev/null
++++ b/driver/kmd/ps5lab/gfxhub-gart.h
+@@ -0,0 +1,7 @@
++/* PS5 port: minimal shim of the lab gfxhub-gart.h — only ps5_gc_reg, which maps a GC register offset within a
++ * segment to the absolute BAR5 dword. Nagi owns the real GART; the lab direct-load only needs this helper. */
++#ifndef PS5_GFXHUB_GART_SHIM_H
++#define PS5_GFXHUB_GART_SHIM_H
++#include "gfx10-ucode.h"
++uint32_t ps5_gc_reg(uint32_t offset, unsigned base_idx);
++#endif
+diff --git a/driver/kmd/ps5lab/ps5lab-glue.c b/driver/kmd/ps5lab/ps5lab-glue.c
+new file mode 100644
+index 00000000..74bc35a8
+--- /dev/null
++++ b/driver/kmd/ps5lab/ps5lab-glue.c
+@@ -0,0 +1,3 @@
++/* PS5 port glue: ps5_gc_reg (from the lab gfxhub-gart.c), the only GART symbol the direct-load CP/MEC loader needs. */
++#include "gfxhub-gart.h"
++uint32_t ps5_gc_reg(uint32_t offset, unsigned base_idx) { return (base_idx ? PS5_GC_SEG1 : PS5_GC_SEG0) + offset; }
+diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
+index cc15f05f..eb981681 100644
+--- a/driver/kmd/psp.c
++++ b/driver/kmd/psp.c
+@@ -65,6 +65,9 @@ typedef struct _BC250_PSP {
+     BC250_SEQUENCE Sequence;
+     struct bc250_psp Context;
+     PUCHAR Pages;                   // mapping of ring, command buffer and fence, kept from LOAD to UNLOAD
++#if defined(BC250_PS5)
++    PUCHAR Staging;                 // mapping of firmware staging buffer, kept until stop/unload
++#endif
+     BOOLEAN RingUp;                 // the PSP has been told about our ring
+     BOOLEAN TmrUp;                  // the PSP has been told about our TMR
+     BOOLEAN Loaded;                 // all eleven commands of a LOAD were accepted, and no unload since
+@@ -98,10 +101,29 @@ static void FreeFiles(_Inout_ BC250_PSP_FILES* Files)
+     }
+ }
+ 
+-static NTSTATUS ReadOneFile(enum bc250_fw_file Index, _Outptr_ PUCHAR* Data, _Out_ ULONG* Size)
++static const char* const g_ViolaFileNames[BC250_FILE_COUNT] = {
++    "viola_sdma.bin", "viola_sdma1.bin", "viola_ce.bin",
++    "viola_pfp.bin", "viola_me.bin", "viola_mec.bin",
++    "viola_mec2.bin", "viola_rlc.bin"
++};
++
++static BOOLEAN IsViolaGpu(_In_ const BC250_DEVICE* Device)
++{
++    UCHAR pci[2] = {0};
++    ULONG pciBytes = 0;
++    USHORT devId = 0;
++    if (!Device || !Device->Dxgk.DxgkCbReadDeviceSpace) return FALSE;
++    if (NT_SUCCESS(Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle,
++            DXGK_WHICHSPACE_CONFIG, pci, 2, 2, &pciBytes)) && pciBytes == 2) {
++        devId = (USHORT)pci[0] | ((USHORT)pci[1] << 8);
++    }
++    return (devId == 0x13DA || devId == 0x13DC);
++}
++
++static NTSTATUS ReadOneFileNamedEx(_In_z_ const char* Name, BOOLEAN AllowSystemDrivers, _Outptr_ PUCHAR* Data, _Out_ ULONG* Size, _Out_opt_ BOOLEAN* FromSystemDrivers)
+ {
+     WCHAR path[64];
+-    const char* name;
++    WCHAR sysPath[128];
+     UNICODE_STRING unicode;
+     OBJECT_ATTRIBUTES attributes;
+     IO_STATUS_BLOCK io;
+@@ -114,14 +136,13 @@ static NTSTATUS ReadOneFile(enum bc250_fw_file Index, _Outptr_ PUCHAR* Data, _Ou
+ 
+     *Data = NULL;
+     *Size = 0;
++    if (FromSystemDrivers != NULL) *FromSystemDrivers = FALSE;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_FirmwareDirectory == NULL)
+         return STATUS_INVALID_DEVICE_STATE;
+-    if ((ULONG)Index >= BC250_FILE_COUNT) return STATUS_INVALID_PARAMETER;
+-    name = bc250_fw_file_name(Index);  // Fixed compiled-in table, not user input.
+-    for (i = 0; name[i] != 0; i++) {
+-        if (i + 1 >= RTL_NUMBER_OF(path) || name[i] == '/' || name[i] == '\\' || name[i] == ':')
++    for (i = 0; Name[i] != 0; i++) {
++        if (i + 1 >= RTL_NUMBER_OF(path) || Name[i] == '/' || Name[i] == '\\' || Name[i] == ':')
+             return STATUS_OBJECT_NAME_INVALID;
+-        path[i] = (WCHAR)name[i];
++        path[i] = (WCHAR)Name[i];
+     }
+     path[i] = 0;
+     RtlInitUnicodeString(&unicode, path);
+@@ -131,6 +152,22 @@ static NTSTATUS ReadOneFile(enum bc250_fw_file Index, _Outptr_ PUCHAR* Data, _Ou
+     // FileAttributeTagInformation requires FILE_READ_ATTRIBUTES (WDK contract).
+     status = ZwCreateFile(&file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                           FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, NULL, 0);
++    if (!NT_SUCCESS(status) && AllowSystemDrivers) {
++        static const WCHAR prefix[] = L"\\SystemRoot\\System32\\drivers\\";
++        ULONG pLen = (ULONG)(RTL_NUMBER_OF(prefix) - 1);
++        if (pLen + i + 1 < RTL_NUMBER_OF(sysPath)) {
++            RtlCopyMemory(sysPath, prefix, pLen * sizeof(WCHAR));
++            RtlCopyMemory(sysPath + pLen, path, (i + 1) * sizeof(WCHAR));
++            RtlInitUnicodeString(&unicode, sysPath);
++            // GitHub #117: \SystemRoot is an Object Manager symlink, so OBJ_DONT_REPARSE always fails
++            // with STATUS_REPARSE_POINT_ENCOUNTERED (0xC000050B). Keep FILE_OPEN_REPARSE_POINT + tag check below.
++            InitializeObjectAttributes(&attributes, &unicode, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
++                                       NULL, NULL);
++            status = ZwCreateFile(&file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
++                                  FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, NULL, 0);
++            if (NT_SUCCESS(status) && FromSystemDrivers != NULL) *FromSystemDrivers = TRUE;
++        }
++    }
+     if (!NT_SUCCESS(status)) return status;
+     status = ZwQueryInformationFile(file, &io, &tag, sizeof(tag), FileAttributeTagInformation);
+     if (NT_SUCCESS(status) && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) status = STATUS_REPARSE_POINT_ENCOUNTERED;
+@@ -157,16 +194,37 @@ static NTSTATUS ReadOneFile(enum bc250_fw_file Index, _Outptr_ PUCHAR* Data, _Ou
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS ReadFiles(_Out_ BC250_PSP_FILES* Files, _Out_ ULONG* FailedFile)
++static NTSTATUS ReadFiles(_In_opt_ BC250_DEVICE* Device, _Out_ BC250_PSP_FILES* Files, _Out_ ULONG* FailedFile)
+ {
+     ULONG i;
+     NTSTATUS status;
+ 
+     RtlZeroMemory(Files, sizeof(*Files));
+     *FailedFile = 0;
++#if defined(BC250_PS5)
++    if (Device != NULL) Device->Ps5ViolaFw = FALSE;
++    if (IsViolaGpu(Device)) {
++        ULONG fromSysDrv = 0;
++        for (i = 0; i < BC250_FILE_COUNT; i++) {
++            BOOLEAN usedSys = FALSE;
++            status = ReadOneFileNamedEx(g_ViolaFileNames[i], TRUE, &Files->Data[i], &Files->Size[i], &usedSys);
++            if (!NT_SUCCESS(status)) break;
++            if (usedSys) fromSysDrv++;
++        }
++        if (i == BC250_FILE_COUNT) {
++            if (Device != NULL) Device->Ps5ViolaFw = TRUE;
++            GuardLog("psp: PS5 Pro native Viola firmware loaded (8/8 viola_*.bin, %lu from System32\\drivers)", fromSysDrv);
++            return STATUS_SUCCESS;
++        }
++        GuardLog("psp: PS5 Pro viola_*.bin incomplete/absent (%s: 0x%08X), falling back to cyan_skillfish2_*.bin",
++                 g_ViolaFileNames[i], status);
++        FreeFiles(Files);
++        RtlZeroMemory(Files, sizeof(*Files));
++    }
++#endif
+     for (i = 0; i < BC250_FILE_COUNT; i++)
+     {
+-        status = ReadOneFile((enum bc250_fw_file)i, &Files->Data[i], &Files->Size[i]);
++        status = ReadOneFileNamedEx(bc250_fw_file_name((enum bc250_fw_file)i), FALSE, &Files->Data[i], &Files->Size[i], NULL);
+         if (!NT_SUCCESS(status))
+         {
+             GuardLog("psp: firmware file %s: 0x%08X", bc250_fw_file_name((enum bc250_fw_file)i), status);
+@@ -221,6 +279,31 @@ static int Setup(_Inout_ BC250_PSP* Psp, _In_ struct amdgpu_device* Adev, _In_ c
+     return bc250_psp_setup(Adev, &Psp->Context, &inputs);
+ }
+ 
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++static NTSTATUS Ps5StripCpImage(enum bc250_fw_id Id, _In_reads_bytes_(FileSize) const UCHAR* File, ULONG FileSize,
++                                _Inout_ u32* Offset, _Inout_ u32* Size)
++{
++    ULONG ucodeSize, arrayOffset;
++
++    if (Id != BC250_FW_CP_PFP && Id != BC250_FW_CP_ME && Id != BC250_FW_CP_CE && Id != BC250_FW_CP_MEC1 &&
++        Id != BC250_FW_CP_MEC2)
++        return STATUS_SUCCESS;
++    if (FileSize < 28) return STATUS_INVALID_IMAGE_FORMAT;
++    ucodeSize = (ULONG)File[20] | (ULONG)File[21] << 8 | (ULONG)File[22] << 16 | (ULONG)File[23] << 24;
++    arrayOffset = (ULONG)File[24] | (ULONG)File[25] << 8 | (ULONG)File[26] << 16 | (ULONG)File[27] << 24;
++    if (arrayOffset != *Offset || ucodeSize < 0x200 + 4 || arrayOffset > FileSize || ucodeSize > FileSize - arrayOffset ||
++        File[arrayOffset + 16] != '$' || File[arrayOffset + 17] != 'P' || File[arrayOffset + 18] != 'S' ||
++        File[arrayOffset + 19] != '1')
++    {
++        GuardLog("psp: %s: no $PS1 head at the microcode offset, direct load refused", bc250_fw_name(Id));
++        return STATUS_INVALID_IMAGE_FORMAT;
++    }
++    *Offset = arrayOffset + 0x100;
++    *Size = ucodeSize - 0x200;
++    return STATUS_SUCCESS;
++}
++#endif
++
+ // Lay the images out the way amdgpu_ucode_init_bo() does. With Staging == NULL nothing is copied (PLAN).
+ static NTSTATUS LayOut(_In_ const BC250_PSP_FILES* Files, _Inout_ BC250_ESCAPE_PSP* Data, _Out_writes_bytes_opt_(BC250_PSP_STAGING_LENGTH) PUCHAR Staging)
+ {
+@@ -238,6 +321,12 @@ static NTSTATUS LayOut(_In_ const BC250_PSP_FILES* Files, _Inout_ BC250_ESCAPE_P
+             GuardLog("psp: %s: header of %s not as expected", bc250_fw_name((enum bc250_fw_id)i), bc250_fw_file_name(file));
+             return STATUS_INVALID_IMAGE_FORMAT;
+         }
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++        {
++            NTSTATUS strip = Ps5StripCpImage((enum bc250_fw_id)i, Files->Data[file], Files->Size[file], &offset, &size);
++            if (!NT_SUCCESS(strip)) return strip;
++        }
++#endif
+         if (size > BC250_PSP_STAGING_LENGTH - used) return STATUS_BUFFER_OVERFLOW;
+         if (Staging != NULL)
+         {
+@@ -332,7 +421,7 @@ NTSTATUS PspPrepareFirmware(BC250_DEVICE* Device, BC250_ESCAPE_PSP* Report,
+         else prepared->References=1;
+     }
+     if (NT_SUCCESS(status)) {
+-        status=ReadFiles(&prepared->Files,&failed);
++        status=ReadFiles(Device,&prepared->Files,&failed);
+         Report->Result=(long)failed;
+     }
+     if (NT_SUCCESS(status)) {
+@@ -380,6 +469,13 @@ static NTSTATUS UnloadHardware(_Inout_ BC250_PSP* Psp, _Out_ long* Result, BOOLE
+         Psp->Context.psp.cmd_buf_mem = NULL;
+         Psp->Context.psp.fence_buf = NULL;
+     }
++#if defined(BC250_PS5)
++    if (!Retain && Psp->Staging != NULL)
++    {
++        MmUnmapIoSpace(Psp->Staging, BC250_PSP_STAGING_LENGTH);
++        Psp->Staging = NULL;
++    }
++#endif
+     return NT_SUCCESS(Psp->Sequence.Fault) ? ((tmr == 0 && ring == 0) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR) : Psp->Sequence.Fault;
+ }
+ 
+@@ -451,7 +547,7 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
+             Prepared->VramMcBase!=Device->VramMcBase || Prepared->VramLength!=Device->VramLength)
+             status=STATUS_INVALID_DEVICE_STATE;
+         else files=Prepared->Files; // borrowed; caller releases after execution/unwind
+-    } else if (NT_SUCCESS(status) && Data->Op != BC250_PSP_OP_UNLOAD) status = ReadFiles(&files, &failedFile);
++    } else if (NT_SUCCESS(status) && Data->Op != BC250_PSP_OP_UNLOAD) status = ReadFiles(Device, &files, &failedFile);
+     if (!NT_SUCCESS(status))
+     {
+         Data->Result = (long)failedFile;
+@@ -505,6 +601,17 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
+             if (!NT_SUCCESS(status)) break;
+             status = ReadFirmwareMetadata(&files,&firmware);
+             if (!NT_SUCCESS(status)) break;
++
++#if defined(BC250_PS5)
++            if (psp->Staging != NULL) MmUnmapIoSpace(psp->Staging, BC250_PSP_STAGING_LENGTH);
++            psp->Staging = staging;
++            staging = NULL;
++#endif
++
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++            psp->RingUp = FALSE;
++            psp->TmrUp = FALSE;
++#else
+             if (Setup(psp, adev, Data, psp->Pages) != 0) { status = STATUS_DEVICE_DATA_ERROR; break; }
+ 
+             psp->RingUp = TRUE;                 // from the first write on, a ring stop is owed
+@@ -512,13 +619,49 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
+             result = bc250_psp_ring_create(&psp->Context);
+             if (Device->FullWddm) GfxTraceRlcState(Device,"after-psp-ring-create");
+             if (result != 0 || !NT_SUCCESS(psp->Sequence.Fault)) break;
++#endif
+             for (i = 0; i < Data->CommandCount; i++)
+             {
+-                BC250_ESCAPE_PSP_COMMAND* got = &Data->Commands[i];
++                ULONG cmd_idx = i;
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++                static const ULONG ps5_cmd_order[] = { 0, 10, 4, 5, 3, 6, 7, 8, 9, 1, 2 };
++                if (Data->CommandCount != RTL_NUMBER_OF(ps5_cmd_order))
++                {
++                    GuardLog("psp: unexpected PSP command count %u on PS5, direct load refused", Data->CommandCount);
++                    status = STATUS_DEVICE_CONFIGURATION_ERROR;
++                    break;
++                }
++                cmd_idx = ps5_cmd_order[i];
++#endif
++                BC250_ESCAPE_PSP_COMMAND* got = &Data->Commands[cmd_idx];
+                 struct psp_gfx_resp response;
+ 
+                 RtlZeroMemory(&response, sizeof(response));
+                 start = KeQueryPerformanceCounter(NULL);
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++                if (cmd_idx == 0)
++                {
++                    NTSTATUS armStatus;
++                    psp->TmrUp = FALSE;
++                    armStatus = Ps5DirectLoadArm();
++                    if (!NT_SUCCESS(armStatus))
++                    {
++                        got->Result = -1;
++                    }
++                    else
++                    {
++                        Ps5DirectGpaOverride(Device->Mmio);
++                        got->Result = 0;
++                    }
++                }
++                else
++                {
++                    enum bc250_fw_file f = bc250_fw_file_of((enum bc250_fw_id)(cmd_idx - 1));
++                    const UCHAR* blob = ((ULONG)f < BC250_FILE_COUNT) ? files.Data[f] : NULL;
++                    ULONG blen = ((ULONG)f < BC250_FILE_COUNT) ? files.Size[f] : 0;
++                    got->Result = blob ? (NT_SUCCESS(Ps5DirectLoadOne(Device->Mmio, got->FirmwareType, blob, blen, got->McAddress)) ? 0 : -1) : -1;
++                }
++#else
+                 if (i == 0)
+                 {
+                     psp->TmrUp = TRUE;          // the PSP may know the TMR from here on, even if the command fails
+@@ -529,6 +672,7 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
+                     got->Result = bc250_psp_load_ip_fw(&psp->Context, (enum psp_gfx_fw_type)got->FirmwareType, got->McAddress,
+                                                        got->Size, &response);
+                 }
++#endif
+                 got->Microseconds = Microseconds(start, frequency);
+                 got->PspStatus = bc250_psp_last_status(&psp->Context);
+                 got->TmrAddress = ((unsigned long long)response.fw_addr_hi << 32) | response.fw_addr_lo;
+@@ -558,7 +702,11 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
+         Data->FaultOffset = psp->Sequence.FaultOffset;
+         Data->WriteCount = psp->Sequence.WriteCount;
+         Data->State = (psp->RingUp ? BC250_PSP_STATE_RING : 0) | (psp->TmrUp ? BC250_PSP_STATE_TMR : 0) |
+-                      (gartEnabled ? BC250_PSP_STATE_GART : 0);
++                      (gartEnabled ? BC250_PSP_STATE_GART : 0)
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++                      | (psp->Loaded ? BC250_PSP_STATE_DIRECT : 0)
++#endif
++                      ;
+         psp->Sequence.Writes = NULL;            // the caller's buffer goes away with this call
+         psp->Sequence.MaxWrites = 0;
+         adev->backend = previousBackend;
+@@ -607,8 +755,13 @@ NTSTATUS PspInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_PSP* Report)
+     else {
+         PspExecute(Device,Report);
+         status=(NTSTATUS)Report->NtStatus;
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++        if (NT_SUCCESS(status) && (Report->Status!=BC250_ESCAPE_STATUS_DONE || Report->Result!=0 ||
++            (Report->State&(BC250_PSP_STATE_GART|BC250_PSP_STATE_DIRECT))!=(BC250_PSP_STATE_GART|BC250_PSP_STATE_DIRECT) || !Report->CommandCount || Report->CommandsDone!=Report->CommandCount)) status=STATUS_IO_DEVICE_ERROR;
++#else
+         if (NT_SUCCESS(status) && (Report->Status!=BC250_ESCAPE_STATUS_DONE || Report->Result!=0 ||
+             (Report->State&(BC250_PSP_STATE_RING|BC250_PSP_STATE_TMR|BC250_PSP_STATE_GART))!=(BC250_PSP_STATE_RING|BC250_PSP_STATE_TMR|BC250_PSP_STATE_GART) || !Report->CommandCount || Report->CommandsDone!=Report->CommandCount)) status=STATUS_IO_DEVICE_ERROR;
++#endif
+     }
+     Report->NtStatus=(unsigned long)status;
+     Report->Status=NT_SUCCESS(status)?BC250_ESCAPE_STATUS_DONE:BC250_ESCAPE_STATUS_REFUSED;
+@@ -631,9 +784,15 @@ NTSTATUS PspInitializePrepared(BC250_DEVICE* Device, const BC250_PSP_FIRMWARE* P
+     else {
+         PspExecutePrepared(Device,Report,Prepared);
+         status=(NTSTATUS)Report->NtStatus;
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++        if (NT_SUCCESS(status) && (Report->Status!=BC250_ESCAPE_STATUS_DONE || Report->Result!=0 ||
++            (Report->State&(BC250_PSP_STATE_GART|BC250_PSP_STATE_DIRECT))!=(BC250_PSP_STATE_GART|BC250_PSP_STATE_DIRECT) || !Report->CommandCount ||
++            Report->CommandsDone!=Report->CommandCount)) status=STATUS_IO_DEVICE_ERROR;
++#else
+         if (NT_SUCCESS(status) && (Report->Status!=BC250_ESCAPE_STATUS_DONE || Report->Result!=0 ||
+             (Report->State&(BC250_PSP_STATE_RING|BC250_PSP_STATE_TMR|BC250_PSP_STATE_GART))!=(BC250_PSP_STATE_RING|BC250_PSP_STATE_TMR|BC250_PSP_STATE_GART) || !Report->CommandCount ||
+             Report->CommandsDone!=Report->CommandCount)) status=STATUS_IO_DEVICE_ERROR;
++#endif
+     }
+     Report->NtStatus=(unsigned long)status;
+     Report->Status=NT_SUCCESS(status)?BC250_ESCAPE_STATUS_DONE:BC250_ESCAPE_STATUS_REFUSED;
+@@ -798,6 +957,13 @@ void PspStop(_Inout_ BC250_DEVICE* Device)
+         return;
+     }
+     if (psp->Pages != NULL) MmUnmapIoSpace(psp->Pages, BC250_PSP_PAGES_LENGTH);
++#if defined(BC250_PS5)
++    if (psp->Staging != NULL)
++    {
++        MmUnmapIoSpace(psp->Staging, BC250_PSP_STAGING_LENGTH);
++        psp->Staging = NULL;
++    }
++#endif
+     PspReleaseFirmware(psp->Retained);
+     ExFreePoolWithTag(psp, BC250_PSP_TAG);
+     PspSessionRelease(Device);
+diff --git a/driver/kmd/smu.c b/driver/kmd/smu.c
+index 90d6264b..d8b3d6e9 100644
+--- a/driver/kmd/smu.c
++++ b/driver/kmd/smu.c
+@@ -336,8 +336,16 @@ NTSTATUS SmuReadFirmwareVersion(BC250_SMU_OWNER* owner,ULONG* version)
+ }
+ NTSTATUS SmuPrepareClock(BC250_SMU_OWNER* owner,struct bc250_clock_report* report)
+ {
++#if defined(BC250_PS5)
++    UNREFERENCED_PARAMETER(owner);
++    RtlZeroMemory(report, sizeof(*report));
++    report->requested_mhz = report->initial_mhz = report->observed_mhz = 200u;
++    report->ready = 1u;
++    return STATUS_SUCCESS;
++#else
+     struct bc250_clock_io io={owner,OwnerBegin,OwnerEnd,Temperature,Message,ClockDelay};
+     return ResultStatus(bc250_clock_prepare(&io,BC250_CLOCK_FLOOR_MHZ,BC250_CLOCK_FLOOR_MV,report));
++#endif
+ }
+ NTSTATUS SmuSetPoint(BC250_SMU_OWNER* owner,ULONG mhz,ULONG mv,struct bc250_clock_report* report)
+ {
+diff --git a/driver/kmd/state_kernel.c b/driver/kmd/state_kernel.c
+index a1270b52..890d6a94 100644
+--- a/driver/kmd/state_kernel.c
++++ b/driver/kmd/state_kernel.c
+@@ -333,6 +333,49 @@ static NTSTATUS RefreshCandidate(void)
+     if(merged)ExFreePoolWithTag(merged,STATE_TAG);
+     return status;
+ }
++static BOOLEAN ParametersOnlyKnownPs5Values(HANDLE parameters,ULONG count)
++{
++    static const PCWSTR allowed[]={
++        L"EnableHotplugModeSet",L"CuMode",L"Ps5EdidDescriptor",
++        L"Ps5RejectedModes",L"Ps5IgnoreBootEdid",L"Ps5DlgMode",L"Ps5AllowHdrEdid",
++        L"DwmUseDxvk",L"EnableHardwarePointer",L"EnableComputeQueue",
++        L"EnableSharedResidency",L"EnableDpAudio",L"EnableDpAudioForceStream"
++    };
++    UCHAR buf[sizeof(KEY_VALUE_BASIC_INFORMATION)+128];
++    ULONG i,j,needed=0;
++    for(i=0;i<count;i++) {
++        PKEY_VALUE_BASIC_INFORMATION v=(PKEY_VALUE_BASIC_INFORMATION)buf;
++        NTSTATUS s=ZwEnumerateValueKey(parameters,i,KeyValueBasicInformation,v,sizeof(buf)-sizeof(WCHAR),&needed);
++        BOOLEAN ok=FALSE;
++        if(!NT_SUCCESS(s))return FALSE;
++        v->Name[v->NameLength/sizeof(WCHAR)]=0;
++        for(j=0;j<RTL_NUMBER_OF(allowed);j++) {
++            if(!_wcsicmp(v->Name,allowed[j])){ok=TRUE;break;}
++        }
++        if(!ok)return FALSE;
++    }
++    return TRUE;
++}
++static BOOLEAN ParametersOnlyKnownPs5SubKeys(HANDLE parameters,ULONG count)
++{
++    static const PCWSTR allowed[]={
++        L"DefaultsV2",L"Ps5Modes",L"HangRecovery",L"Features"
++    };
++    UCHAR buf[sizeof(KEY_BASIC_INFORMATION)+128];
++    ULONG i,j,needed=0;
++    for(i=0;i<count;i++) {
++        PKEY_BASIC_INFORMATION k=(PKEY_BASIC_INFORMATION)buf;
++        NTSTATUS s=ZwEnumerateKey(parameters,i,KeyBasicInformation,k,sizeof(buf)-sizeof(WCHAR),&needed);
++        BOOLEAN ok=FALSE;
++        if(!NT_SUCCESS(s))return FALSE;
++        k->Name[k->NameLength/sizeof(WCHAR)]=0;
++        for(j=0;j<RTL_NUMBER_OF(allowed);j++) {
++            if(!_wcsicmp(k->Name,allowed[j])){ok=TRUE;break;}
++        }
++        if(!ok)return FALSE;
++    }
++    return TRUE;
++}
+ static NTSTATUS Factory(HANDLE parameters,HANDLE shared,PCSTR version)
+ {
+     KEY_FULL_INFORMATION info;ULONG needed=0,type=0,bytes=0;HANDLE root=NULL;
+@@ -352,7 +395,10 @@ static NTSTATUS Factory(HANDLE parameters,HANDLE shared,PCSTR version)
+     }
+     status=ZwQueryKey(parameters,KeyFullInformation,&info,sizeof(info),&needed);
+     if(!NT_SUCCESS(status))goto done;
+-    if(info.Values || info.SubKeys!=1) {status=STATUS_DEVICE_CONFIGURATION_ERROR;goto done;}
++    if(info.SubKeys<1 || info.SubKeys>4 || !ParametersOnlyKnownPs5SubKeys(parameters,info.SubKeys) ||
++       (info.Values && !ParametersOnlyKnownPs5Values(parameters,info.Values))) {
++        status=STATUS_DEVICE_CONFIGURATION_ERROR;goto done;
++    }
+     // The exact child was opened/validated already. Any other retained legacy
+     // state requires a protected installer snapshot, never guessed defaults.
+     status=root?Read(root,L"FactoryTransfer",&type,&h,sizeof(h),&bytes):STATUS_OBJECT_NAME_NOT_FOUND;
+@@ -419,7 +465,24 @@ static NTSTATUS Bootstrap(HANDLE parameters,HANDLE shared)
+     status=DriverStateReadHandoff(&captured,&bytes);
+     if(status==STATUS_OBJECT_NAME_NOT_FOUND || status==STATUS_OBJECT_PATH_NOT_FOUND) {
+         status=Factory(parameters,shared,ProductVersion);
+-        return NT_SUCCESS(status) && !Candidate?LoadActive(FALSE):status;
++        if(!NT_SUCCESS(status) || Candidate)return status;
++        status=LoadActive(FALSE);
++#if defined(BC250_PS5)
++        if(status==STATUS_REVISION_MISMATCH) {
++            HANDLE stateRoot=NULL;
++            CloseActive();
++            if(NT_SUCCESS(Open(shared,L"StateV2",KEY_READ|KEY_WRITE,FALSE,FALSE,&stateRoot))) {
++                static const PCWSTR stale[]={L"Active",L"FactoryTransfer",L"Frozen",L"FrozenBy"};
++                ULONG k;UNICODE_STRING vn;
++                for(k=0;k<RTL_NUMBER_OF(stale);k++) {
++                    RtlInitUnicodeString(&vn,stale[k]);ZwDeleteValueKey(stateRoot,&vn);
++                }
++                ZwFlushKey(stateRoot);ZwClose(stateRoot);
++                status=Factory(parameters,shared,ProductVersion);
++            }
++        }
++#endif
++        return status;
+     }
+     if(!NT_SUCCESS(status))return status;
+     status=Native(AmdgpuTransferCheck(captured,bytes,&h),0);if(!NT_SUCCESS(status))goto done;
+diff --git a/driver/kmd/vram.c b/driver/kmd/vram.c
+index 5c46c8c3..c8bb1db9 100644
+--- a/driver/kmd/vram.c
++++ b/driver/kmd/vram.c
+@@ -105,6 +105,25 @@ NTSTATUS VramStart(_Inout_ BC250_DEVICE* Device)
+         GuardLog("vram: location registers not readable (0x%08X)", status);
+         return STATUS_SUCCESS;
+     }
++#if defined(BC250_PS5) && (!defined(BC250_PS5_STAGE) || BC250_PS5_STAGE < 5)
++    GuardLog("vram: PS5 stage 2a probe FB_OFFSET=0x%08X FB_BASE=0x%08X FB_TOP=0x%08X MEMSIZE=%u MiB", offset, base, top, memsize);
++#if defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 4
++    {
++        PHYSICAL_ADDRESS bar0 = {0}; ULONGLONG bar0len = 0;
++        NTSTATUS b = FindBar0(Device, &bar0, &bar0len);
++        if (NT_SUCCESS(b) && bar0len >= PAGE_SIZE) {
++            volatile ULONG* ap = (volatile ULONG*)MmMapIoSpaceEx(bar0, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
++            if (ap != NULL) {
++                ULONG d0 = READ_REGISTER_ULONG((PULONG)&ap[0]), d1 = READ_REGISTER_ULONG((PULONG)&ap[1]);
++                GuardLog("vram: PS5 stage 4a BAR0 0x%llX+0x%llX mapped read-only, [0]=0x%08X [1]=0x%08X", bar0.QuadPart, bar0len, d0, d1);
++                MmUnmapIoSpace((PVOID)ap, PAGE_SIZE);
++            } else GuardLog("vram: PS5 stage 4a BAR0 map failed");
++        } else GuardLog("vram: PS5 stage 4a BAR0 not identified 0x%08X len 0x%llX", (ULONG)b, bar0len);
++        Device->Bar0Physical.QuadPart = 0; Device->Bar0Length = 0;
++    }
++#endif
++    return STATUS_SUCCESS;
++#endif
+     // Same arithmetic as gfxhub_v2_0_get_fb_location / get_mc_fb_offset and gmc_v10_0_mc_init: units of 16 MB.
+     base &= 0x00FFFFFF;
+     top &= 0x00FFFFFF;
+diff --git a/driver/shim/bc250_cu_mode.c b/driver/shim/bc250_cu_mode.c
+index 3bbd69e6..7a7b9348 100644
+--- a/driver/shim/bc250_cu_mode.c
++++ b/driver/shim/bc250_cu_mode.c
+@@ -147,10 +147,11 @@ unsigned int bc250_cu_targets_ex(unsigned int mode, unsigned int disable_sa, uns
+ {
+ 	unsigned int wgps = wgp_mask(wgps_per_sa);
+ 	unsigned int active_cc = bc250_cu_active_wgps_cc(stock_cc, 0, wgps_per_sa);
++	unsigned int spi_all = SPI_WGP_MASK >> SPI_WGP_SHIFT;
+ 	unsigned int spi_field = (stock_spi & SPI_WGP_MASK) >> SPI_WGP_SHIFT;
+-	unsigned int hi_mask = (SPI_WGP_MASK >> SPI_WGP_SHIFT) & ~wgps;
++	unsigned int hi_mask = spi_all & ~wgps;
+ 	unsigned int hi_bits = spi_field & hi_mask;
+-	int hi_ok;
++	int hi_ok, lo_ok;
+ 	unsigned int active;
+ 
+ 	*cc = stock_cc;
+@@ -170,7 +171,8 @@ unsigned int bc250_cu_targets_ex(unsigned int mode, unsigned int disable_sa, uns
+ 	/* What the reference measured on its boards and fact M5 on unit A: the SPI dispatches to exactly
+ 	 * the WGPs the harvest mask leaves active, and unused upper bits follow the device's SPI policy
+ 	 * (all-0 on BC-250, all-0 or all-1 on PS5 Oberon). Anything else is an unmeasured firmware state. */
+-	if (!hi_ok || active_cc == 0 || (spi_field & wgps) != active_cc)
++	lo_ok = (spi_field & wgps) == active_cc || (spi_policy == BC250_CU_SPI_RESET_HI && spi_field == spi_all);
++	if (!hi_ok || active_cc == 0 || !lo_ok)
+ 		return BC250_CU_REASON_STOCK_UNEXPECTED;
+ 	/* Only a WGP the firmware left inactive may stay masked: 40 never ends below stock. */
+ 	if ((disable_sa & ~wgps) != 0 || (disable_sa & active_cc) != 0)
+@@ -287,6 +289,9 @@ static void publish(struct bc250_cu_mode_hw *hw)
+ 		unsigned int by_cc = bc250_cu_active_wgps_cc(hw->cc[k], hw->user[k], hw->wgps_per_sa);
+ 		unsigned int by_spi = bc250_cu_active_wgps_spi(hw->spi[k], hw->wgps_per_sa);
+ 
++		if (hw->spi_policy == BC250_CU_SPI_RESET_HI &&
++		    ((hw->spi[k] & SPI_WGP_MASK) >> SPI_WGP_SHIFT) == (SPI_WGP_MASK >> SPI_WGP_SHIFT))
++			by_spi = by_cc;
+ 		hw->active_wgps[k] = by_cc | by_spi;
+ 		if (by_cc != by_spi)
+ 			hw->consistent = 0;
+diff --git a/driver/shim/bc250_gfx.c b/driver/shim/bc250_gfx.c
+index 7cebcc91..552ea9df 100644
+--- a/driver/shim/bc250_gfx.c
++++ b/driver/shim/bc250_gfx.c
+@@ -134,17 +134,47 @@ static const struct soc15_reg_golden golden_settings_gc_10_0_cyan_skillfish[] =
+ #include "generated/gfx10_golden_cyan_skillfish.inc"
+ };
+ 
+-int bc250_gfx_init_golden_registers(struct amdgpu_device *adev)
++/* Additional golden registers for PS5 Pro (Viola), used only with native viola_*.bin firmware.
++ * Taken verbatim from ps5-linux patches/linux.patch (drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c). */
++static const struct soc15_reg_golden golden_settings_gc_10_0_viola[] = {
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmCB_HW_CONTROL_3, 0xffffffbf, 0xa0000000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmCB_HW_CONTROL_4, 0xffffffff, 0x003c8014),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmDB_DEBUG4, 0xffffffff, 0x04900000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmDB_DFSM_CONFIG, 0xffffffff, 0x00bb8000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmDB_DFSM_PRIMS_IN_FLIGHT, 0x0000ffff, 0x0000001f),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGCR_GENERAL_CNTL, 0x1ff0ffff, 0x00008500),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGE_FAST_CLKS, 0xffffffff, 0x0493924f),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGE_PC_CNTL, 0x00010000, 0x00010000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGE_PRIV_CONTROL, 0x0001ffff, 0x000181fe),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGFX_PIPE_CONTROL, 0x0003ffff, 0x00010000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGL1_PIPE_STEER, 0xffffffff, 0xd8d8d8d8),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGL2_PIPE_STEER_0, 0x77777777, 0x21302130),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGL2_PIPE_STEER_1, 0x77777777, 0x21302130),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGL2C_CTRL2, 0xffffffff, 0x9402002f),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGL2C_CTRL3, 0xffffbfff, 0x00000188),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmGUS_DRAM_COMBINE_RD_WR_EN, 0xffffffff, 0x00000fff),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmPA_SC_BINNER_EVENT_CNTL_0, 0xffffffff, 0x842a4c02),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmPA_SC_BINNER_TIMEOUT_COUNTER, 0xffffffff, 0x00001000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmPA_SC_ENHANCE, 0x3fffffff, 0x08000009),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmPA_SC_LINE_STIPPLE_STATE, 0x0000ff0f, 0x00000000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmRMI_SPARE, 0xffffffff, 0xffff3101),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmSQ_ARB_CONFIG, 0x00000133, 0x00000130),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmSQ_CONFIG, 0xeffdff7f, 0x02000010),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmSQC_CONFIG, 0xffffffff, 0x470a2000),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmTA_CNTL_AUX, 0xfff7ffff, 0x0103000a),
++	SOC15_REG_GOLDEN_VALUE(GC, 0, mmUTCL1_CTRL, 0xffffffff, 0x00400000),
++};
++
++static void apply_golden_table(struct amdgpu_device *adev,
++			       const struct soc15_reg_golden *table,
++			       unsigned int count)
+ {
+ 	const struct soc15_reg_golden *entry;
+ 	u32 tmp, reg;
+ 	unsigned int i;
+ 
+-	if (adev == NULL)
+-		return BC250_EINVAL;
+-
+-	for (i = 0; i < ARRAY_SIZE(golden_settings_gc_10_0_cyan_skillfish); ++i) {
+-		entry = &golden_settings_gc_10_0_cyan_skillfish[i];
++	for (i = 0; i < count; ++i) {
++		entry = &table[i];
+ 		reg = adev->reg_offset[entry->hwip][entry->instance][entry->segment] + entry->reg;
+ 
+ 		if (entry->and_mask == 0xffffffff) {
+@@ -157,12 +187,94 @@ int bc250_gfx_init_golden_registers(struct amdgpu_device *adev)
+ 
+ 		WREG32(reg, tmp);
+ 	}
++}
++
++int bc250_gfx_init_golden_registers(struct amdgpu_device *adev)
++{
++	if (adev == NULL)
++		return BC250_EINVAL;
++
++	apply_golden_table(adev, golden_settings_gc_10_0_cyan_skillfish,
++			   ARRAY_SIZE(golden_settings_gc_10_0_cyan_skillfish));
++	if (adev->ps5_viola_fw)
++		apply_golden_table(adev, golden_settings_gc_10_0_viola,
++				   ARRAY_SIZE(golden_settings_gc_10_0_viola));
+ 
+ 	/* gfx_v10_0.c:3892 gfx_v10_0_init_spm_golden_registers(): its switch has no case for
+ 	 * IP_VERSION(10, 1, 3), so it does nothing on this part. */
+ 	return 0;
+ }
+ 
++#if defined(BC250_PS5)
++/* gfx_v10_0.c:7324 gfx_v10_0_setup_grbm_cam_remapping(), default branch (GC 10.1.x; Cyan Skillfish
++ * is 10.1.3 - the 10.3 branch's _Sienna_Cichlid offsets do not apply), transcribed line by line.
++ * The sriov early return is dropped (bare metal). CAM_INDEX auto-increments per CAM_DATA write. */
++static void bc250_gfx_setup_grbm_cam_remapping(struct amdgpu_device *adev)
++{
++	uint32_t data;
++
++	/* Initialize cam_index to 0, index will auto-inc after each data writing */
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_INDEX, 0);
++
++	/* mmVGT_TF_RING_SIZE_UMD -> mmVGT_TF_RING_SIZE */
++	data = (SOC15_REG_OFFSET(GC, 0, mmVGT_TF_RING_SIZE_UMD) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmVGT_TF_RING_SIZE) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++
++	/* mmVGT_TF_MEMORY_BASE_UMD -> mmVGT_TF_MEMORY_BASE */
++	data = (SOC15_REG_OFFSET(GC, 0, mmVGT_TF_MEMORY_BASE_UMD) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmVGT_TF_MEMORY_BASE) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++
++	/* mmVGT_TF_MEMORY_BASE_HI_UMD -> mmVGT_TF_MEMORY_BASE_HI */
++	data = (SOC15_REG_OFFSET(GC, 0, mmVGT_TF_MEMORY_BASE_HI_UMD) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmVGT_TF_MEMORY_BASE_HI) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++
++	/* mmVGT_HS_OFFCHIP_PARAM_UMD -> mmVGT_HS_OFFCHIP_PARAM */
++	data = (SOC15_REG_OFFSET(GC, 0, mmVGT_HS_OFFCHIP_PARAM_UMD) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmVGT_HS_OFFCHIP_PARAM) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++
++	/* mmVGT_ESGS_RING_SIZE_UMD -> mmVGT_ESGS_RING_SIZE */
++	data = (SOC15_REG_OFFSET(GC, 0, mmVGT_ESGS_RING_SIZE_UMD) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmVGT_ESGS_RING_SIZE) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++
++	/* mmVGT_GSVS_RING_SIZE_UMD -> mmVGT_GSVS_RING_SIZE */
++	data = (SOC15_REG_OFFSET(GC, 0, mmVGT_GSVS_RING_SIZE_UMD) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmVGT_GSVS_RING_SIZE) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++
++	/* mmSPI_CONFIG_CNTL_REMAP -> mmSPI_CONFIG_CNTL */
++	data = (SOC15_REG_OFFSET(GC, 0, mmSPI_CONFIG_CNTL_REMAP) <<
++		GRBM_CAM_DATA__CAM_ADDR__SHIFT) |
++	       (SOC15_REG_OFFSET(GC, 0, mmSPI_CONFIG_CNTL) <<
++		GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
++
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA_UPPER, 0);
++	WREG32_SOC15(GC, 0, mmGRBM_CAM_DATA, data);
++}
++#endif
++
+ /* ---------------------------------------------------------------------------------------------
+  * Stage 2: gfx_v10_0.c:7280 gfx_v10_0_check_grbm_cam_remapping(), default branch
+  * ------------------------------------------------------------------------------------------- */
+@@ -187,14 +299,36 @@ int bc250_gfx_grbm_cam_probe(struct amdgpu_device *adev, bool *already_remapped)
+ 	WREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE, data);
+ 	*already_remapped = false;
+ 
++#if defined(BC250_PS5)
++	/* PS5 port, FW_LOAD_DIRECT: no PSP-started RLC has set the CAM up (HW run
++	 * gpu-stage5-20261112-190348: the probe above returned false). amdgpu's gfx_v10_0_hw_init()
++	 * then calls gfx_v10_0_setup_grbm_cam_remapping(); this is its default branch (GC 10.1.x -
++	 * Cyan Skillfish is 10.1.3, NOT the _Sienna_Cichlid offsets of the 10.3 branch). Not amdgpu:
++	 * the probe runs once more afterwards, and a CAM that still does not remap stops the stage. */
++	bc250_gfx_setup_grbm_cam_remapping(adev);
++
++	data = RREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE);
++	WREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE, 0);
++	WREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE_UMD, pattern);
++	if (RREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE) == pattern) {
++		WREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE_UMD, data);
++		dev_info(adev->dev, "GRBM CAM was not remapped; programmed it, the probe now remaps\n");
++		return 0;
++	}
++	WREG32_SOC15(GC, 0, mmVGT_ESGS_RING_SIZE, data);
++	dev_warn(adev->dev, "GRBM CAM still not remapped after setup_grbm_cam_remapping\n");
++	return BC250_EIO;
++#else
+ 	/* gfx_v10_0.c:7324 gfx_v10_0_setup_grbm_cam_remapping() would run here. On unit A the probe
+ 	 * returns true - the firmware has already set the CAM up - so the programming never happens
+ 	 * in the traced window and is not transcribed. If a unit ever returns false, this is where it
+ 	 * has to be added, and the caller is told so rather than the driver carrying on quietly. */
+ 	dev_warn(adev->dev, "GRBM CAM is not remapped; setup_grbm_cam_remapping is not implemented\n");
+ 	return BC250_EIO;
++#endif
+ }
+ 
++
+ /* ---------------------------------------------------------------------------------------------
+  * Stage 3: constants
+  * ------------------------------------------------------------------------------------------- */
+diff --git a/driver/shim/include/amdgpu.h b/driver/shim/include/amdgpu.h
+index 4c7b2c3b..3deda792 100644
+--- a/driver/shim/include/amdgpu.h
++++ b/driver/shim/include/amdgpu.h
+@@ -812,6 +812,7 @@ struct amdgpu_device {
+ 	u64			dummy_page_addr;   /* DMA address of the dummy page (dma_addr_t upstream) */
+ 	u64			cg_flags;
+ 	uint32_t		usec_timeout;      /* budget of every poll loop, amdgpu's default is 100000 */
++	bool			ps5_viola_fw;      /* PS5 Pro native viola_*.bin firmware active */
+ 
+ 	void			*backend;          /* the backend's own state, see bc250_shim.h */
+ };
+-- 
+2.47.3
+

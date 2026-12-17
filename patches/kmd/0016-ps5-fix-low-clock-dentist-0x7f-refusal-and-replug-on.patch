@@ -1,0 +1,203 @@
+From 877d07c1317dbb326b42d29ceab7264323273794 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 03:03:47 +0100
+Subject: [PATCH 16/18] ps5: fix low-clock dentist 0x7f refusal and replug on
+ failed CommitVidPn
+
+---
+ driver/kmd/bc250kmd.h                |  1 +
+ driver/kmd/display_inherited_vidpn.h |  7 ++++++-
+ driver/kmd/ps5_hpmode.c              | 25 +++++++++++++++++++++----
+ driver/kmd/ps5hp/dcn201-dispclk.h    |  5 ++++-
+ driver/kmd/ps5hp/dcn201-generic.c    |  6 +++++-
+ driver/kmd/wddm.c                    | 21 ++++++++++++++++++++-
+ 6 files changed, 57 insertions(+), 8 deletions(-)
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 2ed17e72..a090c0cf 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -832,6 +832,7 @@ void Ps5HpReject(_In_ const BC250_DEVICE* Device, ULONG ModeId);
+ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_MAX) PS5_REAL_MODE* Out);
+ BOOLEAN Ps5HpRealModesOn(void);
+ NTSTATUS Ps5HpRequestMode(ULONG ModeId);
++void Ps5HpRequestReplug(void);
+ #endif
+ ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
+ ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
+diff --git a/driver/kmd/display_inherited_vidpn.h b/driver/kmd/display_inherited_vidpn.h
+index e277a6a8..7c1e82c7 100644
+--- a/driver/kmd/display_inherited_vidpn.h
++++ b/driver/kmd/display_inherited_vidpn.h
+@@ -114,7 +114,12 @@ static NTSTATUS DisplayInheritedVidPn(BC250_DEVICE* Device, D3DKMDT_HVIDPN Handl
+             status = Ps5HpModeTiming(realId, &clockKhz, &h, &v) ? Ps5HpModeChange(Device, realId, clockKhz, h, v) : STATUS_NOT_SUPPORTED;
+             GuardLog("ps5 realmode: commit %ldx%ld -> mode %lu: 0x%08X", source.Format.Graphics.PrimSurfSize.cx,
+                      source.Format.Graphics.PrimSurfSize.cy, realId, (ULONG)status);
+-            if (!NT_SUCCESS(status)) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
++            if (!NT_SUCCESS(status)) {
++                if (status == STATUS_UNSUCCESSFUL) Ps5HpReject(Device, realId);
++                Ps5HpRequestReplug();
++                status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++                goto done;
++            }
+             status = STATUS_SUCCESS;
+         }
+         if (Result) {
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index 62fe51f1..1c2d5795 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -290,7 +290,7 @@ static int HpVsc(const struct ps5_dcn201_mmio* Io, uint32_t ClockKhz)
+ }
+ 
+ // One mode start on a running console. 0 = done, else the step that failed (*Detail = its result).
+-static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop, LONG* Detail)
++static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop, LONG* Detail, BOOLEAN* PipeStopped)
+ {
+     const struct ps5_dcn201_mmio io = { Device, HpRead, HpWrite, HpDelay };
+     const struct ps5_dcn201_mode_replay* R = Mode->R;
+@@ -305,8 +305,18 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+     BOOLEAN frl = !HpVerde() && ps5_hdmi_frl_selector(&M->t) != 0;
+     static const uint32_t csc709[6] = { 0xF3450E04u, 0x1004FEB7u, 0x139905D3u, 0x020101FAu, 0xF533FCCAu, 0x10040E04u };
+     *Detail = 0;
++    if (PipeStopped) *PipeStopped = FALSE;
+     if (R == NULL) { *Detail = -1; return HP_STEP_STOP; }
+-    if (Stop && (r = HpStopPipe(&io)) != 0) { *Detail = r; return HP_STEP_STOP; }
++    if (Stop) {
++        r = ps5_dcn201_dispclk_raise(&io, R->dentist, 0, &clk);
++        if (r < 0) {
++            GuardLog("ps5 hpmode: %s dispclk precheck rc %d want %08lX before %08lX", M->name, r, R->dentist, clk.before);
++            *Detail = r;
++            return HP_STEP_CLOCK;
++        }
++        if (PipeStopped) *PipeStopped = TRUE;
++        if ((r = HpStopPipe(&io)) != 0) { *Detail = r; return HP_STEP_STOP; }
++    }
+     r = ps5_dcn201_dispclk_raise(&io, R->dentist, 1, &clk);      // raise only, DPP divider up the r5.16.6 ladder
+     GuardLog("ps5 hpmode: %s dispclk rc %d want %08lX before %08lX after %08lX disp %u dpp steps %u dppclk %lu.%lu MHz",
+              M->name, r, R->dentist, clk.before, clk.after, clk.disp_written, clk.dpp_written, clk.dpp_cnt / 10ul, clk.dpp_cnt % 10ul);
+@@ -448,6 +458,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     const struct ps5_dcn201_mode_replay* R;
+     ULONG cur, step, back = 0, generation = 0, pitch;
+     LONG detail = 0, backDetail = 0;
++    BOOLEAN stopped = FALSE;
+     D3DKMDT_VIDEO_SIGNAL_INFO signal;
+     NTSTATUS status;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+@@ -498,7 +509,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     GuardLog("ps5 hpmode: %s -> %s", current.Name, target.Name);
+     GuardPs5Note(L"HotplugModeFrom", cur);
+     InterlockedExchange(&g_HpLastFrom, (LONG)cur);
+-    step = HpProgram(Device, &target, TRUE, &detail);
++    step = HpProgram(Device, &target, TRUE, &detail, &stopped);
+     GuardPs5Note(L"HotplugModeStep", step);
+     if (step == 0) {
+         HpSignal(&target.T, &signal);
+@@ -508,8 +519,14 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         GuardPs5Note(L"HotplugModeId", ModeId);
+         return STATUS_SUCCESS;
+     }
++    if (!stopped) {
++        GuardLog("ps5 hpmode: %s refused at step %lu (%ld) before pipe stop - keeping %s", target.Name, step, detail, current.Name);
++        ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++        DpAudioStart(Device);
++        return STATUS_UNSUCCESSFUL;
++    }
+     GuardLog("ps5 hpmode: %s failed at step %lu (%ld) - back to %s", target.Name, step, detail, current.Name);
+-    back = HpProgram(Device, &current, TRUE, &backDetail);       // K6: the previous mode, the same sequence
++    back = HpProgram(Device, &current, TRUE, &backDetail, NULL);       // K6: the previous mode, the same sequence
+     if (back) GuardLog("ps5 hpmode: the way back to %s failed at step %lu (%ld) - the display may stay dark", current.Name, back, backDetail);
+     else GuardLog("ps5 hpmode: %s programmed again", current.Name);
+     GuardPs5Note(L"HotplugModeBackStep", back);
+diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
+index 065bf7c6..1fe8f974 100644
+--- a/driver/kmd/ps5hp/dcn201-dispclk.h
++++ b/driver/kmd/ps5hp/dcn201-dispclk.h
+@@ -49,7 +49,10 @@ static inline int ps5_dcn201_dispclk_raise(const struct ps5_dcn201_mmio *io,uint
+  if(io->read(io->context,PS5_DENTIST_DISPCLK_CNTL,&v))return -2;
+  r->before=r->after=v;
+  if(!want)return 1;
+- const unsigned wd=want&0x7f,wp=(want>>24)&0x7f;
++ const unsigned wd_raw=want&0x7fu,wp_raw=(want>>24)&0x7fu;
++ /* Raise-only: a target DID of 0x7f (<=23.4 MHz, e.g. 640x480/720x480/800x600 split DPP) only asks for a slower clock
++  * than 0x7e (48.4 MHz) and never writes 0x7f to hardware; clamp target to 0x7e while keeping the live-HW 0x7f guard. */
++ const unsigned wd=(wd_raw==0x7fu)?0x7eu:wd_raw,wp=(wp_raw==0x7fu)?0x7eu:wp_raw;
+  if(!ps5_dentist_divider(wd) || !ps5_dentist_divider(wp))return wd==0x7f||wp==0x7f?-6:-1;
+  /* Upstream Linux dcn201_clk_mgr.c defaults dentist_vco_freq_khz to 3000000 kHz (FbMult_int=30) when
+   * CLK4_CLK_PLL_REQ reads 0 (observed on PS5 Pro Viola 1002:13DA where CLK4 counters are gated). */
+diff --git a/driver/kmd/ps5hp/dcn201-generic.c b/driver/kmd/ps5hp/dcn201-generic.c
+index 130eec5b..0be3f9ac 100644
+--- a/driver/kmd/ps5hp/dcn201-generic.c
++++ b/driver/kmd/ps5hp/dcn201-generic.c
+@@ -70,7 +70,11 @@ int ps5_dcn201_generic_build(const struct ps5_timing *t, void *workspace, unsign
+     out->replay.sync[0] = plan[0].VStartup; out->replay.sync[1] = plan[0].VUpdateOffset;
+     out->replay.sync[2] = plan[0].VUpdateWidth; out->replay.sync[3] = plan[0].VReady;
+     out->replay.vtg_fp2 = ps5_vtg0_fp2(t, plan[0].VStartup);
+-    out->replay.dentist = plan[0].DppClkDid << 24 | 0x19u << 16 | plan[0].DispClkDid << 8 | plan[0].DispClkDid;
++    {
++        uint32_t dispDid = plan[0].DispClkDid == 0x7fu ? 0x7eu : plan[0].DispClkDid;
++        uint32_t dppDid = plan[0].DppClkDid == 0x7fu ? 0x7eu : plan[0].DppClkDid;
++        out->replay.dentist = dppDid << 24 | 0x19u << 16 | dispDid << 8 | dispDid;
++    }
+ 
+     {   /* PS5 Linux: both pipes carry the DLG/TTU of pipe 0 (symmetric split) */
+         const display_dlg_regs_st *g = &plan[0].Dlg;
+diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
+index eab30093..2e511a31 100644
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -6674,6 +6674,7 @@ static struct {
+     ULONG Mode;
+     KEVENT ModeRequest;                             /* 0.7.216.1230: a Settings commit asks for another real mode */
+     volatile LONG RequestId;                        /* mode id + 1, 0 = none */
++    volatile LONG ReplugPending;                    /* 0.7.216.1315: async recovery replug after failed CommitVidPn */
+ } g_Ps5Hp;
+ static ULONG Ps5HpSetting(void);
+ BOOLEAN Ps5HpRealModesOn(void)
+@@ -6698,6 +6699,12 @@ NTSTATUS Ps5HpRequestMode(ULONG ModeId)
+     KeSetEvent(&g_Ps5Hp.ModeRequest, IO_NO_INCREMENT, FALSE);
+     return STATUS_SUCCESS;
+ }
++void Ps5HpRequestReplug(void)
++{
++    if (InterlockedCompareExchange(&g_Ps5Hp.Running, 0, 0) == 0) return;
++    InterlockedExchange(&g_Ps5Hp.ReplugPending, 1);
++    KeSetEvent(&g_Ps5Hp.ModeRequest, IO_NO_INCREMENT, FALSE);
++}
+ static ULONG Ps5HpSetting(void)                     /* Parameters\EnableHotplugModeSet, 0 when absent or not a REG_DWORD */
+ {
+     static const WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\bc250kmd\\Parameters";
+@@ -6826,10 +6833,21 @@ static void Ps5HpOnPick(BC250_DEVICE* Device, ULONG* LastSeq)
+  * so dxgkrnl re-reads the running tuple), outside the DDI. */
+ static void Ps5HpOnRequest(BC250_DEVICE* Device)
+ {
+-    LONG id = InterlockedExchange(&g_Ps5Hp.RequestId, 0) - 1;
++    LONG id;
+     ULONG clk = 0; USHORT h = 0, v = 0;
+     LARGE_INTEGER pause;
+     NTSTATUS status, off, on;
++    if (InterlockedExchange(&g_Ps5Hp.ReplugPending, 0) != 0) {
++        pause.QuadPart = -1500000ll;
++        if (KeWaitForSingleObject(&g_Ps5Hp.Stop, Executive, KernelMode, FALSE, &pause) != STATUS_TIMEOUT) return;
++        Ps5HpAfterFlip(Device);
++        off = ConnectorPs5Indicate(Device, FALSE);
++        pause.QuadPart = -5000000ll;
++        if (KeWaitForSingleObject(&g_Ps5Hp.Stop, Executive, KernelMode, FALSE, &pause) != STATUS_TIMEOUT) return;
++        on = ConnectorPs5Indicate(Device, TRUE);
++        GuardLog("ps5 realmode: recovery replug %08lX/%08lX", (ULONG)off, (ULONG)on);
++    }
++    id = InterlockedExchange(&g_Ps5Hp.RequestId, 0) - 1;
+     if (id < 0 || !Ps5HpModeTiming((ULONG)id, &clk, &h, &v)) return;
+     GuardLog("ps5 realmode: request %ld %ux%u %lu kHz", id, h, v, clk);
+     status = Ps5HpModeChange(Device, (ULONG)id, clk, h, v);
+@@ -6904,6 +6922,7 @@ void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device)
+     KeInitializeEvent(&g_Ps5Hp.Stop, NotificationEvent, FALSE);
+     KeInitializeEvent(&g_Ps5Hp.ModeRequest, SynchronizationEvent, FALSE);
+     InterlockedExchange(&g_Ps5Hp.RequestId, 0);
++    InterlockedExchange(&g_Ps5Hp.ReplugPending, 0);
+     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+     status = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Ps5HpMain, Device);
+     if (!NT_SUCCESS(status)) {
+-- 
+2.47.3
+

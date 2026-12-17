@@ -1,0 +1,134 @@
+From 149972dbeff486a85d090e44262df92e3e7450f6 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:11:30 +0100
+Subject: [PATCH 2/2] adl: report RadeonSoftwareVersion in ADL version queries
+
+---
+ driver/umd/adl/adl-discover.cpp | 22 ++++++++++++++++++++++
+ driver/umd/adl/adl-main.cpp     | 29 ++++++++++++++++++++---------
+ driver/umd/adl/adl-model.h      |  1 +
+ 3 files changed, 43 insertions(+), 9 deletions(-)
+
+diff --git a/driver/umd/adl/adl-discover.cpp b/driver/umd/adl/adl-discover.cpp
+index 75880fa7..d0e6d5db 100644
+--- a/driver/umd/adl/adl-discover.cpp
++++ b/driver/umd/adl/adl-discover.cpp
+@@ -161,8 +161,30 @@ int FindCandidates(Candidate* out, int cap)
+                 text[bytes / sizeof(wchar_t)] = L'\0';
+                 ToText(c->gpu.driver_version, sizeof(c->gpu.driver_version), text);
+             }
++            type = 0;
++            bytes = sizeof(text) - sizeof(wchar_t);
++            if ((RegQueryValueExW(key, L"RadeonSoftwareVersion", nullptr, &type, (BYTE*)text, &bytes) == ERROR_SUCCESS ||
++                 (type = 0, bytes = sizeof(text) - sizeof(wchar_t),
++                  RegQueryValueExW(key, L"Catalyst_Version", nullptr, &type, (BYTE*)text, &bytes) == ERROR_SUCCESS)) &&
++                type == REG_SZ) {
++                text[bytes / sizeof(wchar_t)] = L'\0';
++                ToText(c->gpu.radeon_software_version, sizeof(c->gpu.radeon_software_version), text);
++            }
+             RegCloseKey(key);
+         }
++        if (c->gpu.radeon_software_version[0] == '\0') {
++            HKEY cnKey = nullptr;
++            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\AMD\\CN", 0, KEY_QUERY_VALUE, &cnKey) == ERROR_SUCCESS) {
++                DWORD type = 0, bytes = sizeof(text) - sizeof(wchar_t);
++                if (RegQueryValueExW(cnKey, L"RadeonSoftwareVersion", nullptr, &type, (BYTE*)text, &bytes) ==
++                        ERROR_SUCCESS &&
++                    type == REG_SZ) {
++                    text[bytes / sizeof(wchar_t)] = L'\0';
++                    ToText(c->gpu.radeon_software_version, sizeof(c->gpu.radeon_software_version), text);
++                }
++                RegCloseKey(cnKey);
++            }
++        }
+         count++;
+     }
+     SetupDiDestroyDeviceInfoList(set);
+diff --git a/driver/umd/adl/adl-main.cpp b/driver/umd/adl/adl-main.cpp
+index b03cca8f..a8552980 100644
+--- a/driver/umd/adl/adl-main.cpp
++++ b/driver/umd/adl/adl-main.cpp
+@@ -641,24 +641,33 @@ int MemoryInfo(Ref ref, int index, ADLMemoryInfo* info)
+ 
+ // The driver version of one GPU. The Catalyst, Crimson (Radeon Software) and web link fields stay empty: our
+ // driver is no AMD software release.
+-int Versions(Ref ref, int index, char* driver_version)
++int Versions(Ref ref, int index, char* driver_version, char* catalyst_version, char* crimson_version)
+ {
+     Lock lock;
+     AdlContext* c = Resolve(ref, Scope::kOwnOrNewest);
+     if (!c) {
+         return ADL_ERR_NOT_INIT;
+     }
++    int gpuIdx = 0;
+     if (index == -1) {
+         if (c->snap.gpu_count == 0) {
+             return ADL_ERR_NOT_SUPPORTED;
+         }
+-        CopyText(driver_version, ADL_MAX_PATH, c->snap.gpus[0].driver_version);
+-        return ADL_OK;
++        gpuIdx = 0;
++    } else {
++        if (!ValidAdapter(&c->snap, index)) {
++            return ADL_ERR_INVALID_ADL_IDX;
++        }
++        gpuIdx = c->snap.entries[index].gpu;
+     }
+-    if (!ValidAdapter(&c->snap, index)) {
+-        return ADL_ERR_INVALID_ADL_IDX;
++    const AdlGpu& g = c->snap.gpus[gpuIdx];
++    CopyText(driver_version, ADL_MAX_PATH, g.driver_version);
++    if (catalyst_version && g.radeon_software_version[0] != '\0') {
++        CopyText(catalyst_version, ADL_MAX_PATH, g.radeon_software_version);
++    }
++    if (crimson_version && g.radeon_software_version[0] != '\0') {
++        CopyText(crimson_version, ADL_MAX_PATH, g.radeon_software_version);
+     }
+-    CopyText(driver_version, ADL_MAX_PATH, c->snap.gpus[c->snap.entries[index].gpu].driver_version);
+     return ADL_OK;
+ }
+ 
+@@ -866,7 +875,7 @@ int VersionsInfo(Ref ref, LPADLVersionsInfo info)
+         return ADL_ERR_NULL_POINTER;
+     }
+     memset(info, 0, sizeof(*info));
+-    return Versions(ref, -1, info->strDriverVer);
++    return Versions(ref, -1, info->strDriverVer, info->strCatalystVersion, nullptr);
+ }
+ 
+ // No SLS group: clears every output and returns ADL_ERR_NOT_SUPPORTED. The call returns arrays in AMD's library, so
+@@ -1046,7 +1055,8 @@ int ADL_API ADL2_Graphics_VersionsX2_Get(ADL_CONTEXT_HANDLE context, LPADLVersio
+         return ADL_ERR_NULL_POINTER;
+     }
+     memset(lpVersionsInfo, 0, sizeof(*lpVersionsInfo));
+-    return Versions(CALLER_REF(context), -1, lpVersionsInfo->strDriverVer);
++    return Versions(CALLER_REF(context), -1, lpVersionsInfo->strDriverVer, lpVersionsInfo->strCatalystVersion,
++                    lpVersionsInfo->strCrimsonVersion);
+ }
+ 
+ int ADL_API ADL2_Graphics_VersionsX3_Get(ADL_CONTEXT_HANDLE context, int iAdapterIndex,
+@@ -1059,7 +1069,8 @@ int ADL_API ADL2_Graphics_VersionsX3_Get(ADL_CONTEXT_HANDLE context, int iAdapte
+     if (iAdapterIndex == -1) {
+         return ADL_ERR_INVALID_ADL_IDX;
+     }
+-    return Versions(CALLER_REF(context), iAdapterIndex, lpVersionsInfo->strDriverVer);
++    return Versions(CALLER_REF(context), iAdapterIndex, lpVersionsInfo->strDriverVer, lpVersionsInfo->strCatalystVersion,
++                    lpVersionsInfo->strCrimsonVersion);
+ }
+ 
+ int ADL_API ADL2_Display_DisplayInfo_Get(ADL_CONTEXT_HANDLE context, int iAdapterIndex, int* lpNumDisplays,
+diff --git a/driver/umd/adl/adl-model.h b/driver/umd/adl/adl-model.h
+index b5879450..074ece33 100644
+--- a/driver/umd/adl/adl-model.h
++++ b/driver/umd/adl/adl-model.h
+@@ -28,6 +28,7 @@ struct AdlGpu {
+     char instance_id[ADL_MODEL_TEXT];     // PnP device instance id, for example PCI\VEN_1002&DEV_....\4&...
+     char name[ADL_MODEL_TEXT];            // friendly name or device description of the device node
+     char driver_version[ADL_MODEL_TEXT];  // DriverVersion of the device's driver key
++    char radeon_software_version[ADL_MODEL_TEXT];  // RadeonSoftwareVersion / Catalyst_Version
+     char driver_key[ADL_MODEL_TEXT];      // the driver key name, {class guid}\nnnn
+ };
+ 
+-- 
+2.47.3
+

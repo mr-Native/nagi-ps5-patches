@@ -1,0 +1,77 @@
+From ebc71900c97631469a802a6e8cd6dc43c472b409 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:12:27 +0100
+Subject: [PATCH 3/3] vkd3d: protect GTT spillover headroom on fixed-carveout
+ GPUs
+
+---
+ libs/vkd3d/memory.c | 46 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 1a27a49..e0d5cff 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1255,6 +1255,49 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
+     return S_OK;
+ }
+ 
++static bool vkd3d_can_fallback_to_sysmem(struct d3d12_device *device, VkDeviceSize size)
++{
++#ifdef _WIN32
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    MEMORYSTATUSEX mem_status;
++    uint32_t i;
++
++    mem_status.dwLength = sizeof(mem_status);
++    if (GlobalMemoryStatusEx(&mem_status) &&
++        (mem_status.ullAvailPageFile < (256ull << 20) + size || mem_status.ullAvailPhys < (64ull << 20)))
++        return false;
++
++    if (device->vk_info.EXT_memory_budget)
++    {
++        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_info;
++        VkPhysicalDeviceMemoryProperties2 props2;
++
++        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
++        props2.pNext = &budget_info;
++        budget_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
++        budget_info.pNext = NULL;
++
++        VK_CALL(vkGetPhysicalDeviceMemoryProperties2(device->vk_physical_device, &props2));
++
++        for (i = 0; i < props2.memoryProperties.memoryHeapCount; i++)
++        {
++            VkDeviceSize heap_size, usage;
++
++            if (props2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++                continue;
++
++            heap_size = props2.memoryProperties.memoryHeaps[i].size;
++            usage = budget_info.heapUsage[i];
++            if (usage + size + (384ull << 20) > heap_size)
++                return false;
++            if (budget_info.heapBudget[i] && usage + size + (256ull << 20) > budget_info.heapBudget[i])
++                return false;
++        }
++    }
++#endif
++    return true;
++}
++
+ HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
+         VkDeviceSize size, VkMemoryPropertyFlags type_flags, uint32_t type_mask,
+         void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation)
+@@ -1272,7 +1315,8 @@ HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
+         if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory ||
+                 type_flags != optional_flags)
+         {
+-            if (vkd3d_memory_info_type_mask_covers_multiple_memory_heaps(&device->memory_properties, type_mask))
++            if (vkd3d_memory_info_type_mask_covers_multiple_memory_heaps(&device->memory_properties, type_mask) &&
++                    vkd3d_can_fallback_to_sysmem(device, size))
+             {
+                 WARN("Memory allocation failed, falling back to system memory.\n");
+                 hr = vkd3d_try_allocate_device_memory(device, size,
+-- 
+2.47.3
+

@@ -1,0 +1,48 @@
+# nagi-ps5-patches
+
+Reproducible kernel-mode and user-mode patch series to run [`D-Ogi/amdgpu-wddm`](https://github.com/D-Ogi/amdgpu-wddm) (NAGi) on PlayStation 5 (Oberon: `1002:13FC`/`13DB`/`13F9`/`13FA`/`13FB`) and PlayStation 5 Pro (Viola: `1002:13DA`/`13DC`).
+
+Everything PS5-specific in the KMD is gated behind `BC250_PS5` so stock BC-250 behavior stays untouched. All UMD patches are split per upstream repo so they can be applied directly via `git am` or cherry-picked individually.
+
+## Pinned Upstream Base (`UPSTREAM.json`)
+
+| Component | Upstream Repo | Base Tag / Commit | Patches |
+| --- | --- | --- | --- |
+| KMD (`bc250kmd.sys`) | `D-Ogi/amdgpu-wddm` | `v0.7.216.119-tester.39v7` (`eaa04353f5a9`) | `patches/kmd/0001`–`0018` |
+| D3D12 shell & ADL | `D-Ogi/amdgpu-wddm` | `v0.7.216.119-tester.39v7` (`eaa04353f5a9`) | `patches/umd/amdgpu-wddm/0001`–`0002` |
+| VKD3D-Proton (ABI 1.14) | `D-Ogi/vkd3d-proton` | `484617be01ee` | `patches/umd/vkd3d-proton/0001`–`0003` |
+| Mesa RADV & Zink | `D-Ogi/mesa-amdgpu-wddm` | Hosted `46464220f611`, System VK `735969fe5b3e` (x64) / `22ca648dc0fd` (x86), Zink `761bc638b2d2` / GL `8ed290efc7e4` | `patches/umd/mesa-amdgpu-wddm/` (`0001`–`0003` + `system-vulkan-{x64,x86}/0001`) |
+| DXVK (D3D11 engine) | `D-Ogi/dxvk` | `4d255d725e02` | `patches/umd/dxvk/0001` *(upstream-ready)*, `optional/0002` *(PSWloader HUD)* |
+
+## What's Inside
+
+### KMD (`patches/kmd/`)
+- **Hardware bring-up (`0001`, `0004`, `0006`, `0008`, `0009`, `0011`, `0013`)**: Direct GFX/CP/RLC/SDMA microcode loading, VBIOS ATOM POST, Viola `viola_*.bin` & 30-WGP (60 CU) unlock, golden registers in `g_MmioGfxAllow`, and RLC/SMU warm-restart preservation.
+- **Display & HDMI (`0002`, `0003`, `0007`, `0010`, `0012`, `0014`–`0018`)**: DCN 2.0.1 split-pipe (`HUBP0`/`HUBP3`) mirror & dual-pipe HW cursor, `ps5pwr` HDMI bridge + hotplug EDID/real-mode switching, Viola DCN 2.01 caps & zero-`CLK4` refclk fallback, DENTIST `0x7f` guard, stepped `DISPCLK` ladder, valid FRL pixel DTO modulo, and RGB 4:4:4 reset on stop.
+- **Memory budget (`0005`)**: `BC250_BUDGET_DISCRETE_SPLIT` (`NonLocalBudgetGroup = 1`) for Oberon and Viola so `NonLocalBudget` does not collapse to 0 under `EnableSharedResidency = 1`.
+
+### UMD (`patches/umd/`)
+- **`amdgpu-wddm/`**: D3D12 shell (`DENY_L0_DEMOTION`, linear shared tiled fallback, emulated VRS Tier 2 alongside `39v7` software VRS Tier 1) and ADL `RadeonSoftwareVersion` reporting.
+- **`vkd3d-proton/`**: Generic VRS Tier 2 1x1 emulation, batched threadless disk-cache flush, and GTT spillover headroom guard.
+- **`mesa-amdgpu-wddm/`**: Separate LOCAL/NON_LOCAL VRAM heaps + OS budget on `>= 2 GiB` Windows APUs (`0001` + `system-vulkan-{x64,x86}/0001`), DirectMesh preset for all PS5/Viola PCI IDs with `CHIP_GFX1013` fallback (`0002`), and Zink clock-overflow wait fix (`0003`).
+- **`dxvk/`**: Device-local-only VRAM budget, Pass 6 age-gated host-swap eviction, and async CS worker with backpressure (`0001`). `optional/0002` adds the PSWloader FPS overlay compositor (skip it for upstream NAGi integration).
+
+## Quick Start
+
+```bash
+# Check UPSTREAM.json against the latest stable D-Ogi/amdgpu-wddm release
+./scripts/check-upstream.sh
+
+# Clean-room verify: leak scan, git am across all repos, host unit tests, full KMD build + PE/flavour gates
+UPSTREAM_REPO=/path/to/amdgpu-wddm \
+UPSTREAM_VKD3D_REPO=/path/to/vkd3d-proton \
+UPSTREAM_MESA_REPO=/path/to/mesa-amdgpu-wddm \
+UPSTREAM_DXVK_REPO=/path/to/dxvk \
+WDK_DIR=/path/to/wdk \
+./scripts/verify-clean.sh
+
+# Build bc250kmd.sys only on an already-patched tree
+UPSTREAM_REPO=/path/to/patched-amdgpu-wddm WDK_DIR=/path/to/wdk ./scripts/apply-and-build.sh link
+```
+
+See [`VERIFICATION.md`](VERIFICATION.md) for the full clean-room and live PS5 hardware test results.

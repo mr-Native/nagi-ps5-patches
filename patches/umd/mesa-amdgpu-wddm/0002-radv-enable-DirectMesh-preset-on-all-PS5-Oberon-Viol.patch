@@ -1,0 +1,121 @@
+From d1c50b3af1fd9e167ca6a16931273e6397f0047d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:11:30 +0100
+Subject: [PATCH 2/3] radv: enable DirectMesh preset on all PS5 Oberon/Viola
+ GFX1013 PCI IDs
+
+---
+ src/amd/vulkan/radv_bc250.c                   | 14 +++-------
+ src/amd/vulkan/radv_directmesh.h              | 27 ++++++++++++++++---
+ .../vulkan/winsys/wddm2/radv_wddm2_winsys.c   |  3 +++
+ 3 files changed, 31 insertions(+), 13 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_bc250.c b/src/amd/vulkan/radv_bc250.c
+index 699e4498..be3c6476 100644
+--- a/src/amd/vulkan/radv_bc250.c
++++ b/src/amd/vulkan/radv_bc250.c
+@@ -8313,22 +8313,17 @@ radv_bc250_draw_merge_indirect(struct radv_cmd_buffer *cmd_buffer, unsigned merg
+  * (explicitly set variables always win). The base configuration passed Mesh CTS 3,558/3,558;
+  * additions require their own release validation. The switches themselves only act on GFX1013. */
+ 
+-/* The two PCI device ids of the BC-250 board (Cyan Skillfish, GFX1013). Nothing here is a
+- * capability of "an AMD GPU": the preset only applies to a positively identified BC-250, every
++/* PCI device ids of BC-250 (Cyan Skillfish) and PS5/PS5 Pro (Oberon/Viola, GFX1013). Nothing here is a
++ * capability of "an AMD GPU": the preset only applies to a positively identified GFX1013 board, every
+  * other adapter keeps the stock driver, and each switch checks CHIP_GFX1013 again at device
+  * creation. */
+-#define BC250_PCI_VENDOR_AMD 0x1002
+-#define BC250_PCI_DEVICE_13FE 0x13fe
+-#define BC250_PCI_DEVICE_143F 0x143f
+-
+ #if DETECT_OS_WINDOWS
+ static VkResult
+ radv_bc250_adapter_probe(const struct vk_dx_adapter_info *info, void *adapter, void *user_data)
+ {
+    bool *found = user_data;
+ 
+-   if (info->vendor_id == BC250_PCI_VENDOR_AMD &&
+-       (info->device_id == BC250_PCI_DEVICE_13FE || info->device_id == BC250_PCI_DEVICE_143F))
++   if (radv_bc250_pci(info->vendor_id, info->device_id))
+       *found = true;
+ 
+    return VK_SUCCESS;
+@@ -8378,8 +8373,7 @@ radv_bc250_present(const uint64_t *bound_luid)
+          continue;
+       ok = ok && fscanf(f, "%x", &device) == 1;
+       fclose(f);
+-      if (ok && vendor == BC250_PCI_VENDOR_AMD &&
+-          (device == BC250_PCI_DEVICE_13FE || device == BC250_PCI_DEVICE_143F))
++      if (ok && radv_bc250_pci(vendor, device))
+          return true;
+    }
+    return false;
+diff --git a/src/amd/vulkan/radv_directmesh.h b/src/amd/vulkan/radv_directmesh.h
+index 6caed61a..4804780b 100644
+--- a/src/amd/vulkan/radv_directmesh.h
++++ b/src/amd/vulkan/radv_directmesh.h
+@@ -14,16 +14,37 @@ radv_directmesh_family(enum radeon_family family)
+           family == CHIP_GFX1013;
+ }
+ 
+-/* Exact display-device IDs from Linux's amdgpu PCI table. Do not match a whole
+- * PCI range: adjacent IDs include unrelated devices and audio functions. */
++/* Exact display-device IDs from Linux's amdgpu PCI table and PS5 Oberon/Viola.
++ * Do not match a whole PCI range: adjacent IDs include unrelated devices and audio functions. */
+ static inline bool
+-radv_directmesh_pci(uint16_t vendor, uint16_t device)
++radv_bc250_pci(uint16_t vendor, uint16_t device)
+ {
+    if (vendor != 0x1002)
+       return false;
+    switch (device) {
++   case 0x13da:
++   case 0x13db:
++   case 0x13dc:
++   case 0x13f9:
++   case 0x13fa:
++   case 0x13fb:
++   case 0x13fc:
+    case 0x13fe:
+    case 0x143f:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool
++radv_directmesh_pci(uint16_t vendor, uint16_t device)
++{
++   if (radv_bc250_pci(vendor, device))
++      return true;
++   if (vendor != 0x1002)
++      return false;
++   switch (device) {
+    case 0x7310: case 0x7312: case 0x7318: case 0x7319:
+    case 0x731a: case 0x731b: case 0x731e: case 0x731f:
+    case 0x7340: case 0x7341: case 0x7347: case 0x734f:
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
+index 6e46574f..7d279350 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
+@@ -37,6 +37,7 @@
+ #include "radv_wddm2_winsys.h"
+ #include "radv_wddm2_winsys_cache.h"
+ #include "radv_wddm2_bc250.h"
++#include "util/bc250_env.h"
+ #include "util/amdgpu_wddm_stdio.h"
+ 
+ #include "util/macros.h"
+@@ -298,6 +299,8 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
+                                    info->gfx_level >= GFX10 ? 3 : 0;
+ 
+    ws->bc250 = true;
++   if (info->family == CHIP_GFX1013)
++      bc250_env_set_preset();
+    amdgpu_wddm_log("bc250: caps blob, device 0x%x family %u gfx %u, compute node %s, compute queues %u\n",
+                    dev->device_id, info->family, info->gfx_level, info->has_bc250_compute_node ? "open" : "absent",
+                    info->ip[AMD_IP_COMPUTE].num_queues);
+-- 
+2.47.3
+

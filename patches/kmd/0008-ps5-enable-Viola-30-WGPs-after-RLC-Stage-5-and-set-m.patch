@@ -1,0 +1,124 @@
+From 8b5105106278c3f55d88133667c371176ee5cc16 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sun, 13 Dec 2026 21:46:50 +0100
+Subject: [PATCH 08/18] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
+ max_cu_per_sh=16
+
+---
+ driver/kmd/bc250kmd.h |  2 ++
+ driver/kmd/gfx.c      | 13 ++++++++++++-
+ driver/kmd/pnp.c      |  6 ++++--
+ driver/kmd/wddm.c     |  1 +
+ 4 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 7e48490d..73a047c9 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -810,6 +810,8 @@ void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Mode
+ extern UCHAR g_Ps5HdmiBridge;                                    // Ps5HdmiBridge (2 FLAVA3, 3 VERDE, 0 unknown)
+ UCHAR ModesetPs5HdmiBridgeNow(void);
+ void Ps5ViolaReport(_In_ BC250_DEVICE* Device);
++BOOLEAN Ps5ViolaReportPending(void);
++void Ps5ViolaReportReset(void);
+ void Ps5ClkSamplerStart(_In_ BC250_DEVICE* Device);
+ void Ps5ClkSamplerStop(void);
+ void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device);
+diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
+index 4f6a0f95..9211d9f1 100644
+--- a/driver/kmd/gfx.c
++++ b/driver/kmd/gfx.c
+@@ -101,6 +101,7 @@ static const struct { const char* Name; BC250_GFX_STAGE_FUNCTION Run; } g_Stages
+     { "interrupt sources", StageInterrupts },                   // 8  amdgpu_fence_driver_hw_init, gfx_v10_0_late_init, amdkfd
+ };
+ #define BC250_GFX_STAGE_COUNT (RTL_NUMBER_OF(g_Stages) - 1)
++#define BC250_GFX_STAGE_RLC 5
+ #define BC250_GFX_STAGE_CP 6
+ #define BC250_GFX_STAGE_SDMA 7
+ #define BC250_GFX_STAGE_INTERRUPTS 8
+@@ -411,6 +412,7 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
+     }
+     inputs.max_backends_per_se = 2;
+     Adev->ps5_viola_fw = Gfx->Sequence.Device->Ps5ViolaFw ? true : false;
++    if (Adev->ps5_viola_fw) inputs.max_cu_per_sh = 16;
+     inputs.async_gfx_ring = true;       // the trace: no CP_RB0 programming, a KIQ MAP_QUEUES for the gfx queue
+     // Full WDDM uses AMD's no-GFXOFF startup policy until its power lifecycle
+     // is implemented. This selects the original RLC-SMU handshake-off branch;
+@@ -986,7 +988,7 @@ NTSTATUS GfxInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_GFX* Report)
+     else if (Device->GpuStopUnconfirmed) status=STATUS_DEVICE_HARDWARE_ERROR;
+     else {
+         trace=GuardReadSetting(L"KeepLog",0)!=0;
+-        first=trace?1:BC250_GFX_STAGE_INTERRUPTS;
++        first=trace?1:(Device->Ps5ViolaFw?BC250_GFX_STAGE_RLC:BC250_GFX_STAGE_INTERRUPTS);
+         status=STATUS_SUCCESS;
+         // Startup owns the unpublished device. Incremental RUN already preserves
+         // setup and completed stages. Outer snapshots run outside GfxExecute's
+@@ -1016,6 +1018,15 @@ NTSTATUS GfxInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_GFX* Report)
+                 Report->FailedStage || Report->StagesDone<stage)) status=STATUS_IO_DEVICE_ERROR;
+             if (trace) GuardLogKeep();
+             if (!NT_SUCCESS(status)) break;
++#if defined(BC250_PS5)
++            // PS5 Pro (Viola, gfx_v10_0_hw_init): unlock the 30 WGPs right after Stage 5 (RLC)
++            // at PASSIVE_LEVEL, before Stage 6 (CP / KIQ / KCQ) enables compute queues.
++            if (stage == BC250_GFX_STAGE_RLC && Device->Ps5ViolaFw) {
++                Ps5ViolaReport(Device);
++                if (trace) GfxTraceRlcState(Device, "after-viola-wgp");
++                if (!trace) stage = BC250_GFX_STAGE_INTERRUPTS - 1;
++            }
++#endif
+         }
+     }
+     if (NT_SUCCESS(status)) status=SdmaIbStartupControl(Device);
+diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
+index 34480e4b..083cb656 100644
+--- a/driver/kmd/pnp.c
++++ b/driver/kmd/pnp.c
+@@ -445,7 +445,7 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
+     BoardMemoryStart(device); // Read-only self-check; never fails display start.
+ #if defined(BC250_PS5)
+     Ps5ClkSamplerStart(device);
+-    Ps5ViolaReport(device);
++    if (Ps5ViolaReportPending()) Ps5ViolaReport(device);
+     Ps5HotplugWaiterStart(device);
+ #endif
+     GuardStage(StageStartDone);
+@@ -499,6 +499,7 @@ NTSTATUS Bc250StopDevice(_In_ const PVOID MiniportDeviceContext)
+ #if defined(BC250_PS5)
+     Ps5ClkSamplerStop();
+     Ps5HotplugWaiterStop();
++    Ps5ViolaReportReset();
+ #endif
+     HangDetectorStop();     // first: a stop may legitimately wait, and the detector must not judge it
+     GuardRecordStopBegin(device); // closes health and saves the pre-teardown log without KeepLog
+@@ -922,7 +923,7 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+             HangDetectorResume();
+ #if defined(BC250_PS5)
+             Ps5ClkSamplerStart(device);
+-            Ps5ViolaReport(device);
++            if (Ps5ViolaReportPending()) Ps5ViolaReport(device);
+             Ps5HotplugWaiterStart(device);
+ #endif
+             InteropAdapterPower(device,DevicePowerState,ActionType);
+@@ -935,6 +936,7 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+ #if defined(BC250_PS5)
+         Ps5ClkSamplerStop();
+         Ps5HotplugWaiterStop();
++        Ps5ViolaReportReset();
+ #endif
+         CpuStop(device);
+         DpmStop(device);
+diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
+index b3a757eb..c7555e0b 100644
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -6451,6 +6451,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
+     }
+ }
+ BOOLEAN Ps5ViolaReportPending(void) { return InterlockedCompareExchange(&g_Ps5ViolaReported, 0, 0) == 0; }
++void Ps5ViolaReportReset(void) { InterlockedExchange(&g_Ps5ViolaReported, 0); }
+ NTSTATUS Ps5PwrIoctl(ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen)   /* v10.18: for ps5_hpmode.c */
+ {
+     return Ps5PwrCall(Code, In, InLen, Out, OutLen);
+-- 
+2.47.3
+

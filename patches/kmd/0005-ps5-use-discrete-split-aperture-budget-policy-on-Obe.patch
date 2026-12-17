@@ -1,0 +1,133 @@
+From 6846984a478637e074c8896f4316f2926d4a818d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sat, 12 Dec 2026 04:55:00 +0100
+Subject: [PATCH 05/18] ps5: use discrete split aperture budget policy on
+ Oberon and Viola
+
+---
+ driver/kmd/device_profile.h           | 23 +++++++++++++----------
+ driver/kmd/test/device_profile_test.c | 10 +++++-----
+ 2 files changed, 18 insertions(+), 15 deletions(-)
+
+diff --git a/driver/kmd/device_profile.h b/driver/kmd/device_profile.h
+index 9c5862af..dd37486d 100644
+--- a/driver/kmd/device_profile.h
++++ b/driver/kmd/device_profile.h
+@@ -75,13 +75,15 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
+         BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_GFX1013_SPI_ZERO_HI,
+         BC250_QRESET_CAP_SDMA, 0x8000ul
+     },
+-    /* Sony PS5 Fat/Slim (Oberon / Cyan Skillfish): external HDMI bridge, UMA unified budget, SPI_RESET_HI CU unlock. */
++    /* Sony PS5 Fat/Slim (Oberon / Cyan Skillfish): external HDMI bridge, discrete split aperture budget
++     * (NonLocalBudgetGroup = 1, matching fixed VRAM carve-out and preventing NonLocalBudget = 0 / DWM 0xC00001AD
++     * under EnableSharedResidency = 1), SPI_RESET_HI CU unlock. */
+     {
+         BC250_PCI_VENDOR_AMD, 0x13FCu, "Oberon", "cyan_skillfish2",
+         BC250_IP_VERSION(10, 1, 3), BC250_IP_VERSION(5, 0, 1), BC250_DCN_2_01,
+         2u, 2u, 5u, 36u, 40u,
+         BC250_PLATFORM_PS5_OBERON, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
+         0u, 0x8000ul
+     },
+     {
+@@ -89,7 +91,7 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
+         BC250_IP_VERSION(10, 1, 3), BC250_IP_VERSION(5, 0, 1), BC250_DCN_2_01,
+         2u, 2u, 5u, 36u, 40u,
+         BC250_PLATFORM_PS5_OBERON, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
+         0u, 0x8000ul
+     },
+     {
+@@ -97,7 +99,7 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
+         BC250_IP_VERSION(10, 1, 3), BC250_IP_VERSION(5, 0, 1), BC250_DCN_2_01,
+         2u, 2u, 5u, 36u, 40u,
+         BC250_PLATFORM_PS5_OBERON, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
+         0u, 0x8000ul
+     },
+     {
+@@ -105,7 +107,7 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
+         BC250_IP_VERSION(10, 1, 3), BC250_IP_VERSION(5, 0, 1), BC250_DCN_2_01,
+         2u, 2u, 5u, 36u, 40u,
+         BC250_PLATFORM_PS5_OBERON, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
+         0u, 0x8000ul
+     },
+     {
+@@ -113,17 +115,18 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
+         BC250_IP_VERSION(10, 1, 3), BC250_IP_VERSION(5, 0, 1), BC250_DCN_2_01,
+         2u, 2u, 5u, 36u, 40u,
+         BC250_PLATFORM_PS5_OBERON, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI,
+         0u, 0x8000ul
+     },
+-    /* Sony PS5 Pro (Viola, 60 CU): external HDMI bridge, UMA unified budget, CU unlocker strictly disabled.
+-     * IP versions and firmware prefix stay unverified (0/NULL) until measured on Viola hardware. */
++    /* Sony PS5 Pro (Viola, 60 CU): external HDMI bridge, discrete split aperture budget
++     * (NonLocalBudgetGroup = 1, matching fixed VRAM carve-out and preventing NonLocalBudget = 0), CU unlocker
++     * strictly disabled. IP versions and firmware prefix stay unverified (0/NULL) until measured on Viola hardware. */
+     {
+         BC250_PCI_VENDOR_AMD, 0x13DAu, "Viola", NULL,
+         0u, 0u, BC250_DCN_NONE,
+         2u, 2u, 8u, 60u, 64u,
+         BC250_PLATFORM_PS5_VIOLA, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_NONE,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_NONE,
+         0u, 0x8000ul
+     },
+     {
+@@ -131,7 +134,7 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
+         0u, 0u, BC250_DCN_NONE,
+         2u, 2u, 8u, 60u, 64u,
+         BC250_PLATFORM_PS5_VIOLA, BC250_DISPLAY_EXTERNAL_BRIDGE,
+-        BC250_BUDGET_UMA_UNIFIED, BC250_CU_UNLOCK_NONE,
++        BC250_BUDGET_DISCRETE_SPLIT, BC250_CU_UNLOCK_NONE,
+         0u, 0x8000ul
+     },
+ };
+diff --git a/driver/kmd/test/device_profile_test.c b/driver/kmd/test/device_profile_test.c
+index 8f324b42..c2cecdc2 100644
+--- a/driver/kmd/test/device_profile_test.c
++++ b/driver/kmd/test/device_profile_test.c
+@@ -83,7 +83,7 @@ static void test_ps5_oberon_rows(void)
+         CHECK(p->FirmwarePrefix != NULL && strcmp(p->FirmwarePrefix, "cyan_skillfish2") == 0);
+         CHECK(p->PlatformKind == BC250_PLATFORM_PS5_OBERON);
+         CHECK(p->DisplayRoute == BC250_DISPLAY_EXTERNAL_BRIDGE);
+-        CHECK(p->BudgetPolicy == BC250_BUDGET_UMA_UNIFIED);
++        CHECK(p->BudgetPolicy == BC250_BUDGET_DISCRETE_SPLIT);
+         CHECK(p->CuUnlockPolicy == BC250_CU_UNLOCK_GFX1013_SPI_RESET_HI);
+         CHECK(p->ShaderEngines == 2u);
+         CHECK(p->ShPerSe == 2u);
+@@ -128,7 +128,7 @@ static void test_ps5_viola_rows(void)
+         CHECK(p->ChipName != NULL && strcmp(p->ChipName, "Viola") == 0);
+         CHECK(p->PlatformKind == BC250_PLATFORM_PS5_VIOLA);
+         CHECK(p->DisplayRoute == BC250_DISPLAY_EXTERNAL_BRIDGE);
+-        CHECK(p->BudgetPolicy == BC250_BUDGET_UMA_UNIFIED);
++        CHECK(p->BudgetPolicy == BC250_BUDGET_DISCRETE_SPLIT);
+         /* Safety invariant: 5-WGP unlocker can never run on Viola. */
+         CHECK(p->CuUnlockPolicy == BC250_CU_UNLOCK_NONE);
+         CHECK(p->ShaderEngines == 2u);
+@@ -206,12 +206,12 @@ static void test_aperture_budget_policy(void)
+     CHECK(Bc250ApertureNonLocalBudgetGroup(bc250, 1, 1u) == 0u);
+     CHECK(Bc250ApertureNonLocalBudgetGroup(bc250, 1, 0u) == 1u);
+ 
+-    /* Oberon and Viola default to unified UMA (0); override = 0 forces split (1). */
+-    CHECK(Bc250ApertureNonLocalBudgetGroup(oberon, 0, 0u) == 0u);
++    /* Oberon and Viola default to discrete split (1) to keep NonLocalBudgetGroup enabled; explicit override works both ways. */
++    CHECK(Bc250ApertureNonLocalBudgetGroup(oberon, 0, 0u) == 1u);
+     CHECK(Bc250ApertureNonLocalBudgetGroup(oberon, 1, 0u) == 1u);
+     CHECK(Bc250ApertureNonLocalBudgetGroup(oberon, 1, 1u) == 0u);
+ 
+-    CHECK(Bc250ApertureNonLocalBudgetGroup(viola, 0, 0u) == 0u);
++    CHECK(Bc250ApertureNonLocalBudgetGroup(viola, 0, 0u) == 1u);
+     CHECK(Bc250ApertureNonLocalBudgetGroup(viola, 1, 0u) == 1u);
+     CHECK(Bc250ApertureNonLocalBudgetGroup(viola, 1, 1u) == 0u);
+ }
+-- 
+2.47.3
+

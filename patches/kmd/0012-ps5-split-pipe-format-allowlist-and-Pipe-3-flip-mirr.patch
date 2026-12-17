@@ -1,0 +1,232 @@
+From 5ad9fbe518a34bcd254aa0105e3cc45d84b004c2 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Mon, 14 Dec 2026 16:44:06 +0100
+Subject: [PATCH 12/18] ps5: split-pipe format allowlist and Pipe 3 flip mirror
+
+---
+ driver/kmd/dcn.c            | 51 +++++++++++++++++++++++++++++++++----
+ driver/kmd/gen_regs.py      | 22 +++++++++++-----
+ driver/kmd/regs.generated.h | 37 ++++++++++++++++-----------
+ 3 files changed, 83 insertions(+), 27 deletions(-)
+
+diff --git a/driver/kmd/dcn.c b/driver/kmd/dcn.c
+index 98b894c0..b320e619 100644
+--- a/driver/kmd/dcn.c
++++ b/driver/kmd/dcn.c
+@@ -619,7 +619,11 @@ static NTSTATUS DcnFlipWriteSequence(_Inout_ BC250_DEVICE* Device, ULONGLONG Tar
+     if (NT_SUCCESS(status)) status = MmioDcnWriteEx(Device, BC250_REG_DMU_HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS, (ULONG)(Target & 0xFFFFFFFFull), Quiet);
+ #if defined(BC250_PS5)
+     if (NT_SUCCESS(status) && Device->Ps5SplitPipe) {
+-        if (Format != NULL) {
++        if (NT_SUCCESS(status)) status = MmioDcnRead(Device, 0x0F5BCul /* HUBPREQ3_DCSURF_FLIP_CONTROL */, &value);
++        if (NT_SUCCESS(status)) status = MmioDcnWriteEx(Device, 0x0F5BCul,
++            (value & ~HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_TYPE_MASK) |
++            (Immediate ? HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_TYPE_MASK : 0), Quiet);
++        if (NT_SUCCESS(status) && Format != NULL) {
+             status = MmioDcnWriteEx(Device, 0x11740ul /* CNVC_CFG3_CNVC_SURFACE_PIXEL_FORMAT */, Format->CnvcFormat, Quiet);
+             if (NT_SUCCESS(status))
+                 status = MmioDcnWriteEx(Device, 0x0F6F8ul /* HUBPRET3_HUBPRET_CONTROL */, Format->HubpretControl, Quiet);
+@@ -968,7 +972,8 @@ void DcnFlipEscape(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAPE_DCNFLIP* D
+ // nonpaged state, checked MMIO, interlocked counters and bounded processor stalls
+ // are used. In particular, no pool, scheduler wait, log, software lock or GPU
+ // reset is reachable here. OS bugcheck/stop serialization owns the display.
+-static NTSTATUS DcnReadScanoutPhysical(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG* Physical)
++static NTSTATUS DcnReadScanoutPhysicalPipe(_In_ const BC250_DEVICE* Device,
++    ULONG HighReg, ULONG LowReg, _Out_ ULONGLONG* Physical)
+ {
+     ULONG high, low, highAgain, attempt;
+     ULONGLONG physical;
+@@ -980,11 +985,11 @@ static NTSTATUS DcnReadScanoutPhysical(_In_ const BC250_DEVICE* Device, _Out_ UL
+     // retries only: the caller can run at DPC and never waits for the next frame.
+     for (attempt = 0; attempt < 3; ++attempt)
+     {
+-        status = MmioDcnRead(Device, BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH, &high);
++        status = MmioDcnRead(Device, HighReg, &high);
+         if (!NT_SUCCESS(status)) return status;
+-        status = MmioDcnRead(Device, BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE, &low);
++        status = MmioDcnRead(Device, LowReg, &low);
+         if (!NT_SUCCESS(status)) return status;
+-        status = MmioDcnRead(Device, BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH, &highAgain);
++        status = MmioDcnRead(Device, HighReg, &highAgain);
+         if (!NT_SUCCESS(status)) return status;
+         high &= HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH__SURFACE_EARLIEST_INUSE_ADDRESS_HIGH_MASK;
+         highAgain &= HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH__SURFACE_EARLIEST_INUSE_ADDRESS_HIGH_MASK;
+@@ -996,6 +1001,14 @@ static NTSTATUS DcnReadScanoutPhysical(_In_ const BC250_DEVICE* Device, _Out_ UL
+     return STATUS_DEVICE_NOT_READY;
+ }
+ 
++static NTSTATUS DcnReadScanoutPhysical(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG* Physical)
++{
++    return DcnReadScanoutPhysicalPipe(Device,
++        BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH,
++        BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE,
++        Physical);
++}
++
+ static NTSTATUS DcnCheckPostSurface(_In_ const BC250_DEVICE* Device)
+ {
+     ULONG pending, pitch;
+@@ -1023,6 +1036,34 @@ static NTSTATUS DcnCheckPostSurface(_In_ const BC250_DEVICE* Device)
+         if (!NT_SUCCESS(status)) return status;
+         if (DcnPlaneFormatDecodeRegisters(config,crossbar,cnvc)!=BC250_PLANE_FORMAT_ARGB8888) return STATUS_DEVICE_BUSY;
+     }
++#if defined(BC250_PS5)
++    if (Device->Ps5SplitPipe)
++    {
++        ULONG pending3 = 0, pitch3 = 0;
++        ULONGLONG scanned3 = 0;
++        status = MmioDcnRead(Device, BC250_REG_DMU_HUBPREQ3_DCSURF_FLIP_CONTROL, &pending3);
++        if (!NT_SUCCESS(status)) return status;
++        if (pending3 & HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING_MASK) return STATUS_DEVICE_BUSY;
++        status = DcnReadScanoutPhysicalPipe(Device,
++            BC250_REG_DMU_HUBPREQ3_DCSURF_SURFACE_EARLIEST_INUSE_HIGH,
++            BC250_REG_DMU_HUBPREQ3_DCSURF_SURFACE_EARLIEST_INUSE,
++            &scanned3);
++        if (!NT_SUCCESS(status)) return status;
++        status = MmioDcnRead(Device, BC250_REG_DMU_HUBPREQ3_DCSURF_SURFACE_PITCH, &pitch3);
++        if (!NT_SUCCESS(status)) return status;
++        pitch3 = ((pitch3 & HUBPREQ0_DCSURF_SURFACE_PITCH__PITCH_MASK) + 1) * 4;
++        if (scanned3 != Device->DcnFirmwareAddress || pitch3 != Device->DcnFirmwarePitch) return STATUS_DEVICE_BUSY;
++        if (Device->DcnPlaneFormats)
++        {
++            ULONG config3 = 0, crossbar3 = 0, cnvc3 = 0;
++            status = MmioDcnRead(Device, BC250_REG_DMU_HUBP3_DCSURF_SURFACE_CONFIG, &config3);
++            if (NT_SUCCESS(status)) status = MmioDcnRead(Device, BC250_REG_DMU_HUBPRET3_HUBPRET_CONTROL, &crossbar3);
++            if (NT_SUCCESS(status)) status = MmioDcnRead(Device, BC250_REG_DMU_CNVC_CFG3_CNVC_SURFACE_PIXEL_FORMAT, &cnvc3);
++            if (!NT_SUCCESS(status)) return status;
++            if (DcnPlaneFormatDecodeRegisters(config3, crossbar3, cnvc3) != BC250_PLANE_FORMAT_ARGB8888) return STATUS_DEVICE_BUSY;
++        }
++    }
++#endif
+     return STATUS_SUCCESS;
+ }
+ 
+diff --git a/driver/kmd/gen_regs.py b/driver/kmd/gen_regs.py
+index 345c7a74..f65a4008 100644
+--- a/driver/kmd/gen_regs.py
++++ b/driver/kmd/gen_regs.py
+@@ -259,12 +259,13 @@ DCN_WRITE_REGISTERS = ["mmHUBPREQ0_DCSURF_SURFACE_PITCH", "mmOTG0_OTG_MASTER_UPD
+                        "mmOTG0_OTG_GLOBAL_SYNC_STATUS",
+                        # BD-013: AMD optc1_set_blank, used by dcn201_tg_funcs.
+                        "mmOTG0_OTG_BLANK_CONTROL", "mmOTG0_OTG_DOUBLE_BUFFER_CONTROL", "mmOTG0_OTG_BLACK_COLOR",
+-                       # M15.14 (0.7.216.20): the plane's pixel format per flip (plane_format.h). AMD writes the same
+-                       # three for a format change: hubp1_program_pixel_format (SURFACE_PIXEL_FORMAT, crossbar),
+-                       # dpp201_cnv_setup (CNVC_SURFACE_PIXEL_FORMAT). The firmware's values with those fields
+-                       # replaced, inside the flip's OTG0 update lock, and only when the format changes.
++                       # M15.14 (0.7.216.20): the plane's pixel format registers (plane_format.h) on pipe 0 and pipe 3.
+                        "mmHUBP0_DCSURF_SURFACE_CONFIG", "mmHUBPRET0_HUBPRET_CONTROL",
+-                       "mmCNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT"]
++                       "mmCNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT",
++                       # PS5 split-pipe: pipe 3 format and flip control mirrored alongside pipe 0 in
++                       # DcnFlipWriteSequence (dcn.c) when Device->Ps5SplitPipe is active.
++                       "mmHUBP3_DCSURF_SURFACE_CONFIG", "mmHUBPRET3_HUBPRET_CONTROL",
++                       "mmCNVC_CFG3_CNVC_SURFACE_PIXEL_FORMAT", "mmHUBPREQ3_DCSURF_FLIP_CONTROL"]
+ 
+ # The hardware pointer of pipe 0 (dcn_cursor.c). AMD DC programs the same registers for a cursor:
+ # hubp2_cursor_set_attributes and hubp2_cursor_set_position (HUBP0 cursor block and CURSOR_SETTINGS),
+@@ -315,7 +316,13 @@ DCN_REGISTERS = ([f"mmHUBPREQ{n}_{r}" for n in range(4) for r in _DCN_HUBPREQ] +
+ # Internal observation only: keep the existing 75-register escape payload stable.
+ # AMD hubp1_is_flip_pending / optc1_get_crtc_scanoutpos (MIT).
+ DCN_PRIVATE_READ_REGISTERS = ["mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE",
+-    "mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH", "mmOTG0_OTG_V_BLANK_START_END"]
++    "mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH",
++    "mmHUBPREQ3_DCSURF_SURFACE_EARLIEST_INUSE",
++    "mmHUBPREQ3_DCSURF_SURFACE_EARLIEST_INUSE_HIGH",
++    "mmHUBPREQ3_DCSURF_FLIP_CONTROL",
++    "mmHUBPREQ3_DCSURF_SURFACE_PITCH",
++    "mmHUBP3_DCSURF_SURFACE_CONFIG",
++    "mmOTG0_OTG_V_BLANK_START_END"]
+ # BD-018: reference-derived readback; no timing/modeset writes.
+ DCN_TIMING_READ_REGISTERS = ["mmOTG0_OTG_H_BLANK_START_END", "mmDP_DTO0_PHASE", "mmDP_DTO0_MODULO",
+     "mmOTG0_PIXEL_RATE_CNTL", "mmOTG0_OTG_INTERLACE_CONTROL", "mmOTG0_OTG_V_TOTAL_CONTROL"]
+@@ -334,7 +341,8 @@ DCN_PRIVATE_READ_REGISTERS += ["mmOTG0_OTG_BLACK_COLOR", "mmFMT0_FMT_CONTROL",
+ # for the start log only (the blend mode, ALPHA_EN and the 2-bit alpha table decide whether a surface's alpha
+ # reaches the output; CNVC_UPDATE_PENDING is the double-buffer witness of the CNVC fields). HUBP0_DCSURF_SURFACE_CONFIG is on DCN_REGISTERS already; named here for a define.
+ DCN_PRIVATE_READ_REGISTERS += ["mmHUBP0_DCSURF_SURFACE_CONFIG", "mmHUBPRET0_HUBPRET_CONTROL",
+-    "mmCNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT", "mmCNVC_CFG0_FORMAT_CONTROL", "mmMPCC0_MPCC_CONTROL",
++    "mmCNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT", "mmHUBPRET3_HUBPRET_CONTROL",
++    "mmCNVC_CFG3_CNVC_SURFACE_PIXEL_FORMAT", "mmCNVC_CFG0_FORMAT_CONTROL", "mmMPCC0_MPCC_CONTROL",
+     "mmCNVC_CFG0_ALPHA_2BIT_LUT"]
+ # BD-170 r6, the lab flavour's witnesses: SURFACE_FLIP_INTERRUPT is on DCN_REGISTERS already; named here for a define.
+ DCN_PRIVATE_READ_REGISTERS += ["mmHUBPREQ0_DCSURF_SURFACE_FLIP_INTERRUPT"]
+diff --git a/driver/kmd/regs.generated.h b/driver/kmd/regs.generated.h
+index f44f9470..cf3355e6 100644
+--- a/driver/kmd/regs.generated.h
++++ b/driver/kmd/regs.generated.h
+@@ -82,6 +82,11 @@
+ #define BC250_REG_DMU_OTG0_OTG_VUPDATE_KEEPOUT 0x1413Cul
+ #define BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE 0x0EB94ul
+ #define BC250_REG_DMU_HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH 0x0EB98ul
++#define BC250_REG_DMU_HUBPREQ3_DCSURF_SURFACE_EARLIEST_INUSE 0x0F5E4ul
++#define BC250_REG_DMU_HUBPREQ3_DCSURF_SURFACE_EARLIEST_INUSE_HIGH 0x0F5E8ul
++#define BC250_REG_DMU_HUBPREQ3_DCSURF_FLIP_CONTROL 0x0F5BCul
++#define BC250_REG_DMU_HUBPREQ3_DCSURF_SURFACE_PITCH 0x0F56Cul
++#define BC250_REG_DMU_HUBP3_DCSURF_SURFACE_CONFIG 0x0F4E4ul
+ #define BC250_REG_DMU_OTG0_OTG_V_BLANK_START_END 0x13FD8ul
+ #define BC250_REG_DMU_OTG0_OTG_H_BLANK_START_END 0x13FACul
+ #define BC250_REG_DMU_DP_DTO0_PHASE 0x00504ul
+@@ -116,6 +121,8 @@
+ #define BC250_REG_DMU_HUBP0_DCSURF_SURFACE_CONFIG 0x0EA94ul
+ #define BC250_REG_DMU_HUBPRET0_HUBPRET_CONTROL 0x0ECA8ul
+ #define BC250_REG_DMU_CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT 0x1063Cul
++#define BC250_REG_DMU_HUBPRET3_HUBPRET_CONTROL 0x0F6F8ul
++#define BC250_REG_DMU_CNVC_CFG3_CNVC_SURFACE_PIXEL_FORMAT 0x11740ul
+ #define BC250_REG_DMU_CNVC_CFG0_FORMAT_CONTROL 0x10640ul
+ #define BC250_REG_DMU_MPCC0_MPCC_CONTROL 0x11CD0ul
+ #define BC250_REG_DMU_CNVC_CFG0_ALPHA_2BIT_LUT 0x10674ul
+@@ -2233,7 +2240,7 @@ static const unsigned long g_MmioIhAllow[BC250_MMIO_IH_ALLOW_COUNT] = {
+ 
+ // ADR 0011 point 3: the DCN dump's own registers (gen_regs.py's DCN_REGISTERS, tools/regcalc, ip DMU).
+ // Plus internal observation registers; sorted, unique, for MmioDcnRead's table check.
+-#define BC250_MMIO_DCN_ALLOW_COUNT 145
++#define BC250_MMIO_DCN_ALLOW_COUNT 149
+ static const unsigned long g_MmioDcnAllow[BC250_MMIO_DCN_ALLOW_COUNT] = {
+     0x00330, 0x00500, 0x00504, 0x00508, 0x0E7D0, 0x0EA94, 0x0EA98, 0x0EA9C, 0x0EACC, 0x0EB1C,
+     0x0EB28, 0x0EB2C, 0x0EB68, 0x0EB6C, 0x0EB70, 0x0EB80, 0x0EB84, 0x0EB94, 0x0EB98, 0x0EBCC,
+@@ -2241,15 +2248,15 @@ static const unsigned long g_MmioDcnAllow[BC250_MMIO_DCN_ALLOW_COUNT] = {
+     0x0ED04, 0x0EE04, 0x0EE08, 0x0EE0C, 0x0EE3C, 0x0EE8C, 0x0EE98, 0x0EE9C, 0x0EED8, 0x0EEDC,
+     0x0EEE0, 0x0EEF0, 0x0EEF4, 0x0F174, 0x0F178, 0x0F17C, 0x0F1AC, 0x0F1FC, 0x0F208, 0x0F20C,
+     0x0F248, 0x0F24C, 0x0F250, 0x0F260, 0x0F264, 0x0F4E4, 0x0F4E8, 0x0F4EC, 0x0F51C, 0x0F56C,
+-    0x0F578, 0x0F57C, 0x0F5B8, 0x0F5BC, 0x0F5C0, 0x0F5D0, 0x0F5D4, 0x0F61C, 0x0F620, 0x0F6C8,
+-    0x0F730, 0x0F734, 0x0F738, 0x0F73C, 0x0F740, 0x0F744, 0x0F74C, 0x0F754, 0x1063C, 0x10640,
+-    0x10674, 0x10680, 0x10684, 0x10688, 0x1068C, 0x11784, 0x11788, 0x1178C, 0x11790, 0x11CD0,
+-    0x12084, 0x129D8, 0x129DC, 0x129E0, 0x129E4, 0x129E8, 0x129EC, 0x129F0, 0x129F4, 0x129F8,
+-    0x129FC, 0x12A00, 0x12A04, 0x12A08, 0x12A0C, 0x13400, 0x13FA8, 0x13FAC, 0x13FBC, 0x13FCC,
+-    0x13FD8, 0x13FE8, 0x14004, 0x14008, 0x14010, 0x14024, 0x14028, 0x14030, 0x1406C, 0x14080,
+-    0x1408C, 0x14120, 0x14128, 0x1412C, 0x1413C, 0x14140, 0x141A8, 0x141BC, 0x141E8, 0x14204,
+-    0x14224, 0x14228, 0x14230, 0x1428C, 0x14320, 0x14328, 0x1432C, 0x1433C, 0x14340, 0x154A0,
+-    0x155BC, 0x155C0, 0x158A0, 0x159BC, 0x159C0,
++    0x0F578, 0x0F57C, 0x0F5B8, 0x0F5BC, 0x0F5C0, 0x0F5D0, 0x0F5D4, 0x0F5E4, 0x0F5E8, 0x0F61C,
++    0x0F620, 0x0F6C8, 0x0F6F8, 0x0F730, 0x0F734, 0x0F738, 0x0F73C, 0x0F740, 0x0F744, 0x0F74C,
++    0x0F754, 0x1063C, 0x10640, 0x10674, 0x10680, 0x10684, 0x10688, 0x1068C, 0x11740, 0x11784,
++    0x11788, 0x1178C, 0x11790, 0x11CD0, 0x12084, 0x129D8, 0x129DC, 0x129E0, 0x129E4, 0x129E8,
++    0x129EC, 0x129F0, 0x129F4, 0x129F8, 0x129FC, 0x12A00, 0x12A04, 0x12A08, 0x12A0C, 0x13400,
++    0x13FA8, 0x13FAC, 0x13FBC, 0x13FCC, 0x13FD8, 0x13FE8, 0x14004, 0x14008, 0x14010, 0x14024,
++    0x14028, 0x14030, 0x1406C, 0x14080, 0x1408C, 0x14120, 0x14128, 0x1412C, 0x1413C, 0x14140,
++    0x141A8, 0x141BC, 0x141E8, 0x14204, 0x14224, 0x14228, 0x14230, 0x1428C, 0x14320, 0x14328,
++    0x1432C, 0x1433C, 0x14340, 0x154A0, 0x155BC, 0x155C0, 0x158A0, 0x159BC, 0x159C0,
+ };
+ 
+ // The same registers, in DCN_REGISTERS's order, with their names: what MmioDcnTable() hands dcn.c.
+@@ -2333,13 +2340,13 @@ static const BC250_DCN_REG_INFO g_DcnRegisters[BC250_DCN_REG_INFO_COUNT] = {
+ 
+ // 0.7.20, ADR 0011 point 3 step 2 (M87, HUBP0 only): DcnFlip's write allow list (gen_regs.py's
+ // DCN_WRITE_REGISTERS). Sorted, unique, checked by MmioDcnWrite; every offset is also in g_MmioDcnAllow.
+-#define BC250_MMIO_DCN_WRITE_ALLOW_COUNT 46
++#define BC250_MMIO_DCN_WRITE_ALLOW_COUNT 50
+ static const unsigned long g_MmioDcnWriteAllow[BC250_MMIO_DCN_WRITE_ALLOW_COUNT] = {
+     0x0EA94, 0x0EB1C, 0x0EB28, 0x0EB2C, 0x0EB68, 0x0EB6C, 0x0EBCC, 0x0EBD0, 0x0EC78, 0x0ECA8,
+-    0x0ECE0, 0x0ECE4, 0x0ECE8, 0x0ECEC, 0x0ECF0, 0x0ECF4, 0x0ECFC, 0x0F56C, 0x0F578, 0x0F57C,
+-    0x0F61C, 0x0F620, 0x0F6C8, 0x0F730, 0x0F734, 0x0F738, 0x0F73C, 0x0F740, 0x0F744, 0x0F74C,
+-    0x1063C, 0x10680, 0x10684, 0x10688, 0x1068C, 0x11784, 0x11788, 0x1178C, 0x11790, 0x12084,
+-    0x13FE8, 0x14008, 0x1406C, 0x14080, 0x14128, 0x1412C,
++    0x0ECE0, 0x0ECE4, 0x0ECE8, 0x0ECEC, 0x0ECF0, 0x0ECF4, 0x0ECFC, 0x0F4E4, 0x0F56C, 0x0F578,
++    0x0F57C, 0x0F5BC, 0x0F61C, 0x0F620, 0x0F6C8, 0x0F6F8, 0x0F730, 0x0F734, 0x0F738, 0x0F73C,
++    0x0F740, 0x0F744, 0x0F74C, 0x1063C, 0x10680, 0x10684, 0x10688, 0x1068C, 0x11740, 0x11784,
++    0x11788, 0x1178C, 0x11790, 0x12084, 0x13FE8, 0x14008, 0x1406C, 0x14080, 0x14128, 0x1412C,
+ };
+ 
+ // BD-170 r6 (dcn.c's DcnWitnessArm): the lab flavour's extra DCN writes (gen_regs.py's DCN_LAB_WRITE_REGISTERS).
+-- 
+2.47.3
+

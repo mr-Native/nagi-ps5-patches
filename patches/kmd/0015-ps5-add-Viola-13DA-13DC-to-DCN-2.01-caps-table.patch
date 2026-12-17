@@ -1,0 +1,38 @@
+From 221ca66fe4c099258d72df8b2108827bb74b5a8e Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 01:40:12 +0100
+Subject: [PATCH 15/18] ps5: add Viola 13DA/13DC to DCN 2.01 caps table
+
+---
+ driver/kmd/dcn_caps.h                 | 1 +
+ driver/kmd/test/device_profile_test.c | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/driver/kmd/dcn_caps.h b/driver/kmd/dcn_caps.h
+index e4dd77f1..497bab1d 100644
+--- a/driver/kmd/dcn_caps.h
++++ b/driver/kmd/dcn_caps.h
+@@ -113,6 +113,7 @@ static inline const BC250_DCN_CAPS* Bc250DcnCapsForPci(unsigned VendorId, unsign
+     switch (DeviceId) {
+     case 0x13FEu: case 0x143Fu: case 0x13F9u: case 0x13FAu:
+     case 0x13FBu: case 0x13FCu: case 0x13DBu:
++    case 0x13DAu: case 0x13DCu:
+         return &Bc250DcnCaps201;
+     default:
+         return 0;
+diff --git a/driver/kmd/test/device_profile_test.c b/driver/kmd/test/device_profile_test.c
+index c2cecdc2..b32636f9 100644
+--- a/driver/kmd/test/device_profile_test.c
++++ b/driver/kmd/test/device_profile_test.c
+@@ -145,7 +145,7 @@ static void test_ps5_viola_rows(void)
+         CHECK(Bc250PowerWitnessOfDevice(pciId) == BC250_POWER_WITNESS_NONE);
+         CHECK(Bc250GpuCapabilityFor(0x1002u, ids[i], &cap) == 1);
+         CHECK(cap.Fsr4Claim == BC250_FSR4_CLAIM_NONE);
+-        CHECK(Bc250DcnCapsForPci(0x1002u, ids[i]) == NULL);
++        CHECK(Bc250DcnCapsForPci(0x1002u, ids[i]) == &Bc250DcnCaps201);
+     }
+ }
+ 
+-- 
+2.47.3
+

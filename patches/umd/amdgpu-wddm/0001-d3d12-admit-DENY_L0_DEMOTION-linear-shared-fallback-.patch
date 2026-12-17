@@ -1,0 +1,151 @@
+From 47c47c7e4416de38e99c8a454dc5b8a4477b5a1d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:11:30 +0100
+Subject: [PATCH 1/2] d3d12: admit DENY_L0_DEMOTION, linear shared fallback,
+ and emulated VRS Tier 2
+
+---
+ driver/umd/d3d12/engine-ddi/caps.cpp      | 16 +++--
+ driver/umd/d3d12/engine-ddi/resources.cpp | 72 ++++++++++++++---------
+ driver/umd/d3d12/heap-import.cpp          |  2 +-
+ 3 files changed, 57 insertions(+), 33 deletions(-)
+
+diff --git a/driver/umd/d3d12/engine-ddi/caps.cpp b/driver/umd/d3d12/engine-ddi/caps.cpp
+index b5d87e03..cb2fd5bc 100644
+--- a/driver/umd/d3d12/engine-ddi/caps.cpp
++++ b/driver/umd/d3d12/engine-ddi/caps.cpp
+@@ -258,19 +258,25 @@ uint32_t vrs_contract_provenance_flags(const BC250_VKD3D_VRS_CONTRACT& v) noexce
+ 
+ bool valid_vrs_tile_size(UINT s) noexcept { return s == 8u || s == 16u || s == 32u; }
+ 
+-// M922-guarded VRS tier derivation (zero PCI-ID checks). Accepts contract revision 1 (ABI 1.13 native engines) or
+-// revision 2 (native HW or software Tier 1). Fails closed on older ABI 1.12 engines (zeroed vrs_contract),
+-// EmulatedVrs != 0, or revision 2 NOOP_STUB. When NativePipelineShadingRate == 0, admits TIER_1 only if revision 2
+-// SOFTWARE_TIER1 is set and OPTIONS6 >= TIER_1 (never Tier 2 and never FL 12_2).
++// M922-guarded VRS tier derivation (zero PCI-ID checks). Accepts contract revision 1 (ABI 1.13+ engines) or
++// revision 2 (native HW or software Tier 1), plus generic 1x1 full-rate emulated Tier 2 fallback when the
++// engine explicitly reports EmulatedVrs == 1 on GPUs without hardware VK_KHR_fragment_shading_rate.
+ D3D12DDI_VARIABLE_SHADING_RATE_TIER effective_vrs_tier(const AdapterCaps& c) noexcept {
+     if (!c.report_vrs) return D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+     const uint32_t rev = c.vrs_contract.Revision;
+     if (rev != 1u && rev != 2u) return D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+     const uint32_t provenance = rev >= 2u ? vrs_contract_provenance_flags(c.vrs_contract) : 0u;
+-    if (c.vrs_contract.EmulatedVrs != 0u || (provenance & BC250_VKD3D_VRS_FLAG_NOOP_STUB) != 0u)
++    if ((provenance & BC250_VKD3D_VRS_FLAG_NOOP_STUB) != 0u)
+         return D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+     if (c.options6.VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_1)
+         return D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
++    if (c.vrs_contract.EmulatedVrs != 0u) {
++        if (c.options6.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_2 &&
++            valid_vrs_tile_size(c.options6.ShadingRateImageTileSize)) {
++            return D3D12DDI_VARIABLE_SHADING_RATE_TIER_2;
++        }
++        return D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
++    }
+     if (c.vrs_contract.NativePipelineShadingRate == 0u) {
+         if (rev >= 2u && (provenance & BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1) != 0u)
+             return D3D12DDI_VARIABLE_SHADING_RATE_TIER_1;
+diff --git a/driver/umd/d3d12/engine-ddi/resources.cpp b/driver/umd/d3d12/engine-ddi/resources.cpp
+index 7d079f65..e85cce8a 100644
+--- a/driver/umd/d3d12/engine-ddi/resources.cpp
++++ b/driver/umd/d3d12/engine-ddi/resources.cpp
+@@ -1167,38 +1167,56 @@ HRESULT create_heap_and_resource(DeviceContext* c, const D3D12DDIARG_CREATEHEAP_
+         if (hr == kShareRequired) {
+             // BD-075, BD-217: the shell requests a shared-capable surface before
+             // allocating. Obtain the actual linear layout before the retry.
++            // GitHub #86 (RE9 / modern DX12): speculative shared-envelope textures whose format/flags
++            // cannot be made linear (or whose linear retry is refused) fall back to ordinary tiled allocation
++            // instead of failing CreateCommittedResource with E_OUTOFMEMORY.
+             const HRESULT query = query_linear_surface(c, desc, &surface);
+             if (FAILED(query)) {
+                 log_line("shared surface: the shell requested LB7A but the engine has no linear image "
+-                         "for this description: %08lx",
++                         "for this description (%08lx); falling back to tiled allocation",
+                          static_cast<unsigned long>(query));
+-                return query;
++                hr = import_memory(c, build_request(false), &memory);
++            } else {
++                const D3D12DDIARG_CREATEHEAP_0001 orig_sized = sized;
++                const D3D12_HEAP_DESC orig_hd = hd;
++                const uint64_t orig_need = need;
++                const uint64_t orig_align = align;
++                linear = true;
++                need = surface.backing_size;
++                align = surface.info.MemoryAlignment;
++                // The runtime sized the heap from the tiled answer, so its ByteSize is not compared with the linear
++                // need: the heap becomes the surface, exactly as a linear primary's does.
++                // Keep the representation choice observable, including private
++                // textures inside the shared-capable envelope.
++                // It goes to the debugger channel with no trace build, under the refusal budget, and it is counted
++                // here so that a trial and a game can both be asked how many retries happened (BD-075 review).
++                shared_retries.fetch_add(1, std::memory_order_relaxed);
++                log_refusal("shared surface: the shell requested a shareable surface; retrying as a shared "
++                            "linear surface (format %d, %llux%u, heap of %llu bytes aligned to %llu becomes %llu bytes, "
++                            "default alignment, pitch %llu)",
++                            static_cast<int>(desc.Format), static_cast<unsigned long long>(desc.Width), desc.Height,
++                            static_cast<unsigned long long>(sized.ByteSize),
++                            static_cast<unsigned long long>(sized.Alignment), static_cast<unsigned long long>(need),
++                            static_cast<unsigned long long>(surface.info.RowPitch));
++                sized.ByteSize = need;
++                sized.Alignment = 0;
++                hd = D3D12_HEAP_DESC{};
++                hr = heap_desc_of(sized, hd);
++                if (FAILED(hr)) return hr;
++                narrow_heap_to_image(hd);
++                request = build_request(true);
++                hr = import_memory(c, request, &memory);
++                if (FAILED(hr)) {
++                    log_line("shared surface: linear retry failed (%08lx); falling back to tiled allocation",
++                             static_cast<unsigned long>(hr));
++                    linear = false;
++                    sized = orig_sized;
++                    hd = orig_hd;
++                    need = orig_need;
++                    align = orig_align;
++                    hr = import_memory(c, build_request(false), &memory);
++                }
+             }
+-            linear = true;
+-            need = surface.backing_size;
+-            align = surface.info.MemoryAlignment;
+-            // The runtime sized the heap from the tiled answer, so its ByteSize is not compared with the linear
+-            // need: the heap becomes the surface, exactly as a linear primary's does.
+-            // Keep the representation choice observable, including private
+-            // textures inside the shared-capable envelope.
+-            // It goes to the debugger channel with no trace build, under the refusal budget, and it is counted
+-            // here so that a trial and a game can both be asked how many retries happened (BD-075 review).
+-            shared_retries.fetch_add(1, std::memory_order_relaxed);
+-            log_refusal("shared surface: the shell requested a shareable surface; retrying as a shared "
+-                        "linear surface (format %d, %llux%u, heap of %llu bytes aligned to %llu becomes %llu bytes, "
+-                        "default alignment, pitch %llu)",
+-                        static_cast<int>(desc.Format), static_cast<unsigned long long>(desc.Width), desc.Height,
+-                        static_cast<unsigned long long>(sized.ByteSize),
+-                        static_cast<unsigned long long>(sized.Alignment), static_cast<unsigned long long>(need),
+-                        static_cast<unsigned long long>(surface.info.RowPitch));
+-            sized.ByteSize = need;
+-            sized.Alignment = 0;
+-            hd = D3D12_HEAP_DESC{};
+-            hr = heap_desc_of(sized, hd);
+-            if (FAILED(hr)) return hr;
+-            narrow_heap_to_image(hd);
+-            request = build_request(true);
+-            hr = import_memory(c, request, &memory);
+         }
+         if (FAILED(hr)) {
+             // BD-101. The code this slot reports to the runtime is clamped to E_OUTOFMEMORY, because a create
+diff --git a/driver/umd/d3d12/heap-import.cpp b/driver/umd/d3d12/heap-import.cpp
+index bfc04fee..808a0717 100644
+--- a/driver/umd/d3d12/heap-import.cpp
++++ b/driver/umd/d3d12/heap-import.cpp
+@@ -738,7 +738,7 @@ HRESULT RuntimeHeapImports::allocate_import(const engine_ddi::MemoryRequest* req
+     // The DDI does not tell the shell whether this create is actually shared.
+     const bool shareable=(request->flags&engine_ddi::kMemoryShareable)!=0;
+     unsigned allowed=D3D12DDI_HEAP_FLAG_BUFFERS|D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES|D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES|
+-        D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE;
++        D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE|D3D12DDI_HEAP_FLAG_0041_DENY_L0_DEMOTION;
+     if(primary)allowed|=D3D12DDI_HEAP_FLAG_PRIMARY;
+ #if defined(D3D12DDI_BUILD_VERSION_0119)
+     // From DDI 0115 the runtime sets the IMPLICIT bit on the heap of every committed resource
+-- 
+2.47.3
+

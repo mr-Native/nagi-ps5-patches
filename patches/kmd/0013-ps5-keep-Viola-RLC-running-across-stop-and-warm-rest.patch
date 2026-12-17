@@ -1,0 +1,142 @@
+From 89eed3f8dad71848f1e345a36a194a9f8e75a48c Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Mon, 14 Dec 2026 17:32:12 +0100
+Subject: [PATCH 13/18] ps5: keep Viola RLC running across stop and warm
+ restart to preserve MP1 SMU
+
+---
+ driver/kmd/bc250kmd.h           |  1 +
+ driver/kmd/ps5_direct_load.c    |  7 +++++++
+ driver/kmd/ps5lab/gfx10-ucode.c | 10 +---------
+ driver/kmd/psp.c                | 10 +++++++++-
+ driver/shim/bc250_gfx.c         | 23 +++++++++++++++++------
+ 5 files changed, 35 insertions(+), 16 deletions(-)
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 73a047c9..2ed17e72 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -1024,6 +1024,7 @@ NTSTATUS Ps5AtomRunTable(_Inout_ BC250_DEVICE* Device, ULONG Root, PVOID Params,
+ void Ps5DirectGpaOverride(_In_ volatile ULONG* Mmio);
+ NTSTATUS Ps5DirectLoadArm(void);
+ NTSTATUS Ps5DirectLoadOne(_In_ volatile ULONG* Mmio, ULONG Type, const UCHAR* Blob, ULONG Len, ULONGLONG McAddr);
++BOOLEAN Ps5DirectRlcIsRunning(_In_ volatile ULONG* Mmio);
+ #endif
+ NTSTATUS MmioWrite(_In_ const BC250_DEVICE* Device, ULONG Offset, ULONG Value);
+ NTSTATUS MmioGartRead(_In_ const BC250_DEVICE* Device, ULONG Offset, _Out_ ULONG* Value);
+diff --git a/driver/kmd/ps5_direct_load.c b/driver/kmd/ps5_direct_load.c
+index d31511b8..78caf200 100644
+--- a/driver/kmd/ps5_direct_load.c
++++ b/driver/kmd/ps5_direct_load.c
+@@ -53,6 +53,13 @@ void Ps5DirectGpaOverride(_In_ volatile ULONG *Mmio)
+     GuardLog("ps5direct: gpa override, CPG 0x%08X->0x%08X CPC 0x%08X->0x%08X", cpg, cpg | PS5_GPA_OVERRIDE, cpc, cpc | PS5_GPA_OVERRIDE);
+ }
+ 
++#define PS5_REG_RLC_CNTL (PS5_GC_SEG1_FIXED + 0x4c00u)
++BOOLEAN Ps5DirectRlcIsRunning(_In_ volatile ULONG *Mmio)
++{
++    if (!Mmio) return FALSE;
++    return (READ_REGISTER_ULONG((PULONG)&Mmio[PS5_REG_RLC_CNTL]) & 1u) != 0;
++}
++
+ // Parse one firmware blob's header (handles the $PS1 wrapper like PS5 Linux) and log the version; a cheap,
+ // side-effect-free check that the DriverStore blob is the expected ucode before any register write.
+ NTSTATUS Ps5DirectInspect(_In_z_ const char *Name, _In_reads_bytes_(Len) const UCHAR *Blob, _In_ ULONG Len)
+diff --git a/driver/kmd/ps5lab/gfx10-ucode.c b/driver/kmd/ps5lab/gfx10-ucode.c
+index b1ce89db..673f7243 100644
+--- a/driver/kmd/ps5lab/gfx10-ucode.c
++++ b/driver/kmd/ps5lab/gfx10-ucode.c
+@@ -18,7 +18,6 @@ int ps5_set_gc_bases(uint32_t seg0, uint32_t seg1)
+ #define SDMA1_HYP_DEC_REG_OFFSET 0x20u
+ #define SDMA1_REG_OFFSET 0x600u
+ #define mmRLC_CNTL 0x4c00u                /* base idx 1 */
+-#define mmRLC_PG_CNTL 0x4c43u             /* base idx 1 */
+ #define mmRLC_GPM_UCODE_ADDR 0x5b61u      /* base idx 1 */
+ #define mmRLC_GPM_UCODE_DATA 0x5b62u
+ #define RLCG_UCODE_LOADING_START_ADDRESS 0x2000u
+@@ -73,14 +72,7 @@ int ps5_rlc_load(const struct ps5_reg_ops *ops, const uint8_t *blob, size_t len)
+     struct ps5_ucode_info u;
+     if (!PS5_GC_BASES_SET) return -9;
+     if (ps5_ucode_parse(blob, len, &u) || u.header_major != 2 || u.ip_major != 10) return -1;
+-    uint32_t cntl = ops->rd(ops->ctx, PS5_GC_SEG1 + mmRLC_CNTL);
+-    if (cntl & 1u) {
+-        uint32_t pg = ops->rd(ops->ctx, PS5_GC_SEG1 + mmRLC_PG_CNTL);
+-        if (!(pg & 0x800000u)) {
+-            ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_PG_CNTL, pg | 0x800000u);
+-        }
+-    }
+-    ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_CNTL, cntl & ~1u);   /* RLC_ENABLE_F32=0 */
++    ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_CNTL, ops->rd(ops->ctx, PS5_GC_SEG1 + mmRLC_CNTL) & ~1u);   /* RLC_ENABLE_F32=0 */
+     ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_ADDR, RLCG_UCODE_LOADING_START_ADDRESS);
+     for (uint32_t i = 0; i < u.size_dwords; i++)
+         ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_DATA, le32(blob + u.offset_bytes + 4 * i));
+diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
+index a9e5a0f8..2763457a 100644
+--- a/driver/kmd/psp.c
++++ b/driver/kmd/psp.c
+@@ -663,7 +663,15 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
+                     enum bc250_fw_file f = bc250_fw_file_of((enum bc250_fw_id)(cmd_idx - 1));
+                     const UCHAR* blob = ((ULONG)f < BC250_FILE_COUNT) ? files.Data[f] : NULL;
+                     ULONG blen = ((ULONG)f < BC250_FILE_COUNT) ? files.Size[f] : 0;
+-                    got->Result = blob ? (NT_SUCCESS(Ps5DirectLoadOne(Device->Mmio, got->FirmwareType, blob, blen, got->McAddress)) ? 0 : -1) : -1;
++                    if (got->FirmwareType == 8 && Device->Ps5ViolaFw && Ps5DirectRlcIsRunning(Device->Mmio))
++                    {
++                        GuardLog("ps5direct: Viola RLC already running, preserving active RLC/SMU handshake (skipping reload)");
++                        got->Result = 0;
++                    }
++                    else
++                    {
++                        got->Result = blob ? (NT_SUCCESS(Ps5DirectLoadOne(Device->Mmio, got->FirmwareType, blob, blen, got->McAddress)) ? 0 : -1) : -1;
++                    }
+                 }
+ #else
+                 if (i == 0)
+diff --git a/driver/shim/bc250_gfx.c b/driver/shim/bc250_gfx.c
+index 77a97e1d..4d712414 100644
+--- a/driver/shim/bc250_gfx.c
++++ b/driver/shim/bc250_gfx.c
+@@ -691,17 +691,18 @@ static void bc250_update_spm_vmid(struct amdgpu_device *adev, unsigned int vmid)
+ 		WREG32_SOC15(GC, 0, mmRLC_SPM_MC_CNTL, data);
+ }
+ 
+-static void bc250_rlc_smu_handshake_cntl(struct amdgpu_device *adev, bool enable);
+-
+ /* gfx_v10_0.c:5467 gfx_v10_0_rlc_stop() */
+ static void bc250_rlc_stop(struct amdgpu_device *adev)
+ {
+ 	u32 tmp = RREG32_SOC15(GC, 0, mmRLC_CNTL);
+ 
+-	if (adev->ps5_viola_fw && REG_GET_FIELD(tmp, RLC_CNTL, RLC_ENABLE_F32)) {
+-		bc250_rlc_smu_handshake_cntl(adev, false);
+-		bc250_shim_udelay(50);
+-	}
++	/* PS5 Pro (Viola): once viola_rlc.bin is running with the RLC-SMU handshake enabled
++	 * (pp_gfxoff=true, RLC_PG_CNTL[23]=0), clearing RLC_ENABLE_F32 halts RLC mid-handshake
++	 * (GRBM_STATUS2.RLC_BUSY stuck at 1) and permanently wedges the MP1 SMU mailbox across
++	 * warm restarts and PnP stop/start cycles. Match upstream gfx_v10_0_hw_fini() by keeping
++	 * the running Viola RLC alive. */
++	if (adev->ps5_viola_fw && REG_GET_FIELD(tmp, RLC_CNTL, RLC_ENABLE_F32))
++		return;
+ 	tmp = REG_SET_FIELD(tmp, RLC_CNTL, RLC_ENABLE_F32, 0);
+ 	WREG32_SOC15(GC, 0, mmRLC_CNTL, tmp);
+ }
+@@ -892,6 +893,16 @@ int bc250_gfx_rlc_resume(struct amdgpu_device *adev)
+ 	if (adev->gfx.rlc.cs_ptr == NULL)
+ 		return BC250_EINVAL;
+ 
++	/* PS5 Pro (Viola) warm restart / PnP restart: viola_rlc.bin is already running and
++	 * handshaking with MP1 SMU. Mirror upstream's autoload_supported path in
++	 * gfx_v10_0_rlc_resume() by refreshing CSB and SPM VMID in place without stopping RLC. */
++	if (adev->ps5_viola_fw &&
++	    REG_GET_FIELD(RREG32_SOC15(GC, 0, mmRLC_CNTL), RLC_CNTL, RLC_ENABLE_F32)) {
++		bc250_init_csb(adev);
++		bc250_update_spm_vmid(adev, 0xf);
++		return 0;
++	}
++
+ 	bc250_rlc_stop(adev);
+ 
+ 	/* disable CG */
+-- 
+2.47.3
+

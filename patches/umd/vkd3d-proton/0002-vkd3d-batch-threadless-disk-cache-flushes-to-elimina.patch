@@ -1,0 +1,50 @@
+From 20ca5e15b85fe9e589df1e41bd2face95bf913e3 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 16 Dec 2026 23:12:27 +0100
+Subject: [PATCH 2/3] vkd3d: batch threadless disk cache flushes to eliminate
+ per-pipeline stutter
+
+---
+ libs/vkd3d/cache.c         | 12 +++++++++++-
+ libs/vkd3d/vkd3d_private.h |  2 ++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+index d83f104..73ab31c 100644
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -2902,7 +2902,17 @@ HRESULT vkd3d_pipeline_library_store_pipeline_to_disk_cache(
+ 
+         pthread_mutex_lock(&cache->lock);
+         if (cache->stream_archive_write_file)
+-            fflush(cache->stream_archive_write_file);
++        {
++            uint64_t now_ns = vkd3d_get_current_time_ns();
++            cache->threadless_unflushed++;
++            if (cache->threadless_unflushed >= 64u ||
++                    now_ns - cache->threadless_last_flush_ns >= 2000000000ull)
++            {
++                fflush(cache->stream_archive_write_file);
++                cache->threadless_unflushed = 0;
++                cache->threadless_last_flush_ns = now_ns;
++            }
++        }
+         pthread_mutex_unlock(&cache->lock);
+         return S_OK;
+     }
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index be7f0ce..c27ec7d 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2914,6 +2914,8 @@ struct vkd3d_pipeline_library_disk_cache
+      * on demand. */
+     FILE *stream_archive_write_file;
+     bool stream_archive_attempted_write;
++    uint32_t threadless_unflushed;
++    uint64_t threadless_last_flush_ns;
+ 
+     /* amdgpu-wddm fork: the driver's pipeline binaries across processes, when the embedder asks for it
+      * (vkd3d_set_embedder_shader_cache_path). One VkPipelineCache for every pipeline the device creates, loaded
+-- 
+2.47.3
+
