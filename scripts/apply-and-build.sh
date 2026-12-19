@@ -18,11 +18,15 @@ LOG="$OUT/build.log"
 : > "$LOG"
 
 CC=(clang --driver-mode=cl --target=x86_64-pc-windows-msvc)
+PS5_DEFS=()
+if [ "${BC250_PS5_ENABLE:-1}" != "0" ]; then
+  PS5_DEFS=(/DBC250_PS5=1 /DBC250_PS5_STAGE=5 /DBC250_PS5_MMIO_KEEP=0 /DBC250_PS5_SCALED_MODES=1 /DBC250_PS5_DPAUDIO=1)
+fi
 BASE=(/nologo /c /kernel /GS- /W3 /O2 /Zp8 /GF /Gy /Brepro /wd4201 /wd4214
   -Wno-microsoft-anon-tag -Wno-deprecated-declarations -Wno-unused-command-line-argument -Wno-ignored-pragma-intrinsic
   -Wno-pragma-pack -Wno-unknown-pragmas
   /D_AMD64_ /DAMD64 /D_WIN64 /DWINNT=1
-  /DBC250_PS5=1 /DBC250_PS5_STAGE=5 /DBC250_PS5_MMIO_KEEP=0 /DBC250_PS5_SCALED_MODES=1 /DBC250_PS5_DPAUDIO=1
+  "${PS5_DEFS[@]}"
   /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /DNDEBUG
   /imsvc "$KI/km" /imsvc "$W/case-shim" /imsvc "$KI/km/crt" /imsvc "$KI/shared" /imsvc "$SI/shared" /imsvc "$SI/um")
 

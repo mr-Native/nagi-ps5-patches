@@ -8,7 +8,7 @@ Everything PS5-specific in the KMD is gated behind `BC250_PS5` so stock BC-250 b
 
 | Component | Upstream Repo | Base Tag / Commit | Patches |
 | --- | --- | --- | --- |
-| KMD (`bc250kmd.sys`) | `D-Ogi/amdgpu-wddm` | `v0.7.216.119-tester.39v7` (`eaa04353f5a9`) | `patches/kmd/0001`–`0018` |
+| KMD (`bc250kmd.sys`) | `D-Ogi/amdgpu-wddm` | `v0.7.216.119-tester.39v7` (`eaa04353f5a9`) | `patches/kmd/0001`–`0019` |
 | D3D12 shell & ADL | `D-Ogi/amdgpu-wddm` | `v0.7.216.119-tester.39v7` (`eaa04353f5a9`) | `patches/umd/amdgpu-wddm/0001`–`0002` |
 | VKD3D-Proton (ABI 1.14) | `D-Ogi/vkd3d-proton` | `484617be01ee` | `patches/umd/vkd3d-proton/0001`–`0003` |
 | Mesa RADV & Zink | `D-Ogi/mesa-amdgpu-wddm` | Hosted `46464220f611`, System VK `735969fe5b3e` (x64) / `22ca648dc0fd` (x86), Zink `761bc638b2d2` / GL `8ed290efc7e4` | `patches/umd/mesa-amdgpu-wddm/` (`0001`–`0003` + `system-vulkan-{x64,x86}/0001`) |
@@ -22,9 +22,9 @@ Everything PS5-specific in the KMD is gated behind `BC250_PS5` so stock BC-250 b
 - **Memory budget (`0005`)**: `BC250_BUDGET_DISCRETE_SPLIT` (`NonLocalBudgetGroup = 1`) for Oberon and Viola so `NonLocalBudget` does not collapse to 0 under `EnableSharedResidency = 1`.
 
 ### UMD (`patches/umd/`)
-- **`amdgpu-wddm/`**: D3D12 shell (`DENY_L0_DEMOTION`, linear shared tiled fallback, emulated VRS Tier 2 alongside `39v7` software VRS Tier 1) and ADL `RadeonSoftwareVersion` reporting.
+- **`amdgpu-wddm/`**: D3D12 shell (`DENY_L0_DEMOTION`, linear shared tiled fallback, emulated VRS Tier 2 alongside `39v7` software VRS Tier 1) and ADL `RadeonSoftwareVersion` / `ReleaseVersion` reporting.
 - **`vkd3d-proton/`**: Generic VRS Tier 2 1x1 emulation, batched threadless disk-cache flush, and GTT spillover headroom guard.
-- **`mesa-amdgpu-wddm/`**: Separate LOCAL/NON_LOCAL VRAM heaps + OS budget on `>= 2 GiB` Windows APUs (`0001` + `system-vulkan-{x64,x86}/0001`), DirectMesh preset for all PS5/Viola PCI IDs with `CHIP_GFX1013` fallback (`0002`), and Zink clock-overflow wait fix (`0003`).
+- **`mesa-amdgpu-wddm/`**: Separate LOCAL/NON_LOCAL VRAM heaps + OS budget on `>= 2 GiB` Windows APUs (`0001` + `system-vulkan-{x64,x86}/0001`), DirectMesh preset for PS5 Oberon PCI IDs (`13FC`/`13DB`/`13F9`–`13FB`, excluding PS5 Pro Viola `13DA`/`13DC` where `CHIP_GFX1013` fallback is used, `0002`), and Zink clock-overflow wait fix (`0003`).
 - **`dxvk/`**: Device-local-only VRAM budget, Pass 6 age-gated host-swap eviction, and async CS worker with backpressure (`0001`). `optional/0002` adds the PSWloader FPS overlay compositor (skip it for upstream NAGi integration).
 
 ## Quick Start
@@ -41,8 +41,15 @@ UPSTREAM_DXVK_REPO=/path/to/dxvk \
 WDK_DIR=/path/to/wdk \
 ./scripts/verify-clean.sh
 
-# Build bc250kmd.sys only on an already-patched tree
+# Build bc250kmd.sys only on an already-patched tree (set BC250_PS5_ENABLE=0 for stock BC-250 flavour)
 UPSTREAM_REPO=/path/to/patched-amdgpu-wddm WDK_DIR=/path/to/wdk ./scripts/apply-and-build.sh link
 ```
+
+## Notes for Upstream NAGi Integration & Unified EV Signing
+
+- **UMD (`patches/umd/`) — Already Single-Binary Generic**: Every patch under `amdgpu-wddm/`, `vkd3d-proton/`, `mesa-amdgpu-wddm/`, and `dxvk/0001` uses runtime PCI DeviceID / WDDM capability checks (skip `dxvk/optional/0002`, which is the PSWloader HUD overlay). One EV/Authenticode-signed UMD package serves ASRock BC-250 (`13F8`/`13FE`), PS5 Oberon (`13FC`/`13DB`/`13F9`–`13FB`), and PS5 Pro Viola (`13DA`/`13DC`) simultaneously.
+- **KMD (`patches/kmd/0001`–`0019`) — Clean Dual-Flavour Today & Straightforward Single-Binary Unification**:
+  - `BC250_PS5_ENABLE=1` builds the PS5/PS5 Pro KMD (`bc250kmd.sys`), and `BC250_PS5_ENABLE=0` builds the unmodified stock BC-250 KMD path (both verified in `scripts/verify-clean.sh` including `flavour_gate.py` and `kmd_pe.py`).
+  - Most PS5 KMD additions already dispatch at runtime on `Device->Profile` (`BC250_DISPLAY_EXTERNAL_BRIDGE`, `Ps5SplitMirror`, and Viola PCI IDs `13DA`/`13DC`). To merge both flavours into **one single EV-signed `bc250kmd.sys`** without `#ifdef BC250_PS5`, only the remaining compile-time `#if defined(BC250_PS5)` `#else` branches in `psp.c` (direct ucode load vs. PSP ring/TMR), `smu.c` (EMC-managed SMU clock report), `dpaudio_seq.c` (FLAVA3 `DP_SEC_STREAM_ENABLE`), `guard.c` (`g_Ps5Gate` defaults), and `ps5_platform.c` / `dcn_cursor.c` need to key off `Device->Profile->DisplayRoute == BC250_DISPLAY_EXTERNAL_BRIDGE` at runtime.
 
 See [`VERIFICATION.md`](VERIFICATION.md) for the full clean-room and live PS5 hardware test results.

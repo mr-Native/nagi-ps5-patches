@@ -127,10 +127,11 @@ if [ "$PATCHES_ONLY" = "1" ]; then
   exit 0
 fi
 
-echo "[5/6] Building clean bc250kmd.sys ($KMD_VER)..."
-UPSTREAM_REPO="$TMP/kmd" OUT_DIR="$TMP/out" KMD_PKG_VER="$KMD_VER" "$HERE/scripts/apply-and-build.sh" link
+echo "[5/6] Building clean bc250kmd.sys ($KMD_VER) [PS5 + stock BC-250 modes]..."
+UPSTREAM_REPO="$TMP/kmd" OUT_DIR="$TMP/out" KMD_PKG_VER="$KMD_VER" BC250_PS5_ENABLE=1 "$HERE/scripts/apply-and-build.sh" link
+UPSTREAM_REPO="$TMP/kmd" OUT_DIR="$TMP/out-stock" KMD_PKG_VER="$KMD_VER" BC250_PS5_ENABLE=0 "$HERE/scripts/apply-and-build.sh" link
 
-echo "[6/6] Checking guard.obj, versionstamp, flavour_gate, and kmd_pe gates..."
+echo "[6/6] Checking guard.obj, versionstamp, flavour_gate, and kmd_pe gates (PS5 + stock BC-250)..."
 if strings -el "$TMP/out/obj/guard.obj" | grep -q EnableDpAudio; then
   echo "ERROR: EnableDpAudio found in guard.obj!" >&2
   exit 1
@@ -139,4 +140,6 @@ echo "OK: guard.obj clean."
 python3 -B "$TMP/kmd/tools/build/versionstamp.py" show "$TMP/out/bc250kmd.sys"
 python3 "$TMP/kmd/tools/quality/flavour_gate.py" --flavour release --kmd "$TMP/out/bc250kmd.sys" --kmd-only
 python3 "$TMP/kmd/tools/quality/kmd_pe.py" "$TMP/out/bc250kmd.sys" --out "$TMP/out/kmd-pe.json"
+python3 "$TMP/kmd/tools/quality/flavour_gate.py" --flavour release --kmd "$TMP/out-stock/bc250kmd.sys" --kmd-only
+python3 "$TMP/kmd/tools/quality/kmd_pe.py" "$TMP/out-stock/bc250kmd.sys" --out "$TMP/out-stock/kmd-pe.json"
 echo "ALL CLEAN-ROOM CHECKS PASSED."
