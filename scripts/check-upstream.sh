@@ -35,17 +35,17 @@ if git -C "$HERE" remote get-url origin >/dev/null 2>&1; then
   fi
   if [ "$OFFLINE" = "0" ]; then
     git -C "$HERE" fetch origin --quiet 2>/dev/null || true
-  fi
-  BR="$(git -C "$HERE" branch --show-current)"
-  if git -C "$HERE" rev-parse --verify "origin/$BR" >/dev/null 2>&1; then
-    AHEAD="$(git -C "$HERE" rev-list --count "origin/$BR..HEAD")"
-    if [ "$AHEAD" -gt 0 ]; then
-      echo "NAGI GATE FAILED: $HERE has $AHEAD unpushed commit(s) ahead of origin/$BR — push internally first!" >&2
-      exit 1
+    BR="$(git -C "$HERE" branch --show-current)"
+    if git -C "$HERE" rev-parse --verify "origin/$BR" >/dev/null 2>&1; then
+      AHEAD="$(git -C "$HERE" rev-list --count "origin/$BR..HEAD")"
+      if [ "$AHEAD" -gt 0 ]; then
+        echo "NAGI GATE FAILED: $HERE has $AHEAD unpushed commit(s) ahead of origin/$BR — push internally first!" >&2
+        exit 1
+      fi
+    else
+      echo "NOTE    $HERE origin/$BR branch not yet pushed; run: git -C $HERE push -u origin $BR" >&2
+      [ "$REQUIRE_REMOTE" = "1" ] && exit 1
     fi
-  else
-    echo "NOTE    $HERE origin/$BR branch not yet pushed; run: git -C $HERE push -u origin $BR" >&2
-    [ "$REQUIRE_REMOTE" = "1" ] && exit 1
   fi
 else
   echo "NOTE    $HERE has no 'origin' remote configured yet (create internal repo & run: git -C $HERE remote add origin <url> && git -C $HERE push -u origin main)" >&2
