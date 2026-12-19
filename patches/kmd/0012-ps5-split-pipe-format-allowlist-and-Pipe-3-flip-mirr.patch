@@ -1,7 +1,7 @@
-From 5ad9fbe518a34bcd254aa0105e3cc45d84b004c2 Mon Sep 17 00:00:00 2001
+From a98b2d2b93b7bc215e08cdef7506b8b23e2261df Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 16:44:06 +0100
-Subject: [PATCH 12/18] ps5: split-pipe format allowlist and Pipe 3 flip mirror
+Subject: [PATCH 12/19] ps5: split-pipe format allowlist and Pipe 3 flip mirror
 
 ---
  driver/kmd/dcn.c            | 51 +++++++++++++++++++++++++++++++++----
@@ -10,7 +10,7 @@ Subject: [PATCH 12/18] ps5: split-pipe format allowlist and Pipe 3 flip mirror
  3 files changed, 83 insertions(+), 27 deletions(-)
 
 diff --git a/driver/kmd/dcn.c b/driver/kmd/dcn.c
-index 98b894c0..b320e619 100644
+index 98b894c09..b320e6194 100644
 --- a/driver/kmd/dcn.c
 +++ b/driver/kmd/dcn.c
 @@ -619,7 +619,11 @@ static NTSTATUS DcnFlipWriteSequence(_Inout_ BC250_DEVICE* Device, ULONGLONG Tar
@@ -102,7 +102,7 @@ index 98b894c0..b320e619 100644
  }
  
 diff --git a/driver/kmd/gen_regs.py b/driver/kmd/gen_regs.py
-index 345c7a74..f65a4008 100644
+index 345c7a743..f65a4008f 100644
 --- a/driver/kmd/gen_regs.py
 +++ b/driver/kmd/gen_regs.py
 @@ -259,12 +259,13 @@ DCN_WRITE_REGISTERS = ["mmHUBPREQ0_DCSURF_SURFACE_PITCH", "mmOTG0_OTG_MASTER_UPD
@@ -150,7 +150,7 @@ index 345c7a74..f65a4008 100644
  # BD-170 r6, the lab flavour's witnesses: SURFACE_FLIP_INTERRUPT is on DCN_REGISTERS already; named here for a define.
  DCN_PRIVATE_READ_REGISTERS += ["mmHUBPREQ0_DCSURF_SURFACE_FLIP_INTERRUPT"]
 diff --git a/driver/kmd/regs.generated.h b/driver/kmd/regs.generated.h
-index f44f9470..cf3355e6 100644
+index f44f94706..cf3355e61 100644
 --- a/driver/kmd/regs.generated.h
 +++ b/driver/kmd/regs.generated.h
 @@ -82,6 +82,11 @@

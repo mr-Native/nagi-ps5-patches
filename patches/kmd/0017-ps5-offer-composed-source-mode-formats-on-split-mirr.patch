@@ -1,14 +1,14 @@
-From 821a835c3604c3d63305cc8bf5a20e939700a82d Mon Sep 17 00:00:00 2001
+From 8229f898ab0fd7efed06f8735133478908766655 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 03:29:12 +0100
-Subject: [PATCH 17/18] ps5: offer composed source mode formats on split-mirror
+Subject: [PATCH 17/19] ps5: offer composed source mode formats on split-mirror
 
 ---
  driver/kmd/display.c | 7 +++++++
  1 file changed, 7 insertions(+)
 
 diff --git a/driver/kmd/display.c b/driver/kmd/display.c
-index af16ab22..43d465f6 100644
+index af16ab22b..43d465f6a 100644
 --- a/driver/kmd/display.c
 +++ b/driver/kmd/display.c
 @@ -1202,8 +1202,15 @@ static NTSTATUS FillSignalInfo(_In_ const BC250_DEVICE* Device, _Out_ D3DKMDT_VI

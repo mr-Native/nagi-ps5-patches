@@ -1,7 +1,7 @@
-From 8c2ddeb9c6fecdfd388d62bf2e249115dc1427bb Mon Sep 17 00:00:00 2001
+From 4610d7ba762fecea1092db9549630714f222fae8 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:08:43 +0100
-Subject: [PATCH 18/18] ps5: harden 4K120 FRL DISPCLK ladder, DTO modulo, hang
+Subject: [PATCH 18/19] ps5: harden 4K120 FRL DISPCLK ladder, DTO modulo, hang
  pause, and stop RGB reset
 
 ---
@@ -12,7 +12,7 @@ Subject: [PATCH 18/18] ps5: harden 4K120 FRL DISPCLK ladder, DTO modulo, hang
  4 files changed, 56 insertions(+), 14 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index a090c0cf..3547201e 100644
+index 56237e1b3..3f4140d7f 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -833,6 +833,7 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
@@ -24,7 +24,7 @@ index a090c0cf..3547201e 100644
  ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
  ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index c182f9db..2b7c102e 100644
+index c182f9db3..2b7c102e0 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -549,6 +549,9 @@ NTSTATUS Bc250StopDevice(_In_ const PVOID MiniportDeviceContext)
@@ -38,7 +38,7 @@ index c182f9db..2b7c102e 100644
      GfxPrepareStop(device); // halt engines, retain storage through firmware/translation retirement
      PspStop(device);
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
-index 1c2d5795..a61eafbe 100644
+index 1c2d5795b..a61eafbe7 100644
 --- a/driver/kmd/ps5_hpmode.c
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -322,6 +322,7 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
@@ -141,7 +141,7 @@ index 1c2d5795..a61eafbe 100644
  // switches the black test pattern off, so the desktop appears (DPG_CONTROL bit 0, OPP0 back to the MPC).
  void Ps5HpAfterFlip(_Inout_ BC250_DEVICE* Device)
 diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
-index 1fe8f974..924e287b 100644
+index 1fe8f9746..924e287ba 100644
 --- a/driver/kmd/ps5hp/dcn201-dispclk.h
 +++ b/driver/kmd/ps5hp/dcn201-dispclk.h
 @@ -66,10 +66,23 @@ static inline int ps5_dcn201_dispclk_raise(const struct ps5_dcn201_mmio *io,uint

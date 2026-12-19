@@ -1,8 +1,12 @@
 #!/bin/bash
-# check-upstream.sh — Mandatory NAGi (D-Ogi/amdgpu-wddm) stable release & clean-tree check.
-# Fails hard if a newer non-draft, non-prerelease upstream tag exists on GitHub than UPSTREAM.json,
-# if local changes in nagi-ps5-patches are uncommitted, or if origin remote has unpushed commits.
-# Usage: check-upstream.sh [--push] [--require-remote] [--offline]
+# check-upstream.sh — Mandatory NAGi (D-Ogi/amdgpu-wddm) stable release, clean-tree & PSWloader release-link gate.
+# Fails hard if:
+#   1. local changes in nagi-ps5-patches are uncommitted,
+#   2. origin remote is missing or has unpushed commits,
+#   3. --psw-release <VER> is requested and UPSTREAM.json / HEAD commit message / pushed origin tag pswloader-<VER>
+#      do not all explicitly reference <VER> at current HEAD,
+#   4. a newer non-draft, non-prerelease upstream tag exists on GitHub than UPSTREAM.json.
+# Usage: check-upstream.sh [--push] [--require-remote] [--psw-release <VER>] [--offline]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,14 +14,23 @@ UPSTREAM_JSON="$HERE/UPSTREAM.json"
 DO_PUSH=0
 REQUIRE_REMOTE=0
 OFFLINE=0
-for arg in "$@"; do
-  case "$arg" in
-    --push)           DO_PUSH=1 ;;
-    --require-remote) REQUIRE_REMOTE=1 ;;
-    --offline)        OFFLINE=1 ;;
-    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+PSW_RELEASE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --push)           DO_PUSH=1; shift ;;
+    --require-remote) REQUIRE_REMOTE=1; shift ;;
+    --offline)        OFFLINE=1; shift ;;
+    --psw-release)
+      [ $# -ge 2 ] || { echo "Missing argument for --psw-release" >&2; exit 2; }
+      PSW_RELEASE="$2"; REQUIRE_REMOTE=1; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+if [ -n "$PSW_RELEASE" ] && [ "$OFFLINE" = "1" ]; then
+  echo "NAGI GATE FAILED: --offline is forbidden when building a PSWloader release (--psw-release $PSW_RELEASE)!" >&2
+  exit 1
+fi
 
 [ -f "$UPSTREAM_JSON" ] || { echo "MISSING $UPSTREAM_JSON" >&2; exit 1; }
 
@@ -28,31 +41,66 @@ if [ -n "$(git -C "$HERE" status --porcelain)" ]; then
   exit 1
 fi
 
-# 2. Internal remote push sync (auto-push when --push is requested)
+HEAD_SHA="$(git -C "$HERE" rev-parse HEAD)"
+
+# 2. Remote push & tag sync check
 if git -C "$HERE" remote get-url origin >/dev/null 2>&1; then
   if [ "$DO_PUSH" = "1" ]; then
-    git -C "$HERE" push -u origin "$(git -C "$HERE" branch --show-current)"
+    git -C "$HERE" push -u origin "$(git -C "$HERE" branch --show-current)" --follow-tags
   fi
   if [ "$OFFLINE" = "0" ]; then
-    git -C "$HERE" fetch origin --quiet 2>/dev/null || true
+    git -C "$HERE" fetch origin --tags --quiet 2>/dev/null || {
+      echo "NAGI GATE FAILED: could not fetch origin remote for $HERE!" >&2
+      exit 1
+    }
     BR="$(git -C "$HERE" branch --show-current)"
     if git -C "$HERE" rev-parse --verify "origin/$BR" >/dev/null 2>&1; then
       AHEAD="$(git -C "$HERE" rev-list --count "origin/$BR..HEAD")"
       if [ "$AHEAD" -gt 0 ]; then
-        echo "NAGI GATE FAILED: $HERE has $AHEAD unpushed commit(s) ahead of origin/$BR — push internally first!" >&2
+        echo "NAGI GATE FAILED: $HERE has $AHEAD unpushed commit(s) ahead of origin/$BR — push first!" >&2
         exit 1
       fi
     else
-      echo "NOTE    $HERE origin/$BR branch not yet pushed; run: git -C $HERE push -u origin $BR" >&2
-      [ "$REQUIRE_REMOTE" = "1" ] && exit 1
+      echo "NAGI GATE FAILED: $HERE origin/$BR branch not yet pushed!" >&2
+      exit 1
     fi
   fi
 else
-  echo "NOTE    $HERE has no 'origin' remote configured yet (create internal repo & run: git -C $HERE remote add origin <url> && git -C $HERE push -u origin main)" >&2
+  echo "NOTE    $HERE has no 'origin' remote configured" >&2
   [ "$REQUIRE_REMOTE" = "1" ] && exit 1
 fi
 
-# 3. Upstream D-Ogi/amdgpu-wddm latest stable (non-draft, non-prerelease) check
+# 3. Mandatory PSWloader release commit & pushed tag verification
+if [ -n "$PSW_RELEASE" ]; then
+  JSON_REL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pswloader_release",""))' "$UPSTREAM_JSON")"
+  if [ "$JSON_REL" != "$PSW_RELEASE" ]; then
+    echo "NAGI RELEASE-LINK GATE FAILED: UPSTREAM.json pswloader_release='$JSON_REL' != '$PSW_RELEASE'!" >&2
+    exit 1
+  fi
+  HEAD_MSG="$(git -C "$HERE" log -1 --format=%B HEAD)"
+  if ! printf '%s\n' "$HEAD_MSG" | grep -Fq "$PSW_RELEASE"; then
+    echo "NAGI RELEASE-LINK GATE FAILED: HEAD commit ($HEAD_SHA) message in $HERE does not reference '$PSW_RELEASE'!" >&2
+    exit 1
+  fi
+  TAG_NAME="pswloader-${PSW_RELEASE}"
+  if ! git -C "$HERE" rev-parse --verify "refs/tags/${TAG_NAME}^{commit}" >/dev/null 2>&1; then
+    echo "NAGI RELEASE-LINK GATE FAILED: missing git tag '$TAG_NAME' on HEAD ($HEAD_SHA) in $HERE!" >&2
+    exit 1
+  fi
+  TAG_COMMIT="$(git -C "$HERE" rev-parse "refs/tags/${TAG_NAME}^{commit}")"
+  if [ "$TAG_COMMIT" != "$HEAD_SHA" ]; then
+    echo "NAGI RELEASE-LINK GATE FAILED: tag '$TAG_NAME' points to $TAG_COMMIT != HEAD $HEAD_SHA!" >&2
+    exit 1
+  fi
+  REMOTE_TAG_LINES="$(git -C "$HERE" ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
+  if ! printf '%s\n' "$REMOTE_TAG_LINES" | awk '{print $1}' | grep -Fxq "$HEAD_SHA"; then
+    echo "NAGI RELEASE-LINK GATE FAILED: tag '$TAG_NAME' ($HEAD_SHA) is NOT pushed to origin!" >&2
+    exit 1
+  fi
+  echo "OK      nagi-ps5-patches linked & pushed for $PSW_RELEASE (commit ${HEAD_SHA:0:12}, tag $TAG_NAME)"
+fi
+
+# 4. Upstream D-Ogi/amdgpu-wddm latest stable (non-draft, non-prerelease) check
 if [ "$OFFLINE" = "1" ]; then
   echo "SKIP    NAGi online upstream check (--offline)"
   exit 0
@@ -96,7 +144,7 @@ if cur_k is None or lat_k is None:
 if cur_k < lat_k:
     print(
         f"NAGI UPSTREAM UPDATE REQUIRED: local nagi-ps5-patches={cur_tag} < latest stable {latest_tag} ({best.get('published_at','')})\n"
-        f"  -> Update KMD + UMD from https://github.com/{repo}/releases/tag/{latest_tag}, re-generate patches, run scripts/verify-clean.sh, commit & push nagi-ps5-patches!",
+        f"  -> Update KMD + UMD from https://github.com/{repo}/releases/tag/{latest_tag}, re-generate patches, run scripts/verify-clean.sh, commit, tag & push nagi-ps5-patches!",
         file=sys.stderr,
     )
     sys.exit(1)

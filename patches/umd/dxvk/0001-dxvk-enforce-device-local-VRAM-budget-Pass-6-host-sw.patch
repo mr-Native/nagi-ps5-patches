@@ -1,13 +1,13 @@
-From 7741a812ee2af9285d186520f60abf8da4fc107d Mon Sep 17 00:00:00 2001
+From 4cb5312626e8475a901450d58022d58984a47cc8 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
-Date: Wed, 16 Dec 2026 23:12:13 +0100
+Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
  eviction, and async CS worker
 
 ---
  src/d3d11/d3d11_context.cpp     |  92 +++--
  src/d3d11/d3d11_context_def.h   |   2 +
- src/d3d11/d3d11_context_imm.cpp | 401 ++++----------------
+ src/d3d11/d3d11_context_imm.cpp | 118 +++++-
  src/d3d11/d3d11_context_imm.h   |  12 +
  src/d3d11/d3d11_device.cpp      | 177 +++++++--
  src/d3d11/d3d11_device.h        |  17 +
@@ -31,10 +31,10 @@ Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
  src/dxvk/dxvk_queue.h           |  29 ++
  src/dxvk/dxvk_sparse.cpp        |  24 ++
  src/dxvk/dxvk_sparse.h          |  30 ++
- 26 files changed, 1922 insertions(+), 520 deletions(-)
+ 26 files changed, 1973 insertions(+), 186 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
-index 118c35b..bd499aa 100644
+index 118c35bc..bd499aa7 100644
 --- a/src/d3d11/d3d11_context.cpp
 +++ b/src/d3d11/d3d11_context.cpp
 @@ -5877,47 +5877,73 @@ namespace dxvk {
@@ -145,7 +145,7 @@ index 118c35b..bd499aa 100644
    } catch (const DxvkError& e) {
      // UpdateSubresource cannot fail. Its staging or discard allocation
 diff --git a/src/d3d11/d3d11_context_def.h b/src/d3d11/d3d11_context_def.h
-index feabf44..b03d71c 100644
+index feabf448..b03d71cc 100644
 --- a/src/d3d11/d3d11_context_def.h
 +++ b/src/d3d11/d3d11_context_def.h
 @@ -136,6 +136,8 @@ namespace dxvk {
@@ -158,7 +158,7 @@ index feabf44..b03d71c 100644
    };
    
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 706ee6d..823b823 100644
+index 85e387d9..12eb7aa3 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
 @@ -8,6 +8,9 @@
@@ -213,402 +213,128 @@ index 706ee6d..823b823 100644
      } catch (const DxvkError& e) {
        // New storage could not be allocated. The allocation precedes
        // every state change, so the resource is not mapped (bc250).
-@@ -1078,358 +1107,58 @@ namespace dxvk {
-   }
+@@ -1329,6 +1358,10 @@ namespace dxvk {
+           BOOL                        Synchronize) {
+     // Exit early if there's nothing to do
+     if (!GetPendingCsChunks() && !hEvent) {
++      if ((FlushType == GpuFlushType::ExplicitFlush || Synchronize) && m_device->useCsWorkerThread()) {
++        m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++        m_device->flushPendingWorkerSubmits();
++      }
+       if (Synchronize)
+         m_device->waitForSubmission(m_submissionId);
+       return;
+@@ -1336,11 +1369,25 @@ namespace dxvk {
  
+     m_hasPendingUnresolvedPass = false;
  
--  bool D3D11ImmediateContext::WaitForResource(
--    const DxvkPagedResource&                Resource,
--          uint64_t                          SequenceNumber,
--          D3D11_MAP                         MapType,
--          UINT                              MapFlags) {
--    // Determine access type to wait for based on map mode
--    DxvkAccess access = MapType == D3D11_MAP_READ
--      ? DxvkAccess::Write
--      : DxvkAccess::Read;
--    
--    // Wait for any CS chunk using the resource to execute, since
--    // otherwise we cannot accurately determine if the resource is
--    // actually being used by the GPU right now.
--    if (!Resource.isInUse(access)) {
--      SynchronizeCsThread(SequenceNumber);
--
--      if (!Resource.isInUse(access))
--        return true;
--    }
--
--    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture))) {
--      m_flushReason = str::format("Map ", Resource.getDebugName(), " (MAP",
--        MapType != D3D11_MAP_WRITE ? "_READ" : "",
--        MapType != D3D11_MAP_READ ? "_WRITE" : "", ")");
--    }
--
--    if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) {
--      // We don't have to wait, but misbehaving games may
--      // still try to spin on `Map` until the resource is
--      // idle, so we should flush pending commands
--      ConsiderFlush(GpuFlushType::ImplicitSynchronization);
--      return false;
--    } else {
--      // Make sure pending commands using the resource get
--      // executed on the the GPU if we have to wait for it
--      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
--      SynchronizeCsThread(SequenceNumber);
--
--      m_device->waitForResource(Resource, access);
--      return true;
--    }
--  }
--
--
--  void D3D11ImmediateContext::InjectCsChunk(
--          DxvkCsQueue                 Queue,
--          DxvkCsChunkRef&&            Chunk,
--          bool                        Synchronize) {
--    // Do not update the sequence number when emitting a chunk
--    // from an external source since that would break tracking
--    m_csThread.injectChunk(Queue, std::move(Chunk), Synchronize);
--  }
--
--
--  void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
--    // Flush init commands so that the CS thread
--    // can processe them before the first use.
--    m_parent->FlushInitCommands();
--
--    m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
--  }
--
--
--  void D3D11ImmediateContext::TrackTextureSequenceNumber(
--          D3D11CommonTexture*         pResource,
--          UINT                        Subresource) {
--    uint64_t sequenceNumber = GetCurrentSequenceNumber();
--    pResource->TrackSequenceNumber(Subresource, sequenceNumber);
--
--    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
--  }
--
--
--  void D3D11ImmediateContext::TrackBufferSequenceNumber(
--          D3D11Buffer*                pResource) {
--    uint64_t sequenceNumber = GetCurrentSequenceNumber();
--    pResource->TrackSequenceNumber(sequenceNumber);
--
--    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
--  }
--
--
--  uint64_t D3D11ImmediateContext::GetCurrentSequenceNumber() {
--    // We do not flush empty chunks, so if we are tracking a resource
--    // immediately after a flush, we need to use the sequence number
--    // of the previously submitted chunk to prevent deadlocks.
--    return m_csChunk->empty() ? m_csSeqNum : m_csSeqNum + 1;
--  }
--
--
--  uint64_t D3D11ImmediateContext::GetPendingCsChunks() {
--    return GetCurrentSequenceNumber() - m_flushSeqNum;
--  }
--
--
--  void D3D11ImmediateContext::ApplyDirtyNullBindings() {
--    // At the end of a submission, set all bindings that have not been applied yet
--    // to null on the DXVK context. This way, we avoid keeping resources alive that
--    // are bound to the DXVK context but not to the immediate context.
--    //
--    // Note: This requires that all methods that may modify dirty bindings on the
--    // DXVK context also reset the corresponding dirty bits *before* performing the
--    // bind operation, or otherwise an implicit flush can potentially override them.
--    auto& dirtyState = m_state.lazy.bindingsDirty;
--
--    EmitCs<false>([
--      cDirtyState = dirtyState
--    ] (DxvkContext* ctx) {
--      for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++) {
--        auto dxStage = D3D11ShaderType(i);
--        auto vkStage = GetShaderStage(dxStage);
--
--        // Unbind all dirty constant buffers
--        auto cbvSlot = D3D11ShaderResourceMapping::computeCbvBinding(dxStage, 0);
--
--        for (uint32_t index : bit::BitMask(cDirtyState[dxStage].cbvMask))
--          ctx->bindUniformBuffer(vkStage, cbvSlot + index, DxvkBufferSlice());
--
--        // Unbind all dirty samplers
--        auto samplerSlot = D3D11ShaderResourceMapping::computeSamplerBinding(dxStage, 0);
--
--        for (uint32_t index : bit::BitMask(cDirtyState[dxStage].samplerMask))
--          ctx->bindResourceSampler(vkStage, samplerSlot + index, nullptr);
--
--        // Unbind all dirty shader resource views
--        auto srvSlot = D3D11ShaderResourceMapping::computeSrvBinding(dxStage, 0);
--
--        for (uint32_t m = 0; m < cDirtyState[dxStage].srvMask.size(); m++) {
--          for (uint32_t index : bit::BitMask(cDirtyState[dxStage].srvMask[m]))
--            ctx->bindResourceImageView(vkStage, srvSlot + index + m * 64u, nullptr);
--        }
--
--        // Unbind all dirty unordered access views
--        VkShaderStageFlags uavStages = 0u;
--
--        if (dxStage == D3D11ShaderType::eCompute)
--          uavStages = VK_SHADER_STAGE_COMPUTE_BIT;
--        else if (dxStage == D3D11ShaderType::ePixel)
--          uavStages = VK_SHADER_STAGE_ALL_GRAPHICS;
--
--        if (uavStages) {
--          auto uavSlot = D3D11ShaderResourceMapping::computeUavBinding(dxStage, 0);
--          auto ctrSlot = D3D11ShaderResourceMapping::computeUavCounterBinding(dxStage, 0);
--
--          for (uint32_t index : bit::BitMask(cDirtyState[dxStage].uavMask)) {
--            ctx->bindResourceImageView(vkStage, uavSlot + index, nullptr);
--            ctx->bindResourceBufferView(vkStage, ctrSlot + index, nullptr);
--          }
--        }
--      }
--    });
--
--    // Since we set the DXVK context bindings to null, any bindings that are null
--    // on the D3D context are no longer dirty, so we can clear the respective bits.
--    for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++) {
--      auto stage = D3D11ShaderType(i);
--
--      for (uint32_t index : bit::BitMask(dirtyState[stage].cbvMask)) {
--        if (!m_state.cbv[stage].buffers[index].buffer.ptr())
--          dirtyState[stage].cbvMask &= ~(1u << index);
--      }
--
--      for (uint32_t index : bit::BitMask(dirtyState[stage].samplerMask)) {
--        if (!m_state.samplers[stage].samplers[index])
--          dirtyState[stage].samplerMask &= ~(1u << index);
--      }
--
--      for (uint32_t m = 0; m < dirtyState[stage].srvMask.size(); m++) {
--        for (uint32_t index : bit::BitMask(dirtyState[stage].srvMask[m])) {
--          if (!m_state.srv[stage].views[index + m * 64u].ptr())
--            dirtyState[stage].srvMask[m] &= ~(uint64_t(1u) << index);
--        }
--      }
--
--      if (stage == D3D11ShaderType::eCompute || stage == D3D11ShaderType::ePixel) {
--        auto& uavs = stage == D3D11ShaderType::eCompute ? m_state.uav.views : m_state.om.uavs;
--
--        for (uint32_t index : bit::BitMask(dirtyState[stage].uavMask)) {
--          if (!uavs[index].ptr())
--            dirtyState[stage].uavMask &= ~(uint64_t(1u) << index);
--        }
--      }
--
--      if (dirtyState[stage].empty())
--        m_state.lazy.shadersDirty.clr(stage);
--    }
--  }
--
--
--  void D3D11ImmediateContext::ConsiderFlush(
--          GpuFlushType                FlushType) {
--    // In stress test mode, behave as if this would always flush
--    if (DebugLazyBinding == Tristate::True)
--      ApplyDirtyNullBindings();
--
--    // A synchronization request comes from a poll that the application may repeat
--    // without submitting anything else (GetData, Map with DO_NOT_WAIT). In inline
--    // mode nothing else retires completed submissions then, and the submission
--    // fence below would keep the GPU busy forever: the heuristic would never flush
--    // the commands the application waits for (BD-214).
--    if (FlushType == GpuFlushType::ImplicitSynchronization)
--      m_device->retireCompletedSubmissions();
--
--    uint64_t chunkId = GetCurrentSequenceNumber();
--    uint64_t submissionId = m_submissionFence->value();
--
--    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost))
--      ExecuteFlush(FlushType, nullptr, false);
--  }
--
--
--  void D3D11ImmediateContext::ExecuteFlush(
--          GpuFlushType                FlushType,
--          HANDLE                      hEvent,
--          BOOL                        Synchronize) {
--    // Exit early if there's nothing to do
--    if (!GetPendingCsChunks() && !hEvent) {
--      if (Synchronize)
--        m_device->waitForSubmission(m_submissionId);
--      return;
--    }
++    // Drain any CS-worker submissions accumulated before queuing another flush
++    if (m_device->useCsWorkerThread() && m_device->getPendingWorkerSubmits() > 0)
++      m_device->retireCompletedSubmissions();
++
+     // Throttle submissions to avoid queueing up too many command
+     // buffers in case the app never presents
+-    if (m_submissionId >= MaxNumQueuedCommandBuffers)
++    if (m_submissionId >= MaxNumQueuedCommandBuffers) {
+       m_device->waitForSubmission(m_submissionId - MaxNumQueuedCommandBuffers);
+ 
++      if (m_device->useCsWorkerThread()
++       && m_submissionFence->value() + MaxNumQueuedCommandBuffers <= m_submissionId) {
++        m_device->retireCompletedSubmissions();
++        if (m_submissionFence->value() + MaxNumQueuedCommandBuffers <= m_submissionId) {
++          m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++          m_device->drainQueuedInlineSubmissions(MaxNumQueuedCommandBuffers - 1);
++        }
++      }
++    }
++
+     // Unbind unused resources
+     ApplyDirtyNullBindings();
+ 
+@@ -1374,6 +1421,14 @@ namespace dxvk {
+     m_flushSeqNum = m_csSeqNum;
+     m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
+ 
++    // Flush tracker & worker submits when an explicit flush/present or sync runs
++    if (FlushType == GpuFlushType::ExplicitFlush || Synchronize) {
++      if (m_device->useCsWorkerThread()) {
++        m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++        m_device->flushPendingWorkerSubmits();
++      }
++    }
++
+     // If necessary, block calling thread until the
+     // Vulkan queue submission is performed.
+     if (Synchronize)
+@@ -1463,7 +1518,66 @@ namespace dxvk {
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = hEvent ? "Explicit Flush (with event)" : "Explicit Flush";
+ 
++    if (m_parent->HasPendingInitCommands() && !GetPendingCsChunks())
++      m_parent->SubmitInitCommands();
++
+     ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, m_parent->Is11on12Device());
++    m_device->retireCompletedSubmissions();
++  }
++
++
 +  void D3D11ImmediateContext::ForceFlushForMemoryPressure() {
 +    if (m_parent->HasPendingInitCommands())
 +      m_parent->SubmitInitCommands();
- 
--    m_hasPendingUnresolvedPass = false;
--
--    // Throttle submissions to avoid queueing up too many command
--    // buffers in case the app never presents
--    if (m_submissionId >= MaxNumQueuedCommandBuffers)
--      m_device->waitForSubmission(m_submissionId - MaxNumQueuedCommandBuffers);
--
--    // Unbind unused resources
--    ApplyDirtyNullBindings();
--
--    // Signal the submission fence and flush the command list
--    uint64_t submissionId = ++m_submissionId;
--    m_flushCount.store(submissionId, std::memory_order_release);
++
 +    {
 +      D3D10DeviceLock lock = LockContext();
- 
--    if (hEvent) {
--      m_submissionFence->setCallback(submissionId, [hEvent] {
--        SetEvent(hEvent);
--      });
++
 +      if (GetPendingCsChunks())
 +        ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
 +      else
 +        ResetStagingBuffer();
-     }
- 
--    EmitCs<false>([
--      cSubmissionFence  = m_submissionFence,
--      cSubmissionId     = submissionId,
--      cStagingFence     = m_stagingBufferFence,
--      cStagingMemory    = GetStagingMemoryStatistics().allocatedTotal,
--      cFlushReason      = std::exchange(m_flushReason, std::string())
--    ] (DxvkContext* ctx) {
--      auto debugLabel = vk::makeLabel(0xff5959, cFlushReason.c_str());
--
--      ctx->signal(cSubmissionFence, cSubmissionId);
--      ctx->signal(cStagingFence, cStagingMemory);
--      ctx->flushCommandList(&debugLabel, cSubmissionId);
--    });
--
--    FlushCsChunk();
--
--    // Notify flush tracker about the flush
--    m_flushSeqNum = m_csSeqNum;
--    m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
--
--    // If necessary, block calling thread until the
--    // Vulkan queue submission is performed.
--    if (Synchronize)
--      m_device->waitForSubmission(submissionId);
--
--    // Free local staging buffer so that we don't
--    // end up with a persistent allocation
--    ResetStagingBuffer();
--
--    // Reset counter for discarded memory in flight
--    m_discardMemoryOnFlush = m_discardMemoryCounter;
--
--    // Reset GPU execution cost estimate
--    m_estimatedCost = 0u;
--
--    // Notify the device that the context has been flushed,
--    // this resets some resource initialization heuristics.
--    m_parent->NotifyContextFlush();
++    }
++
 +    m_device->retireCompletedSubmissions();
-   }
- 
- 
--  void D3D11ImmediateContext::ThrottleAllocation() {
--    DxvkStagingBufferStats stats = GetStagingMemoryStatistics();
--
--    VkDeviceSize stagingMemoryInFlight = stats.allocatedTotal - m_stagingBufferFence->value();
++  }
++
++
 +  void D3D11ImmediateContext::FlushOnOomLocked() {
 +    if (m_parent->HasPendingInitCommands())
 +      m_parent->SubmitInitCommands();
- 
--    if (stagingMemoryInFlight > stats.allocatedSinceLastReset + D3D11Initializer::MaxMemoryInFlight) {
--      // Stall calling thread to avoid situation where we keep growing the staging
--      // buffer indefinitely, but ignore the newly allocated amount so that we don't
--      // wait for the GPU to go fully idle in case of a large allocation.
++
 +    if (GetPendingCsChunks())
-       ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
++      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
 +    else
 +      ResetStagingBuffer();
- 
--      m_device->waitForFence(*m_stagingBufferFence, stats.allocatedTotal -
--        stats.allocatedSinceLastReset - D3D11Initializer::MaxMemoryInFlight);
--    } else if (stats.allocatedSinceLastReset >= D3D11Initializer::MaxMemoryPerSubmission) {
--      // Flush somewhat aggressively if there's a lot of memory in flight
--      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
--    }
--  }
--
--
--  void D3D11ImmediateContext::ThrottleDiscard(
--          VkDeviceSize                Size) {
--    m_discardMemoryCounter += Size;
--
--    if (m_discardMemoryCounter - m_discardMemoryOnFlush >= D3D11Initializer::MaxMemoryPerSubmission)
--      ThrottleAllocation();
++
 +    m_device->waitForIdle();
 +    m_device->trimMemory();
-   }
- 
- 
--  void D3D11ImmediateContext::NotifyRenderPassBoundary(bool IsMultisampled) {
--    // Doing this makes it less likely to flush during render passes
--    ConsiderFlush(GpuFlushType::ImplicitWeakHint);
--
--    if (m_device->perfHints().preferRenderPassOps) {
--      // Make sure that explicit flushes get ignored until the next resolve
--      m_hasPendingUnresolvedPass = m_hasPendingUnresolvedPass || IsMultisampled;
++  }
++
++
 +  VkDeviceSize D3D11ImmediateContext::EvictColdImagesToHostRam(
 +          VkDeviceSize              targetBytes,
 +          bool                      emergency,
 +          DxvkHostEvictHeap         heapFilter) {
 +    if (m_parent->HasPendingInitCommands())
 +      m_parent->SubmitInitCommands();
- 
--      // On tilers, we want to avoid submitting during a render pass or a sequence
--      // of render passes as much as possible, but if a submission request has been
--      // rejected before, we should do it now in order to avoid read-back delays.
--      GpuFlushType pending = m_flushTracker.getPendingType();
++
 +    VkDeviceSize freed = 0u;
 +    {
 +      D3D10DeviceLock lock = LockContext();
- 
--      if (pending != GpuFlushType::None)
--        ExecuteFlush(pending, nullptr, false);
++
 +      FlushCsChunk();
 +      m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
 +      m_device->flushPendingWorkerSubmits();
 +      freed = m_csThread.context()->evictColdImagesToHostRam(targetBytes, emergency, nullptr, heapFilter);
 +      m_device->flushPendingWorkerSubmits();
 +      ResetStagingBuffer();
-     }
--  }
--
--
--  void D3D11ImmediateContext::NotifyResolve() {
--    m_hasPendingUnresolvedPass = false;
--  }
--
--
--  void D3D11ImmediateContext::RequestFlush(
--          D3D11_CONTEXT_TYPE          ContextType,
--          HANDLE                      hEvent) {
--    D3D10DeviceLock lock = LockContext();
--
--    // If we're in tiler mode and a render pass hasn't been resolved yet,
--    // ignore explicit flushes. This is a very dirty heuristic to work
--    // around some Unity Engine performance issues.
--    if (!m_parent->Is11on12Device() && !hEvent
--     && (m_hasPendingUnresolvedPass || m_parent->GetOptions()->ignoreExplicitFlush))
--      return;
--
--    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
--      m_flushReason = hEvent ? "Explicit Flush (with event)" : "Explicit Flush";
- 
--    ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, m_parent->Is11on12Device());
++    }
++
 +    m_device->retireCompletedSubmissions();
 +    return freed;
    }
  
  
 diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
-index 94db979..d0d94c3 100644
+index 94db979a..d0d94c31 100644
 --- a/src/d3d11/d3d11_context_imm.h
 +++ b/src/d3d11/d3d11_context_imm.h
 @@ -214,6 +214,18 @@ namespace dxvk {
@@ -631,7 +357,7 @@ index 94db979..d0d94c3 100644
  
      DxvkCsThread            m_csThread;
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 38cccd8..84a8ade 100644
+index 4b2d05d3..e06b814d 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -69,6 +69,109 @@ namespace dxvk {
@@ -823,7 +549,7 @@ index 38cccd8..84a8ade 100644
    }
  
    
-@@ -338,15 +441,15 @@ namespace dxvk {
+@@ -336,15 +439,15 @@ namespace dxvk {
      if (!ppTexture3D)
        return S_FALSE;
        
@@ -849,7 +575,7 @@ index 38cccd8..84a8ade 100644
    
    
 diff --git a/src/d3d11/d3d11_device.h b/src/d3d11/d3d11_device.h
-index 152539e..968a453 100644
+index 152539eb..968a4538 100644
 --- a/src/d3d11/d3d11_device.h
 +++ b/src/d3d11/d3d11_device.h
 @@ -428,6 +428,10 @@ namespace dxvk {
@@ -891,7 +617,7 @@ index 152539e..968a453 100644
        const Rc<DxvkDevice>&             Device,
        const D3D11Options&               Options);
 diff --git a/src/d3d11/d3d11_initializer.cpp b/src/d3d11/d3d11_initializer.cpp
-index 21046b6..1532394 100644
+index 21046b6d..15323940 100644
 --- a/src/d3d11/d3d11_initializer.cpp
 +++ b/src/d3d11/d3d11_initializer.cpp
 @@ -134,11 +134,12 @@ namespace dxvk {
@@ -945,7 +671,7 @@ index 21046b6..1532394 100644
  
  }
 diff --git a/src/d3d11/d3d11_initializer.h b/src/d3d11/d3d11_initializer.h
-index 80d5fc2..56e433e 100644
+index 80d5fc26..56e433eb 100644
 --- a/src/d3d11/d3d11_initializer.h
 +++ b/src/d3d11/d3d11_initializer.h
 @@ -48,6 +48,11 @@ namespace dxvk {
@@ -985,7 +711,7 @@ index 80d5fc2..56e433e 100644
        if (stagingSize) {
          // Unconditionally signal staging memory so that we don't
 diff --git a/src/ddi/ddi_device.cpp b/src/ddi/ddi_device.cpp
-index bdc019c..8fa910b 100644
+index bdc019c2..8fa910bd 100644
 --- a/src/ddi/ddi_device.cpp
 +++ b/src/ddi/ddi_device.cpp
 @@ -1447,7 +1447,7 @@ namespace dxvk::ddi {
@@ -1007,7 +733,7 @@ index bdc019c..8fa910b 100644
          }
  
 diff --git a/src/ddi/ddi_memory_report.cpp b/src/ddi/ddi_memory_report.cpp
-index fcb028a..4d115fc 100644
+index fcb028ae..4d115fca 100644
 --- a/src/ddi/ddi_memory_report.cpp
 +++ b/src/ddi/ddi_memory_report.cpp
 @@ -240,6 +240,8 @@ namespace dxvk::ddi {
@@ -1065,7 +791,7 @@ index fcb028a..4d115fc 100644
        object->setStorageObserver(nullptr);
        object = nullptr;
 diff --git a/src/ddi/ddi_memory_report.h b/src/ddi/ddi_memory_report.h
-index 597267c..6cc54f2 100644
+index 597267ca..6cc54f24 100644
 --- a/src/ddi/ddi_memory_report.h
 +++ b/src/ddi/ddi_memory_report.h
 @@ -135,6 +135,10 @@ namespace dxvk::ddi {
@@ -1088,7 +814,7 @@ index 597267c..6cc54f2 100644
        std::atomic<uint32_t>   m_count      = { 0u };
        std::unique_ptr<SharedMapping[]> m_shared;
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 07e8201..b475d91 100644
+index 8ad8c9ac..c77ba3f8 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
 @@ -1,7 +1,9 @@
@@ -1214,7 +940,7 @@ index 07e8201..b475d91 100644
      endCurrentPass(true);
  
      DxvkResourceAccess access;
-@@ -1611,7 +1649,10 @@ namespace dxvk {
+@@ -1678,7 +1716,10 @@ namespace dxvk {
            VkFilter                  filter) {
      if (imageView->info().mipCount <= 1)
        return;
@@ -1226,7 +952,7 @@ index 07e8201..b475d91 100644
      this->endCurrentPass(true);
  
      // Check whether we can use the single-pass mip gen compute shader. Its main
-@@ -1730,6 +1771,13 @@ namespace dxvk {
+@@ -1797,6 +1838,13 @@ namespace dxvk {
            Rc<DxvkResourceAllocation>&& slice,
      const DxvkImageUsageInfo&       usageInfo,
            VkImageLayout             layout) {
@@ -1240,7 +966,7 @@ index 07e8201..b475d91 100644
      VkImageUsageFlags usage = image->info().usage;
  
      // Invalidate active image descriptors
-@@ -1801,6 +1849,9 @@ namespace dxvk {
+@@ -1869,6 +1917,9 @@ namespace dxvk {
    bool DxvkContext::ensureImageCompatibility(
      const Rc<DxvkImage>&            image,
      const DxvkImageUsageInfo&       usageInfo) {
@@ -1250,7 +976,7 @@ index 07e8201..b475d91 100644
      // Check whether image usage, flags and view formats are supported.
      // If any of these are false, we need to create a new image.
      bool isUsageAndFormatCompatible = (image->info().usage & usageInfo.usage) == usageInfo.usage
-@@ -2188,6 +2239,11 @@ namespace dxvk {
+@@ -2256,6 +2307,11 @@ namespace dxvk {
            VkFormat                  format,
            VkResolveModeFlagBits     mode,
            VkResolveModeFlagBits     stencilMode) {
@@ -1262,7 +988,7 @@ index 07e8201..b475d91 100644
      auto formatInfo = lookupFormatInfo(format);
  
      // Normalize resolve modes to available subresources
-@@ -2292,6 +2348,9 @@ namespace dxvk {
+@@ -2360,6 +2416,9 @@ namespace dxvk {
      const VkImageSubresourceRange&  dstSubresources,
            VkImageLayout             srcLayout,
            VkImageLayout             dstLayout) {
@@ -1272,7 +998,7 @@ index 07e8201..b475d91 100644
      this->endCurrentPass(false);
  
      if (srcLayout != dstLayout) {
-@@ -3107,6 +3166,9 @@ namespace dxvk {
+@@ -3179,6 +3238,9 @@ namespace dxvk {
            VkDeviceSize              sourceOffset,
            VkDeviceSize              subresourceAlignment,
            VkFormat                  format) {
@@ -1282,7 +1008,7 @@ index 07e8201..b475d91 100644
      // Always use framebuffer path for depth-stencil images since we know
      // they are writeable and can't use Vulkan transfer queues. Stencil
      // data is interleaved and needs to be decoded manually anyway.
-@@ -9159,6 +9221,8 @@ namespace dxvk {
+@@ -9237,6 +9299,8 @@ namespace dxvk {
  
      for (size_t i = 0u; i < imageCount; i++) {
        const auto& e = imageInfos[i];
@@ -1291,7 +1017,7 @@ index 07e8201..b475d91 100644
        m_cmd->track(e.image, DxvkAccess::Move);
  
        if (e.image->isInitialized(e.image->getAvailableSubresources())) {
-@@ -9202,6 +9266,8 @@ namespace dxvk {
+@@ -9280,6 +9344,8 @@ namespace dxvk {
      for (size_t i = 0; i < imageCount; i++) {
        const auto& info = imageInfos[i];
        auto oldStorage = info.image->storage();
@@ -1300,7 +1026,7 @@ index 07e8201..b475d91 100644
  
        // The source image may only be partially initialized. Ignore any subresources
        // that aren't, but try to do process as much in one go as possible.
-@@ -9320,6 +9386,8 @@ namespace dxvk {
+@@ -9398,6 +9464,8 @@ namespace dxvk {
      for (size_t i = 0; i < imageCount; i++) {
        const auto& info = imageInfos[i];
        auto oldStorage = info.image->storage();
@@ -1309,7 +1035,7 @@ index 07e8201..b475d91 100644
  
        VkImageLayout finalLayout = info.usageInfo.layout ? info.usageInfo.layout : info.image->info().layout;
  
-@@ -9444,6 +9512,13 @@ namespace dxvk {
+@@ -9522,6 +9590,13 @@ namespace dxvk {
      // for them based on the mode selected by the allocator. Failures here are
      // not fatal, but may lead to weird behaviour down the line - ignore for now.
      for (const auto& e : resourceList) {
@@ -1323,7 +1049,7 @@ index 07e8201..b475d91 100644
        auto storage = e.resource->relocateStorage(e.mode);
  
        if (!storage) {
-@@ -9696,7 +9771,7 @@ namespace dxvk {
+@@ -9776,7 +9851,7 @@ namespace dxvk {
  
  
    void DxvkContext::endCurrentCommands() {
@@ -1332,7 +1058,7 @@ index 07e8201..b475d91 100644
  
      prepareSharedImages();
  
-@@ -11338,4 +11413,441 @@ namespace dxvk {
+@@ -11420,4 +11495,441 @@ namespace dxvk {
      }
    }
  
@@ -1775,10 +1501,10 @@ index 07e8201..b475d91 100644
 +
  }
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index aff09ae..2d1887c 100644
+index 7fcd2b61..84bc5c7c 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
-@@ -121,6 +121,14 @@ namespace dxvk {
+@@ -134,6 +134,14 @@ namespace dxvk {
      void bindRenderTargets(
              DxvkRenderTargets&&   targets,
              VkImageAspectFlags    feedbackLoop) {
@@ -1793,7 +1519,7 @@ index aff09ae..2d1887c 100644
        if (likely(m_state.om.renderTargets != targets)) {
          m_state.om.renderTargets = std::move(targets);
          m_flags.set(DxvkContextFlag::GpDirtyRenderTargets);
-@@ -232,6 +240,9 @@ namespace dxvk {
+@@ -245,6 +253,9 @@ namespace dxvk {
              VkShaderStageFlags    stages,
              uint32_t              slot,
              Rc<DxvkImageView>&&   view) {
@@ -1803,7 +1529,7 @@ index aff09ae..2d1887c 100644
        if (likely(m_resources[slot].imageView != view || m_resources[slot].bufferView)) {
          m_resources[slot].bufferView = nullptr;
          m_resources[slot].imageView = std::move(view);
-@@ -1340,6 +1351,15 @@ namespace dxvk {
+@@ -1375,6 +1386,15 @@ namespace dxvk {
       */
      void setDebugName(const Rc<DxvkPagedResource>& resource, const char* name);
  
@@ -1820,7 +1546,7 @@ index aff09ae..2d1887c 100644
      
      Rc<DxvkDevice>          m_device;
 diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
-index a8a140a..e5aa6de 100644
+index a8a140a3..e5aa6de5 100644
 --- a/src/dxvk/dxvk_cs.cpp
 +++ b/src/dxvk/dxvk_cs.cpp
 @@ -99,7 +99,7 @@ namespace dxvk {
@@ -1924,11 +1650,11 @@ index a8a140a..e5aa6de 100644
      // them in order to potentially reduce lock contention.
      std::vector<DxvkCsQueuedChunk> ordered;
 diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
-index 03f0351..b6c5df2 100644
+index 3dfed4b7..82bd79a7 100644
 --- a/src/dxvk/dxvk_cs.h
 +++ b/src/dxvk/dxvk_cs.h
-@@ -569,6 +569,10 @@ namespace dxvk {
-       return m_seqOrdered.load();
+@@ -577,6 +577,10 @@ namespace dxvk {
+       return m_context->pendingResourceOps();
      }
  
 +    DxvkContext* context() const {
@@ -1939,7 +1665,7 @@ index 03f0351..b6c5df2 100644
  
      Rc<DxvkDevice>              m_device;
 diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
-index 8937fcc..6ebdb01 100644
+index 8937fcc4..6ebdb013 100644
 --- a/src/dxvk/dxvk_device.cpp
 +++ b/src/dxvk/dxvk_device.cpp
 @@ -4,7 +4,29 @@
@@ -2055,7 +1781,7 @@ index 8937fcc..6ebdb01 100644
      if (resource.isInUse(access)) {
        auto t0 = dxvk::high_resolution_clock::now();
 diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
-index 9dc149e..c112475 100644
+index 9dc149e2..c1124754 100644
 --- a/src/dxvk/dxvk_device.h
 +++ b/src/dxvk/dxvk_device.h
 @@ -120,6 +120,37 @@ namespace dxvk {
@@ -2122,7 +1848,7 @@ index 9dc149e..c112475 100644
      Rc<DxvkInstance>            m_instance;
      Rc<DxvkAdapter>             m_adapter;
 diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
-index 0182b73..ef9f559 100644
+index 0182b731..ef9f5593 100644
 --- a/src/dxvk/dxvk_device_info.cpp
 +++ b/src/dxvk/dxvk_device_info.cpp
 @@ -102,6 +102,12 @@ namespace dxvk {
@@ -2162,7 +1888,7 @@ index 0182b73..ef9f559 100644
        // Enable any supported feature that we know about
        if ((*f.featureEnabled = *f.featureSupported)) {
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
-index 25ac8ab..cd9e5ce 100644
+index 25ac8ab4..cd9e5ce9 100644
 --- a/src/dxvk/dxvk_image.cpp
 +++ b/src/dxvk/dxvk_image.cpp
 @@ -1,3 +1,5 @@
@@ -2289,7 +2015,7 @@ index 25ac8ab..cd9e5ce 100644
    }
  
 diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
-index 312a8a6..e80ecfb 100644
+index 312a8a6d..e80ecfb2 100644
 --- a/src/dxvk/dxvk_image.h
 +++ b/src/dxvk/dxvk_image.h
 @@ -9,6 +9,13 @@
@@ -2341,7 +2067,7 @@ index 312a8a6..e80ecfb 100644
  
      VkImageLayout               m_globalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
-index 9b7fce7..1da99e2 100644
+index 9b7fce7a..1da99e25 100644
 --- a/src/dxvk/dxvk_memory.cpp
 +++ b/src/dxvk/dxvk_memory.cpp
 @@ -1,7 +1,16 @@
@@ -3164,7 +2890,7 @@ index 9b7fce7..1da99e2 100644
 +
  }
 diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
-index 40e7375..77ab35f 100644
+index 40e73752..77ab35fb 100644
 --- a/src/dxvk/dxvk_memory.h
 +++ b/src/dxvk/dxvk_memory.h
 @@ -18,8 +18,70 @@ namespace dxvk {
@@ -3313,7 +3039,7 @@ index 40e7375..77ab35f 100644
              uint32_t              heapIndex);
  
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index ffaa597..2bd2d08 100644
+index ffaa5978..2bd2d086 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
 @@ -50,6 +50,7 @@ namespace dxvk {
@@ -3432,7 +3158,7 @@ index ffaa597..2bd2d08 100644
      env::setThreadName("dxvk-submit");
  
 diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
-index e7a418a..f92ef61 100644
+index e7a418a4..f92ef61f 100644
 --- a/src/dxvk/dxvk_queue.h
 +++ b/src/dxvk/dxvk_queue.h
 @@ -138,6 +138,7 @@ namespace dxvk {
@@ -3493,7 +3219,7 @@ index e7a418a..f92ef61 100644
      dxvk::thread                m_finishThread;
  
 diff --git a/src/dxvk/dxvk_sparse.cpp b/src/dxvk/dxvk_sparse.cpp
-index 852a67c..d31b060 100644
+index 852a67cc..d31b0608 100644
 --- a/src/dxvk/dxvk_sparse.cpp
 +++ b/src/dxvk/dxvk_sparse.cpp
 @@ -9,6 +9,30 @@
@@ -3528,7 +3254,7 @@ index 852a67c..d31b060 100644
  
    DxvkPagedResource::~DxvkPagedResource() {
 diff --git a/src/dxvk/dxvk_sparse.h b/src/dxvk/dxvk_sparse.h
-index 1dacd92..f4bdadd 100644
+index 1dacd92d..f4bdadd8 100644
 --- a/src/dxvk/dxvk_sparse.h
 +++ b/src/dxvk/dxvk_sparse.h
 @@ -626,6 +626,9 @@ namespace dxvk {

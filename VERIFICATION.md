@@ -1,34 +1,35 @@
 # Verification Record
 
-- **Upstream Base**: `D-Ogi/amdgpu-wddm` (`v0.7.216.119-tester.39v7`, commit `eaa04353f5a9383e7d8dd3d42bd37495c79b5d61`)
-- **KMD Target Version**: `0.7.216.1318` (`FileVersion: 40.7.216.1318`, `ProductVersion: 40.7.216.1318`)
-- **UMD Stack Version**: `40.7.216.119` (all 24 DriverStore UMD DLLs built & stamped against `39v7` base + M14C v3 PE Authenticode SHA-256 config rebind)
+- **PSWloader Release**: `PSWloader v1.4-PRE2.1` (tag `pswloader-v1.4-PRE2.1`)
+- **Upstream Base**: `D-Ogi/amdgpu-wddm` (`v0.7.216.120-tester.39v8`, commit `00f1620a724196cf3bcd5407df071fb417ea6fc7`)
+- **KMD Target Version**: `0.7.216.1319` (`FileVersion: 40.7.216.1319`, `ProductVersion: 40.7.216.1319`)
+- **UMD Stack Version**: `40.7.216.120` (all 24 DriverStore UMD DLLs built & stamped against `39v8` base + M14C v3 PE Authenticode SHA-256 config rebind)
 - **Status**: Clean-room KMD + UMD patch series, host unit tests, PE/flavour gates, reproducible `bc250kmd.sys` build, and live PlayStation 5 hardware/gaming tests passed.
 
 ## Clean-Room Build & Verification (`scripts/verify-clean.sh`)
 
 - `[1/6]` **Leak Scan**: `0` personal/lab leaks across all patches, scripts, and metadata.
-- `[2/6]` **KMD Patch Series (`patches/kmd/0001`-`0019`)**: All 19 patches apply cleanly via `git am` onto `D-Ogi/amdgpu-wddm` `eaa04353f5a9383e7d8dd3d42bd37495c79b5d61`.
+- `[2/6]` **KMD Patch Series (`patches/kmd/0001`-`0019`)**: All 19 patches apply cleanly via `git am` onto `D-Ogi/amdgpu-wddm` `00f1620a724196cf3bcd5407df071fb417ea6fc7`.
 - `[3/6]` **KMD Host Unit Test (`device_profile_test.c`)**: `223 checks, 0 failures` (including PS5 Pro Viola `1002:13DA`/`13DC` DCN 2.01 caps & discrete split aperture policy).
 - `[4/6]` **UMD Clean-Room `git am` Across All 4 Upstream Repositories**:
-  - `D-Ogi/amdgpu-wddm` (`eaa04353f5a9...`): `0001` (D3D12 shell) + `0002` (ADL) - clean `git am` + x64/x86 build passed.
-  - `D-Ogi/vkd3d-proton` (`484617be01ee...`, ABI `1.14`): `0001`-`0003` - clean `git am` + x64/x86 build passed.
+  - `D-Ogi/amdgpu-wddm` (`00f1620a7241...`): `0001` (D3D12 shell) + `0002` (ADL) - clean `git am` + x64/x86 build passed.
+  - `D-Ogi/vkd3d-proton` (`673ea53721d6...`, ABI `1.15`): `0001`-`0003` - clean `git am` + x64/x86 build passed.
   - `D-Ogi/mesa-amdgpu-wddm`:
-    - Hosted RADV (`46464220f611...`): `0001`-`0003` - clean `git am` + x64/x86 build passed.
+    - Hosted RADV (`7f06809aa5fb...`): `0001`-`0003` - clean `git am` + x64/x86 build passed.
     - System Vulkan x64 (`735969fe5b3e...`): `system-vulkan-x64/0001` - clean `git am` + x64 build passed.
     - System Vulkan x86 (`22ca648dc0fd...`): `system-vulkan-x86/0001` - clean `git am` + x86 build passed.
     - Zink Desktop (`761bc638b2d2...`) & OpenGL ICD (`8ed290efc7e4...`): `0003` - clean `git am` passed.
-  - `D-Ogi/dxvk` (`4d255d725e02...`): `0001` (upstream-ready generic VRAM budget / Pass 6 / async CS worker) + `optional/0002` (PSWloader FPS HUD compositor) - clean `git am` + x64/x86 build passed.
+  - `D-Ogi/dxvk` (`f6f4d60a6735...`): `0001` (standalone upstream-ready generic VRAM budget / Pass 6 / async CS worker) + `optional/0002` (PSWloader FPS HUD compositor) - clean `git am` + x64/x86 build passed.
 - `[5/6]` **Reproducible Clean-Room KMD Builds (`bc250kmd.sys`, PS5 + Stock BC-250)**:
-  - `BC250_PS5_ENABLE=1`: `compiled ok=173 failed=0`, bit-for-bit reproducible SHA-256 `22e73962240ebb17895b65d523224e298f5a6a3ec2921144672a999f782309bc` (`1,483,776` bytes).
-  - `BC250_PS5_ENABLE=0` (stock BC-250 non-PS5 build): `compiled ok=173 failed=0`, bit-for-bit reproducible SHA-256 `e6e500649c734daa7a09b48954bf5e9aa0da3a9be7e84d15a8ab0fb83f44f70e` (`1,379,840` bytes), clean `flavour_gate.py` & `kmd_pe.py` pass.
+  - `BC250_PS5_ENABLE=1`: `compiled ok=173 failed=0`, bit-for-bit reproducible SHA-256 `8fdbeda7dce867db3078f62653e975b27711078ed95d933c33cd4456ec7a94a1` (`1,484,800` bytes).
+  - `BC250_PS5_ENABLE=0` (stock BC-250 non-PS5 build): `compiled ok=173 failed=0`, bit-for-bit reproducible SHA-256 `b0e2a4887d34ff232c6bfc406add01a2147bbbbee2c625c32ea7a96f5c35a87c` (`1,380,864` bytes), clean `flavour_gate.py` & `kmd_pe.py` pass.
 - `[6/6]` **Quality Gates**:
   - `guard.obj`: clean (`EnableDpAudio` absent).
-  - `versionstamp.py`: `FILEVERSION 40.7.216.1318`, `PRODUCTVERSION 40.7.216.1318`, `ProductVersion 0.7.216.1318`.
+  - `versionstamp.py`: `FILEVERSION 40.7.216.1319`, `PRODUCTVERSION 40.7.216.1319`, `ProductVersion 0.7.216.1319`.
   - `flavour_gate.py --flavour release --kmd-only`: `PASS, 1 file(s), 0 failure(s)`.
   - `kmd_pe.py`: `"status": "pass"`, 4096-byte section alignment, W^X compliant.
-- **UMD Package Integrity (`40.7.216.119`)**:
-  - All 24 DriverStore UMD DLLs verified at `VS_VERSION_INFO 40.7.216.119` with OS-only PE imports (static zlib, zero stray runtime DLL dependencies).
+- **UMD Package Integrity (`40.7.216.120`)**:
+  - All 24 DriverStore UMD DLLs verified at `VS_VERSION_INFO 40.7.216.120` with OS-only PE imports (static zlib, zero stray runtime DLL dependencies).
   - Both `d3d11/amdgpu_wddm_d3d11.config` and `wow64/d3d11/amdgpu_wddm_d3d1132.config` verified at M14C v3 (`M14C\x03\x00\x00\x00`) with matching PE Authenticode SHA-256 digests (`CryptCATAdminCalcHashFromFileHandle2`).
 
 ## Live PlayStation 5 Hardware Verification (Windows 11 26H2, Oberon)

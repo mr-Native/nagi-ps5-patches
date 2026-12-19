@@ -1,7 +1,7 @@
-From a993e5467b20573f32fdc76cc9261a0df88abe71 Mon Sep 17 00:00:00 2001
+From e74b939c0c5f291590c5882eeeab7e4ff2fd336c Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 13 Dec 2026 22:13:42 +0100
-Subject: [PATCH 09/18] ps5: keep RLC-SMU handshake on Viola, retry WGP report,
+Subject: [PATCH 09/19] ps5: keep RLC-SMU handshake on Viola, retry WGP report,
  zero-pad staging
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH 09/18] ps5: keep RLC-SMU handshake on Viola, retry WGP report,
  3 files changed, 17 insertions(+), 10 deletions(-)
 
 diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
-index 9211d9f1..ece8326f 100644
+index 9211d9f15..ece8326f0 100644
 --- a/driver/kmd/gfx.c
 +++ b/driver/kmd/gfx.c
 @@ -417,7 +417,10 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
@@ -27,7 +27,7 @@ index 9211d9f1..ece8326f 100644
      result = bc250_gfx_setup(Adev, &inputs);
      if (result != 0) return result;
 diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
-index eb981681..a9e5a0f8 100644
+index eb981681b..a9e5a0f82 100644
 --- a/driver/kmd/psp.c
 +++ b/driver/kmd/psp.c
 @@ -328,16 +328,20 @@ static NTSTATUS LayOut(_In_ const BC250_PSP_FILES* Files, _Inout_ BC250_ESCAPE_P
@@ -60,7 +60,7 @@ index eb981681..a9e5a0f8 100644
      Data->Commands[0].CommandId = GFX_CMD_ID_SETUP_TMR;
      Data->Commands[0].Size = PSP_TMR_SIZE(0);
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index c7555e0b..eab30093 100644
+index 8517173ab..d9e8fbade 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
 @@ -6441,7 +6441,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)

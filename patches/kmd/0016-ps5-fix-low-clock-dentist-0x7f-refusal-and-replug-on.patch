@@ -1,7 +1,7 @@
-From 877d07c1317dbb326b42d29ceab7264323273794 Mon Sep 17 00:00:00 2001
+From 6efceaa48b91099c9a511bd43aa18ec4137c5822 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 03:03:47 +0100
-Subject: [PATCH 16/18] ps5: fix low-clock dentist 0x7f refusal and replug on
+Subject: [PATCH 16/19] ps5: fix low-clock dentist 0x7f refusal and replug on
  failed CommitVidPn
 
 ---
@@ -14,7 +14,7 @@ Subject: [PATCH 16/18] ps5: fix low-clock dentist 0x7f refusal and replug on
  6 files changed, 57 insertions(+), 8 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index 2ed17e72..a090c0cf 100644
+index cbabda1ad..56237e1b3 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -832,6 +832,7 @@ void Ps5HpReject(_In_ const BC250_DEVICE* Device, ULONG ModeId);
@@ -26,7 +26,7 @@ index 2ed17e72..a090c0cf 100644
  ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
  ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
 diff --git a/driver/kmd/display_inherited_vidpn.h b/driver/kmd/display_inherited_vidpn.h
-index e277a6a8..7c1e82c7 100644
+index e277a6a89..7c1e82c77 100644
 --- a/driver/kmd/display_inherited_vidpn.h
 +++ b/driver/kmd/display_inherited_vidpn.h
 @@ -114,7 +114,12 @@ static NTSTATUS DisplayInheritedVidPn(BC250_DEVICE* Device, D3DKMDT_HVIDPN Handl
@@ -44,7 +44,7 @@ index e277a6a8..7c1e82c7 100644
          }
          if (Result) {
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
-index 62fe51f1..1c2d5795 100644
+index 62fe51f17..1c2d5795b 100644
 --- a/driver/kmd/ps5_hpmode.c
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -290,7 +290,7 @@ static int HpVsc(const struct ps5_dcn201_mmio* Io, uint32_t ClockKhz)
@@ -110,7 +110,7 @@ index 62fe51f1..1c2d5795 100644
      else GuardLog("ps5 hpmode: %s programmed again", current.Name);
      GuardPs5Note(L"HotplugModeBackStep", back);
 diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
-index 065bf7c6..1fe8f974 100644
+index 065bf7c66..1fe8f9746 100644
 --- a/driver/kmd/ps5hp/dcn201-dispclk.h
 +++ b/driver/kmd/ps5hp/dcn201-dispclk.h
 @@ -49,7 +49,10 @@ static inline int ps5_dcn201_dispclk_raise(const struct ps5_dcn201_mmio *io,uint
@@ -126,7 +126,7 @@ index 065bf7c6..1fe8f974 100644
   /* Upstream Linux dcn201_clk_mgr.c defaults dentist_vco_freq_khz to 3000000 kHz (FbMult_int=30) when
    * CLK4_CLK_PLL_REQ reads 0 (observed on PS5 Pro Viola 1002:13DA where CLK4 counters are gated). */
 diff --git a/driver/kmd/ps5hp/dcn201-generic.c b/driver/kmd/ps5hp/dcn201-generic.c
-index 130eec5b..0be3f9ac 100644
+index 130eec5bb..0be3f9ac7 100644
 --- a/driver/kmd/ps5hp/dcn201-generic.c
 +++ b/driver/kmd/ps5hp/dcn201-generic.c
 @@ -70,7 +70,11 @@ int ps5_dcn201_generic_build(const struct ps5_timing *t, void *workspace, unsign
@@ -143,7 +143,7 @@ index 130eec5b..0be3f9ac 100644
      {   /* PS5 Linux: both pipes carry the DLG/TTU of pipe 0 (symmetric split) */
          const display_dlg_regs_st *g = &plan[0].Dlg;
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index eab30093..2e511a31 100644
+index d9e8fbade..b48c2485b 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
 @@ -6674,6 +6674,7 @@ static struct {

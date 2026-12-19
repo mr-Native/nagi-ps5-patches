@@ -1,8 +1,8 @@
-From d04bfb46e80dbd6f8200678173ddf4bc12f52752 Mon Sep 17 00:00:00 2001
+From 6a6129690be79b61498de54f1f390dc36362afc6 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:11:30 +0100
-Subject: [PATCH] adl: report RadeonSoftwareVersion and ReleaseVersion in ADL
- version queries
+Subject: [PATCH 2/2] adl: report RadeonSoftwareVersion and ReleaseVersion in
+ ADL version queries
 
 ---
  driver/umd/adl/adl-discover.cpp | 40 +++++++++++++++++++++++++++++++++
@@ -11,7 +11,7 @@ Subject: [PATCH] adl: report RadeonSoftwareVersion and ReleaseVersion in ADL
  3 files changed, 62 insertions(+), 9 deletions(-)
 
 diff --git a/driver/umd/adl/adl-discover.cpp b/driver/umd/adl/adl-discover.cpp
-index 75880fa7..e54ab66d 100644
+index 75880fa78..e54ab66dd 100644
 --- a/driver/umd/adl/adl-discover.cpp
 +++ b/driver/umd/adl/adl-discover.cpp
 @@ -161,8 +161,48 @@ int FindCandidates(Candidate* out, int cap)
@@ -64,7 +64,7 @@ index 75880fa7..e54ab66d 100644
      }
      SetupDiDestroyDeviceInfoList(set);
 diff --git a/driver/umd/adl/adl-main.cpp b/driver/umd/adl/adl-main.cpp
-index b03cca8f..dd24e5b1 100644
+index b03cca8fb..dd24e5b1a 100644
 --- a/driver/umd/adl/adl-main.cpp
 +++ b/driver/umd/adl/adl-main.cpp
 @@ -641,24 +641,33 @@ int MemoryInfo(Ref ref, int index, ADLMemoryInfo* info)
@@ -137,7 +137,7 @@ index b03cca8f..dd24e5b1 100644
  
  int ADL_API ADL2_Display_DisplayInfo_Get(ADL_CONTEXT_HANDLE context, int iAdapterIndex, int* lpNumDisplays,
 diff --git a/driver/umd/adl/adl-model.h b/driver/umd/adl/adl-model.h
-index b5879450..caf183bf 100644
+index b5879450a..caf183bf2 100644
 --- a/driver/umd/adl/adl-model.h
 +++ b/driver/umd/adl/adl-model.h
 @@ -28,6 +28,8 @@ struct AdlGpu {

@@ -1,8 +1,8 @@
-From 3feb8e122755fbe2fa09f7cf257dbed9a94e6cf9 Mon Sep 17 00:00:00 2001
+From 8364fa28c90c8cc79248d3952da9db2ad2f85632 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:11:30 +0100
-Subject: [PATCH] radv: enable DirectMesh preset on PS5 Oberon GFX1013 PCI IDs
- (exclude Viola #134)
+Subject: [PATCH 2/3] radv: enable DirectMesh preset on PS5 Oberon GFX1013 PCI
+ IDs (exclude Viola #134)
 
 ---
  src/amd/vulkan/radv_bc250.c                   | 14 +++-----
@@ -12,7 +12,7 @@ Subject: [PATCH] radv: enable DirectMesh preset on PS5 Oberon GFX1013 PCI IDs
  4 files changed, 42 insertions(+), 15 deletions(-)
 
 diff --git a/src/amd/vulkan/radv_bc250.c b/src/amd/vulkan/radv_bc250.c
-index 699e4498..be3c6476 100644
+index 699e4498c10..be3c64764a5 100644
 --- a/src/amd/vulkan/radv_bc250.c
 +++ b/src/amd/vulkan/radv_bc250.c
 @@ -8313,22 +8313,17 @@ radv_bc250_draw_merge_indirect(struct radv_cmd_buffer *cmd_buffer, unsigned merg
@@ -52,7 +52,7 @@ index 699e4498..be3c6476 100644
     }
     return false;
 diff --git a/src/amd/vulkan/radv_directmesh.h b/src/amd/vulkan/radv_directmesh.h
-index 6caed61a..c0549e78 100644
+index 6caed61aa3f..c0549e78ae8 100644
 --- a/src/amd/vulkan/radv_directmesh.h
 +++ b/src/amd/vulkan/radv_directmesh.h
 @@ -14,16 +14,43 @@ radv_directmesh_family(enum radeon_family family)
@@ -103,7 +103,7 @@ index 6caed61a..c0549e78 100644
     case 0x731a: case 0x731b: case 0x731e: case 0x731f:
     case 0x7340: case 0x7341: case 0x7347: case 0x734f:
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index bbea7da8..ada9475f 100644
+index 2af266a3c15..6d3e95a0367 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -33,6 +33,7 @@
@@ -127,7 +127,7 @@ index bbea7da8..ada9475f 100644
        radv_compute_queue_enabled(pdev) &&
        (BC250_ENV_BOOL(BC250_NATIVE_TASK_COMPILE, false) ||
 diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-index 6e46574f..063a80fb 100644
+index be2e852aafa..7508a91cbfd 100644
 --- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
 +++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
 @@ -37,6 +37,8 @@

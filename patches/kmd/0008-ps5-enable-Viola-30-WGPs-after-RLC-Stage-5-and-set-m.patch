@@ -1,7 +1,7 @@
-From 8b5105106278c3f55d88133667c371176ee5cc16 Mon Sep 17 00:00:00 2001
+From 07c983d9e14f39bb44c717f380981589e1f10fcd Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 13 Dec 2026 21:46:50 +0100
-Subject: [PATCH 08/18] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
+Subject: [PATCH 08/19] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
  max_cu_per_sh=16
 
 ---
@@ -12,7 +12,7 @@ Subject: [PATCH 08/18] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
  4 files changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index 7e48490d..73a047c9 100644
+index f6690fb9b..ea4b12059 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -810,6 +810,8 @@ void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Mode
@@ -25,7 +25,7 @@ index 7e48490d..73a047c9 100644
  void Ps5ClkSamplerStop(void);
  void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device);
 diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
-index 4f6a0f95..9211d9f1 100644
+index 4f6a0f955..9211d9f15 100644
 --- a/driver/kmd/gfx.c
 +++ b/driver/kmd/gfx.c
 @@ -101,6 +101,7 @@ static const struct { const char* Name; BC250_GFX_STAGE_FUNCTION Run; } g_Stages
@@ -70,7 +70,7 @@ index 4f6a0f95..9211d9f1 100644
      }
      if (NT_SUCCESS(status)) status=SdmaIbStartupControl(Device);
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index 34480e4b..083cb656 100644
+index 34480e4bf..083cb6564 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -445,7 +445,7 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
@@ -108,7 +108,7 @@ index 34480e4b..083cb656 100644
          CpuStop(device);
          DpmStop(device);
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index b3a757eb..c7555e0b 100644
+index 562cb2053..8517173ab 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
 @@ -6451,6 +6451,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)

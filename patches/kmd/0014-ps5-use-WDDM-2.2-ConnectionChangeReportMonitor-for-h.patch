@@ -1,7 +1,7 @@
-From fd6cc5ad793bd5a9637b4561e3e643a94960c52b Mon Sep 17 00:00:00 2001
+From 3296ff3ecb62c4607e31b1c59a84dfa62e49dad2 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 20:14:38 +0100
-Subject: [PATCH 14/18] ps5: use WDDM 2.2 ConnectionChangeReportMonitor for
+Subject: [PATCH 14/19] ps5: use WDDM 2.2 ConnectionChangeReportMonitor for
  hotplug replug and prefer served hotplug EDID
 
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 14/18] ps5: use WDDM 2.2 ConnectionChangeReportMonitor for
  2 files changed, 25 insertions(+), 15 deletions(-)
 
 diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
-index e7148a6d..a81b8d31 100644
+index e7148a6d9..a81b8d319 100644
 --- a/driver/kmd/connector.c
 +++ b/driver/kmd/connector.c
 @@ -146,6 +146,12 @@ ULONG ConnectorChildHpd(BC250_DEVICE* Device)
@@ -85,7 +85,7 @@ index e7148a6d..a81b8d31 100644
      return status;
  }
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index 083cb656..c182f9db 100644
+index 083cb6564..c182f9db3 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -828,7 +828,8 @@ NTSTATUS Bc250QueryDeviceDescriptor(_In_ const PVOID MiniportDeviceContext, _In_

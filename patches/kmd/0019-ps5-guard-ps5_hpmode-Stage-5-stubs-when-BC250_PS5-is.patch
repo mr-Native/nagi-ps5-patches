@@ -1,7 +1,7 @@
-From e7e5a77fa1579f0661380214dfb03d28be6e3e72 Mon Sep 17 00:00:00 2001
+From 1f32f9e9f1107a1c7a0fbeb0357c45c4203890f3 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:13:08 +0100
-Subject: [PATCH] ps5: guard ps5_hpmode Stage<5 stubs when BC250_PS5 is
+Subject: [PATCH 19/19] ps5: guard ps5_hpmode Stage<5 stubs when BC250_PS5 is
  disabled
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH] ps5: guard ps5_hpmode Stage<5 stubs when BC250_PS5 is
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
-index a61eafbe..4a12339c 100644
+index a61eafbe7..4a12339c2 100644
 --- a/driver/kmd/ps5_hpmode.c
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -775,7 +775,7 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
