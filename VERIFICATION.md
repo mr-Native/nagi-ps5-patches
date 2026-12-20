@@ -1,6 +1,6 @@
 # Verification Record
 
-- **PSWloader Release**: `PSWloader v1.4-PRE2.1` (tag `pswloader-v1.4-PRE2.1`)
+- **PSWloader Release**: `PSWloader v1.4-PRE2.2` (tag `pswloader-v1.4-PRE2.2`)
 - **Upstream Base**: `D-Ogi/amdgpu-wddm` (`v0.7.216.120-tester.39v8`, commit `00f1620a724196cf3bcd5407df071fb417ea6fc7`)
 - **KMD Target Version**: `0.7.216.1319` (`FileVersion: 40.7.216.1319`, `ProductVersion: 40.7.216.1319`)
 - **UMD Stack Version**: `40.7.216.120` (all 24 DriverStore UMD DLLs built & stamped against `39v8` base + M14C v3 PE Authenticode SHA-256 config rebind)

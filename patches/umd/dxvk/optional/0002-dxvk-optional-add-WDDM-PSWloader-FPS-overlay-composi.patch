@@ -1,4 +1,4 @@
-From 722d45ef88b34fd018cb4594886cf90d32330ce7 Mon Sep 17 00:00:00 2001
+From a834a2e3273dd6434355bc069d05ba9221a4232d Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk(optional): add WDDM PSWloader FPS overlay compositor
@@ -13,7 +13,7 @@ Subject: [PATCH] dxvk(optional): add WDDM PSWloader FPS overlay compositor
  create mode 100644 src/dxvk/hud/psw_hud_spv.h
 
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 12eb7aa3..b4040299 100644
+index e6e0126e..0277ebd0 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
 @@ -5,6 +5,7 @@
@@ -32,7 +32,7 @@ index 12eb7aa3..b4040299 100644
    }
    
    
-@@ -1107,6 +1109,319 @@ namespace dxvk {
+@@ -1142,6 +1144,319 @@ namespace dxvk {
    }
  
  
@@ -353,7 +353,7 @@ index 12eb7aa3..b4040299 100644
      const DxvkPagedResource&                Resource,
            uint64_t                          SequenceNumber,
 diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
-index d0d94c31..1ac6d932 100644
+index 2e2877e1..bb56a2d4 100644
 --- a/src/d3d11/d3d11_context_imm.h
 +++ b/src/d3d11/d3d11_context_imm.h
 @@ -8,6 +8,10 @@
@@ -383,7 +383,7 @@ index d0d94c31..1ac6d932 100644
      bool HasPendingCommands() {
        D3D10DeviceLock lock = LockContext();
        return GetPendingCsChunks() != 0u;
-@@ -341,6 +354,13 @@ namespace dxvk {
+@@ -345,6 +358,13 @@ namespace dxvk {
              D3D11Device*    pParent,
        const Rc<DxvkDevice>& Device);
  

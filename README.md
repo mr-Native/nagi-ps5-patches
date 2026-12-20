@@ -14,7 +14,7 @@ Everything PS5-specific in the KMD is gated behind `BC250_PS5` so stock BC-250 b
 | Mesa RADV & Zink | `D-Ogi/mesa-amdgpu-wddm` | Hosted `7f06809aa5fb`, System VK `735969fe5b3e` (x64) / `22ca648dc0fd` (x86), Zink `761bc638b2d2` / GL `8ed290efc7e4` | `patches/umd/mesa-amdgpu-wddm/` (`0001`–`0003` + `system-vulkan-{x64,x86}/0001`) |
 | DXVK (D3D11 engine) | `D-Ogi/dxvk` | `f6f4d60a6735` | `patches/umd/dxvk/0001` *(standalone upstream-ready)*, `optional/0002` *(PSWloader HUD)* |
 
-Corresponding PSWloader release: **`PSWloader v1.4-PRE2.1`** (tag `pswloader-v1.4-PRE2.1`).
+Corresponding PSWloader release: **`PSWloader v1.4-PRE2.2`** (tag `pswloader-v1.4-PRE2.2`).
 
 ## What's Inside
 
