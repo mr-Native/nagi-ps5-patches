@@ -1,0 +1,52 @@
+From ae37c1d986625b67563405b4a93be46fd73fed8f Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sun, 20 Dec 2026 12:31:21 +0100
+Subject: [PATCH] ps5: refresh FLAVA3 audio config (stages 12+13) after
+ DpAudioStart on mode switch
+
+
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index 4a12339c2..c9dc4b2bd 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -43,6 +43,7 @@
+ #define PS5PWR_IOCTL_HP_PROGRAM 0x8002a438u
+ #define PS5PWR_IOCTL_HP_PROGRAM_TIMING 0x8002a444u   // ps5pwr 1.28+ (caps 0x100000): the bridge for any timing
+ #define PS5PWR_IOCTL_HP_VERDICT 0x80026448u          // ps5pwr 1.31+ (1.35+: Version[15:8] = trained FRL rate)
++#define PS5PWR_IOCTL_HP_AUDIO_REFRESH 0x8002a44cu    // ps5pwr 1.36.21+ (caps 0x20000000): FLAVA3 stages 12+13 after DpAudioStart
+ #define PS5PWR_IOCTL_VERSION 0x80026428u
+ typedef struct { ULONG Size, Version, ProgSeq, ProgEchoes, Held, ModeId; } PS5_HP_VERDICT_Q;
+ typedef struct { LONG Result; ULONG Count, LastStage, ModeId; ULONG Stages[16]; LONG Results[16]; } PS5_HP_PROGRAM_OUT;
+@@ -522,6 +523,12 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         InterlockedExchange(&g_Ps5HpBlack, 1);
+         ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
+         DpAudioStart(Device);
++        if (!HpVerde()) {
++            ULONG audIn = 0; LONG audRes = 0;
++            NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
++            if (audSt != STATUS_INVALID_DEVICE_REQUEST)
++                GuardLog("ps5 hpmode: FLAVA3 audio refresh after DpAudioStart 0x%08X result %ld", (ULONG)audSt, audRes);
++        }
+         HangDetectorResume();
+         GuardPs5Note(L"HotplugModeId", ModeId);
+         return STATUS_SUCCESS;
+@@ -540,7 +547,15 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     GuardPs5Note(L"HotplugModeBackStep", back);
+     InterlockedExchange(&g_Ps5HpBlack, 1);                       // the replay left the firmware surface: black until a flip
+     ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+-    if (!back) DpAudioStart(Device);
++    if (!back) {
++        DpAudioStart(Device);
++        if (!HpVerde()) {
++            ULONG audIn = 0; LONG audRes = 0;
++            NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
++            if (audSt != STATUS_INVALID_DEVICE_REQUEST)
++                GuardLog("ps5 hpmode: FLAVA3 rollback audio refresh 0x%08X result %ld", (ULONG)audSt, audRes);
++        }
++    }
+     HangDetectorResume();
+     return STATUS_UNSUCCESSFUL;
+ }
+-- 
+2.47.3
+
