@@ -1,7 +1,7 @@
-From 45cc8069d6a1f0d1384e69e6afe3258b0f2d4196 Mon Sep 17 00:00:00 2001
+From 9871f83c0dfece11f205c1409d82d32a2ce9f5c3 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 12 Dec 2026 04:55:00 +0100
-Subject: [PATCH 05/19] ps5: use discrete split aperture budget policy on
+Subject: [PATCH 05/21] ps5: use discrete split aperture budget policy on
  Oberon and Viola
 
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 05/19] ps5: use discrete split aperture budget policy on
  2 files changed, 18 insertions(+), 15 deletions(-)
 
 diff --git a/driver/kmd/device_profile.h b/driver/kmd/device_profile.h
-index 9c5862af6..dd37486d0 100644
+index 9c5862af..dd37486d 100644
 --- a/driver/kmd/device_profile.h
 +++ b/driver/kmd/device_profile.h
 @@ -75,13 +75,15 @@ static const BC250_DEVICE_PROFILE g_Bc250DeviceProfiles[] = {
@@ -91,7 +91,7 @@ index 9c5862af6..dd37486d0 100644
      },
  };
 diff --git a/driver/kmd/test/device_profile_test.c b/driver/kmd/test/device_profile_test.c
-index 8f324b426..c2cecdc2b 100644
+index 8f324b42..c2cecdc2 100644
 --- a/driver/kmd/test/device_profile_test.c
 +++ b/driver/kmd/test/device_profile_test.c
 @@ -83,7 +83,7 @@ static void test_ps5_oberon_rows(void)

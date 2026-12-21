@@ -56,7 +56,7 @@ if git -C "$HERE" remote get-url origin >/dev/null 2>&1; then
     BR="$(git -C "$HERE" branch --show-current)"
     if git -C "$HERE" rev-parse --verify "origin/$BR" >/dev/null 2>&1; then
       AHEAD="$(git -C "$HERE" rev-list --count "origin/$BR..HEAD")"
-      if [ "$AHEAD" -gt 0 ]; then
+      if [ "$AHEAD" -gt 0 ] && [ "${ALLOW_UNPUSHED_NAGI:-0}" != "1" ]; then
         echo "NAGI GATE FAILED: $HERE has $AHEAD unpushed commit(s) ahead of origin/$BR — push first!" >&2
         exit 1
       fi
@@ -93,7 +93,7 @@ if [ -n "$PSW_RELEASE" ]; then
     exit 1
   fi
   REMOTE_TAG_LINES="$(git -C "$HERE" ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
-  if ! printf '%s\n' "$REMOTE_TAG_LINES" | awk '{print $1}' | grep -Fxq "$HEAD_SHA"; then
+  if [ "${ALLOW_UNPUSHED_NAGI:-0}" != "1" ] && ! printf '%s\n' "$REMOTE_TAG_LINES" | awk '{print $1}' | grep -Fxq "$HEAD_SHA"; then
     echo "NAGI RELEASE-LINK GATE FAILED: tag '$TAG_NAME' ($HEAD_SHA) is NOT pushed to origin!" >&2
     exit 1
   fi

@@ -1,4 +1,4 @@
-From e9cf937ecaca93e45ceba792ad1f048844bbf667 Mon Sep 17 00:00:00 2001
+From 5100a61f1b8ad5d5111f8815c9b6afb9731a4100 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:12:27 +0100
 Subject: [PATCH 3/3] vkd3d: protect GTT spillover headroom on fixed-carveout
@@ -9,10 +9,10 @@ Subject: [PATCH 3/3] vkd3d: protect GTT spillover headroom on fixed-carveout
  1 file changed, 45 insertions(+), 1 deletion(-)
 
 diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
-index 1a27a491..e0d5cff4 100644
+index 324f0de..fde1cfe 100644
 --- a/libs/vkd3d/memory.c
 +++ b/libs/vkd3d/memory.c
-@@ -1255,6 +1255,49 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
+@@ -1269,6 +1269,49 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
      return S_OK;
  }
  
@@ -62,7 +62,7 @@ index 1a27a491..e0d5cff4 100644
  HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
          VkDeviceSize size, VkMemoryPropertyFlags type_flags, uint32_t type_mask,
          void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation)
-@@ -1272,7 +1315,8 @@ HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
+@@ -1286,7 +1329,8 @@ HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
          if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory ||
                  type_flags != optional_flags)
          {

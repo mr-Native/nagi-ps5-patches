@@ -1,7 +1,7 @@
-From b309c316014310b1e553f3166df69c553c554a17 Mon Sep 17 00:00:00 2001
+From 6f21bc797ef4d62a1c9d979a181bb73e4dc02390 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 09:13:47 +0100
-Subject: [PATCH 10/19] ps5: restore Ps5RealModes on external bridge route
+Subject: [PATCH 10/21] ps5: restore Ps5RealModes on external bridge route
 
 ---
  driver/kmd/connector.c | 7 +++++++
@@ -9,7 +9,7 @@ Subject: [PATCH 10/19] ps5: restore Ps5RealModes on external bridge route
  2 files changed, 13 insertions(+), 3 deletions(-)
 
 diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
-index 72521e328..e7148a6d9 100644
+index 72521e32..e7148a6d 100644
 --- a/driver/kmd/connector.c
 +++ b/driver/kmd/connector.c
 @@ -805,7 +805,14 @@ NTSTATUS ConnectorStart(BC250_DEVICE* Device)
@@ -28,7 +28,7 @@ index 72521e328..e7148a6d9 100644
      if (Device->DisplayStart == BC250_DISPLAY_START_NO_POST) {
          // BD-341: no firmware display, so no inherited pipe to keep, no timing to plan from and nothing on the wire.
 diff --git a/driver/kmd/modeset.c b/driver/kmd/modeset.c
-index 45cfd07f0..e0094fde2 100644
+index 45cfd07f..e0094fde 100644
 --- a/driver/kmd/modeset.c
 +++ b/driver/kmd/modeset.c
 @@ -759,7 +759,7 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)

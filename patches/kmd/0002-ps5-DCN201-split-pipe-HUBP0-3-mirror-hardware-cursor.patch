@@ -1,7 +1,7 @@
-From be991c04dbabc3f1ab1595c8fe8c0a03d8f766f6 Mon Sep 17 00:00:00 2001
+From 3de95aa19846a31fa7033d789a6abcb2ee721859 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
-Date: Sat, 12 Dec 2026 03:18:44 +0100
-Subject: [PATCH 02/19] ps5: DCN201 split-pipe HUBP0/3 mirror, hardware cursor,
+Date: Mon, 21 Dec 2026 06:51:19 +0100
+Subject: [PATCH 02/21] ps5: DCN201 split-pipe HUBP0/3 mirror, hardware cursor,
  and scanout restore
 
 ---
@@ -23,7 +23,7 @@ Subject: [PATCH 02/19] ps5: DCN201 split-pipe HUBP0/3 mirror, hardware cursor,
  create mode 100644 driver/shim/pipe_hubp3_remap.inc
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index 10de87992..337fb494a 100644
+index dd7d99e1..fa438c68 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -321,6 +321,7 @@ typedef struct _BC250_DEVICE {
@@ -47,7 +47,7 @@ index 10de87992..337fb494a 100644
      // (DcnPlaneShape) and not in the 1:1 shape of the source mode (DcnPlaneNative). Every other write of the flip
      // sequence puts DcnPlaneNative back in the same update (dcn.c DcnFlipWriteSequence). Published under
 diff --git a/driver/kmd/dcn.c b/driver/kmd/dcn.c
-index bdeec9d38..98b894c09 100644
+index bdeec9d3..98b894c0 100644
 --- a/driver/kmd/dcn.c
 +++ b/driver/kmd/dcn.c
 @@ -371,8 +371,15 @@ static NTSTATUS CaptureFirmwareSurface(_Inout_ BC250_DEVICE* Device)
@@ -148,7 +148,7 @@ index bdeec9d38..98b894c09 100644
      if (plane==NULL || !DcnLinearSurfaceBytes(width,height,Pitch,plane->BytesPerPixel,&bytes) ||
          bytes>AllocationBytes) return STATUS_INVALID_PARAMETER;
 diff --git a/driver/kmd/dcn_cursor.c b/driver/kmd/dcn_cursor.c
-index a4fb5f464..b63cfc847 100644
+index a4fb5f46..b63cfc84 100644
 --- a/driver/kmd/dcn_cursor.c
 +++ b/driver/kmd/dcn_cursor.c
 @@ -85,11 +85,43 @@ static NTSTATUS CursorLock(_In_ const BC250_DEVICE* Device, BOOLEAN Lock)
@@ -548,7 +548,7 @@ index a4fb5f464..b63cfc847 100644
      }
      KeReleaseSpinLock(&c->Lock, irql);
 diff --git a/driver/kmd/dcn_scale.c b/driver/kmd/dcn_scale.c
-index 6003d4b5c..428602877 100644
+index 6003d4b5..42860287 100644
 --- a/driver/kmd/dcn_scale.c
 +++ b/driver/kmd/dcn_scale.c
 @@ -546,6 +546,12 @@ static long WritePipe(BC250_DISP_IO* Io, const BC250_SCALER_PLAN* P, BC250_SCALE
@@ -770,7 +770,7 @@ index 6003d4b5c..428602877 100644
 +}
 +
 diff --git a/driver/kmd/dcn_scale.h b/driver/kmd/dcn_scale.h
-index e6a658deb..1b1160203 100644
+index e6a658de..1b116020 100644
 --- a/driver/kmd/dcn_scale.h
 +++ b/driver/kmd/dcn_scale.h
 @@ -202,6 +202,7 @@ typedef struct _BC250_SCALER_RESULT {
@@ -821,7 +821,7 @@ index e6a658deb..1b1160203 100644
 +unsigned long Bc250ScalerPipe3Offset(unsigned long Pipe0Offset);
 +
 diff --git a/driver/kmd/gen_regs.py b/driver/kmd/gen_regs.py
-index 120f6d80d..6c3d78bac 100644
+index 120f6d80..6c3d78ba 100644
 --- a/driver/kmd/gen_regs.py
 +++ b/driver/kmd/gen_regs.py
 @@ -81,6 +81,13 @@ SEQUENCES = [
@@ -932,7 +932,7 @@ index 120f6d80d..6c3d78bac 100644
  DISPLAY_LATCH_PRIVATE_READS = ['mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE',
                                 'mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH',
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index 1ef253007..e769797ab 100644
+index e5ab6383..84338e01 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -253,6 +253,8 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
@@ -957,7 +957,7 @@ index 1ef253007..e769797ab 100644
      // The sample keeps what firmware left. The logo keeps its default, but is drawn behind the startup blank;
      // only the later OS visibility request may expose a frame. Never fails the start (display.c).
 diff --git a/driver/kmd/regs.generated.h b/driver/kmd/regs.generated.h
-index eac5e0180..9d45a9c44 100644
+index eac5e018..9d45a9c4 100644
 --- a/driver/kmd/regs.generated.h
 +++ b/driver/kmd/regs.generated.h
 @@ -135,7 +135,22 @@
@@ -2001,10 +2001,10 @@ index eac5e0180..9d45a9c44 100644
  };
  #endif
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index ef700f532..3e9d7fad5 100644
+index 87c43e99..e019ff6d 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -433,6 +433,12 @@ typedef struct _BC250_PRESENT_OBSERVATION {
+@@ -434,6 +434,12 @@ typedef struct _BC250_PRESENT_OBSERVATION {
  // clock's own granularity is coarser than that error, and nothing in stage A depends on the exact number.
  #define BC250_WDDM_VSYNC_HZ 60
  #define BC250_WDDM_VSYNC_MS (1000 / BC250_WDDM_VSYNC_HZ)
@@ -2017,7 +2017,7 @@ index ef700f532..3e9d7fad5 100644
  
  // BD-170: one call of ControlInterrupt for DXGK_INTERRUPT_CRTC_VSYNC (WddmVSyncControlNote). Call is 1 for the first
  // call of this start, Qpc its KeQueryPerformanceCounter, Owed the address of a next-VSync success that no report
-@@ -801,6 +807,9 @@ typedef struct _BC250_WDDM {
+@@ -804,6 +810,9 @@ typedef struct _BC250_WDDM {
      BOOLEAN NativePteCopies;
      volatile LONG64 PagingNativePtes;
      volatile LONG64 PagingNativeTransfers, PagingNativeFills, PagingNativeBytes, PagingDmaGapProofs;
@@ -2027,7 +2027,7 @@ index ef700f532..3e9d7fad5 100644
  
      // Stage C: a DMA buffer with bytes in it goes down the gfx ring (gfx.c, one in flight at most) and its fence is
      // reported when the hardware's arrives - from the IH DPC, from the submit itself if the interrupt won the race,
-@@ -951,6 +960,14 @@ typedef struct _BC250_WDDM {
+@@ -958,6 +967,14 @@ typedef struct _BC250_WDDM {
  
      KTIMER VSyncTimer;
      KDPC VSyncDpc;
@@ -2042,7 +2042,7 @@ index ef700f532..3e9d7fad5 100644
      BOOLEAN VSyncArmed;                 // the timer is running (a source is visible)
      volatile LONG VSyncEnabled;         // ControlInterrupt/ControlInterrupt2 turned CRTC_VSYNC on (0/1, atomic)
      D3DDDI_VIDEO_PRESENT_TARGET_ID VSyncTargetId;
-@@ -1319,6 +1336,13 @@ BOOLEAN WddmGateOpen(void)
+@@ -1326,6 +1343,13 @@ BOOLEAN WddmGateOpen(void)
      ULONG gate = DriverStateEntryFullWddm();
  
      g_FullWddm = (gate == 1 || gate == 2);
@@ -2056,7 +2056,7 @@ index ef700f532..3e9d7fad5 100644
      GuardLog("gate: EnableFullWddm %u%s", gate, gate == 1 ? " (one shot: consumed at start)" : "");
      return g_FullWddm;
  }
-@@ -3511,10 +3535,93 @@ static void WddmVSyncDpcRoutine(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_
+@@ -3653,10 +3677,93 @@ static void WddmVSyncDpcRoutine(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_
  // WDDM lock orders decisions against stop; DcnVsyncEnable then uses the graphics
  // interrupt-synchronization callback to serialize MMIO and armed state with ISR.
  // The synchronized callback never takes this WDDM lock (one-way lock order).
@@ -2151,7 +2151,7 @@ index ef700f532..3e9d7fad5 100644
      BOOLEAN changed = FALSE;
      KIRQL irql;
  
-@@ -3532,8 +3639,6 @@ static void WddmVSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
+@@ -3674,8 +3781,6 @@ static void WddmVSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
          return;
      }
  
@@ -2160,7 +2160,7 @@ index ef700f532..3e9d7fad5 100644
      KeAcquireSpinLock(&wddm->Lock, &irql);
      if (wddm->Stopping && On)
      {
-@@ -3544,17 +3649,20 @@ static void WddmVSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
+@@ -3686,17 +3791,20 @@ static void WddmVSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
      {
          wddm->VSyncArmed = On;
          changed = TRUE;
@@ -2186,7 +2186,7 @@ index ef700f532..3e9d7fad5 100644
  }
  
  // display.c's SetVidPnSourceVisibility calls this; it is the earliest point at which a flip can be queued.
-@@ -4017,6 +4125,18 @@ static void WddmSummaryOf(_In_ BC250_WDDM* Wddm)
+@@ -4184,6 +4292,18 @@ static void WddmSummaryOf(_In_ BC250_WDDM* Wddm)
               Wddm->PagingOutsideBound);
      GuardLog("wddm: native PTE copies gate%u ranges%lld",Wddm->NativePteCopies,Wddm->PagingNativePtes);
      GuardLog("wddm summary: native DMA exact disjoint checks %lld",Wddm->PagingDmaGapProofs);
@@ -2205,7 +2205,7 @@ index ef700f532..3e9d7fad5 100644
      GuardLog("wddm summary: DMA mapping matches %ld/%ld last VA0x%llX root0x%llX PA0x%llX CPU_PA0x%llX",
               Wddm->PagingDmaVaMatched,Wddm->PagingDmaVaObserved,Wddm->PagingDmaLastVa,
               Wddm->PagingDmaLastRoot,Wddm->PagingDmaLastPa,Wddm->PagingDmaLastCpu);
-@@ -5003,6 +5123,9 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
+@@ -5172,6 +5292,9 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
      KeInitializeDpc(&wddm->PagingDrainDpc, WddmPagingDrainDpcRoutine, Device);
      KeInitializeTimer(&wddm->PagingDrainTimer);
      KeInitializeTimerEx(&wddm->VSyncTimer, SynchronizationTimer);
@@ -2215,16 +2215,16 @@ index ef700f532..3e9d7fad5 100644
      // The one target this driver has. Every VidPN target is a child's UID and Bc250QueryChildRelations reports
      // exactly one child, so this is the only id a CRTC_VSYNC report or a GetScanLine question can carry. 0.7.1
      // took Post.TargetId here, which is whatever the previous owner of the display called its target, and
-@@ -5153,7 +5276,7 @@ static void WddmRetainedPauseTail(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WD
+@@ -5322,7 +5445,7 @@ static void WddmRetainedPauseTail(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WD
      // M15.14: the plane's format registers may change with its address. Unknown (NONE) makes the next flip
      // write the format, whatever it is, and keeps the CPU blit off the plane until then (dcn.c).
      if (Device->DcnPlaneFormats) Device->DcnPlaneFormat=BC250_PLANE_FORMAT_NONE;
 -    KeCancelTimer(&wddm->VSyncTimer);
 +    WddmVSyncTimerCancel(wddm);
+     wddm->SubmitTimerArmed = FALSE;
      KeCancelTimer(&wddm->SubmitTimer);
      KeCancelTimer(&wddm->PagingSubmitTimer);
-     KeCancelTimer(&wddm->PagingDrainTimer);  // the normal pause: no queued paging job; the forced one requeues at D0
-@@ -5259,7 +5382,6 @@ void WddmPauseForPowerLoss(_Inout_ BC250_DEVICE* Device)
+@@ -5430,7 +5553,6 @@ void WddmPauseForPowerLoss(_Inout_ BC250_DEVICE* Device)
  NTSTATUS WddmResumeRetained(_Inout_ BC250_DEVICE* Device)
  {
      BC250_WDDM* wddm=(BC250_WDDM*)Device->Wddm;
@@ -2232,7 +2232,7 @@ index ef700f532..3e9d7fad5 100644
      KIRQL irql;
      NTSTATUS status=STATUS_SUCCESS;
      ULONG lost;
-@@ -5292,9 +5414,8 @@ NTSTATUS WddmResumeRetained(_Inout_ BC250_DEVICE* Device)
+@@ -5463,9 +5585,8 @@ NTSTATUS WddmResumeRetained(_Inout_ BC250_DEVICE* Device)
              wddm->Stopping=FALSE;
              wddm->PowerLostWork=0;
              if (armVsync && !Device->VidPnFlipEnabled) {
@@ -2243,16 +2243,16 @@ index ef700f532..3e9d7fad5 100644
              }
              // The forced pause removed the DPCs that owed a report or a paging drain: they run again now.
              if (lost & (BC250_POWER_BUSY_REPORT|BC250_POWER_BUSY_COMPLETION|BC250_POWER_BUSY_PREEMPTION|
-@@ -5380,7 +5501,7 @@ void WddmStop(_Inout_ BC250_DEVICE* Device)
+@@ -5551,7 +5672,7 @@ void WddmStop(_Inout_ BC250_DEVICE* Device)
      // (Level Three, see WddmSummary).
      KeAcquireSpinLock(&wddm->Lock, &irql);
      wddm->Stopping = TRUE;
 -    if (wddm->VSyncArmed) { wddm->VSyncArmed = FALSE; KeCancelTimer(&wddm->VSyncTimer); }
 +    if (wddm->VSyncArmed) { wddm->VSyncArmed = FALSE; WddmVSyncTimerCancel(wddm); }
-     if (Device->DcnVsyncArmed != 0) (void)DcnVsyncEnable(Device, FALSE);
-     KeReleaseSpinLock(&wddm->Lock, irql);
-     // KMD196: after Stopping, before anything is freed. A held submission wakes, sees Stopping and drops its own
-@@ -5389,7 +5510,11 @@ void WddmStop(_Inout_ BC250_DEVICE* Device)
+     wddm->SubmitTimerArmed = FALSE;
+     KeCancelTimer(&wddm->SubmitTimer);
+     wddm->ComputeTimerArmed = FALSE;
+@@ -5564,7 +5685,11 @@ void WddmStop(_Inout_ BC250_DEVICE* Device)
      // moved past its snapshot and retests instead of waiting, and WddmSubmitHardware then refuses it.
      GfxRetireSignal(Device);
  
@@ -2265,7 +2265,7 @@ index ef700f532..3e9d7fad5 100644
      KeCancelTimer(&wddm->SubmitTimer);
      KeCancelTimer(&wddm->PagingSubmitTimer);
      KeCancelTimer(&wddm->PagingDrainTimer);
-@@ -5537,6 +5662,23 @@ static BOOLEAN WddmMemoryLayout(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG
+@@ -5714,6 +5839,23 @@ static BOOLEAN WddmMemoryLayout(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG
      // the top of the address space would otherwise underflow the overflow guard below and round to a plausible
      // layout.
      if (framebufferEnd>=limit) return FALSE;
@@ -2289,7 +2289,7 @@ index ef700f532..3e9d7fad5 100644
      // With large pages the segment starts on a 1 GiB physical boundary. Without AllowNonAlignedLargePageAddress,
      // VidMm sets LargePage only on an address aligned to the leaf table coverage (DXGK_GPUMMUCAPS), and that
      // address is a segment offset. The translation needs a 2 MiB page 2 MiB aligned and a 1 GiB page 1 GiB aligned,
-@@ -5566,6 +5708,7 @@ static BOOLEAN WddmMemoryLayout(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG
+@@ -5743,6 +5885,7 @@ static BOOLEAN WddmMemoryLayout(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG
      // hierarchy plus application tables.
      tableBytes=(available/32u)&~65535ull;
      if (tableBytes>BC250_TABLE_BUDGET_CAP) tableBytes=BC250_TABLE_BUDGET_CAP;
@@ -2297,7 +2297,7 @@ index ef700f532..3e9d7fad5 100644
      if (tableBytes<4ull*1024*1024) tableBytes=4ull*1024*1024;
      if (tableBytes>=available || available-tableBytes<65536ull) return FALSE;
      // The HUGE layout is for a segment below 1 GiB only. VidMm tests the alignment of the segment offset, and
-@@ -6228,6 +6371,38 @@ static NTSTATUS WddmPageTableLevelDesc(_In_ const BC250_DEVICE* Device, _In_ con
+@@ -6405,6 +6548,38 @@ static NTSTATUS WddmPageTableLevelDesc(_In_ const BC250_DEVICE* Device, _In_ con
      return STATUS_SUCCESS;
  }
  
@@ -2336,7 +2336,7 @@ index ef700f532..3e9d7fad5 100644
  static DXGKDDI_QUERYADAPTERINFO Bc250WddmQueryAdapterInfo;
  static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const DXGKARG_QUERYADAPTERINFO* QueryAdapterInfo)
  {
-@@ -6329,6 +6504,9 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
+@@ -6506,6 +6681,9 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
          status=PspReadFirmware(device,&firmware);
          if(!NT_SUCCESS(status))break;
          status=SmuReadFirmwareVersion(&device->Smu,&smuVersion);
@@ -2346,7 +2346,7 @@ index ef700f532..3e9d7fad5 100644
          if(!NT_SUCCESS(status))break;
          firmware.smc_version=smuVersion;
          RtlCopyMemory(QueryAdapterInfo->pOutputData, umd_caps_blob, UMD_CAPS_BYTES);
-@@ -7198,8 +7376,13 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
+@@ -7377,8 +7555,13 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
      // any other base, and that refusal arrives after the OS has taken SharedPrimaryTransition, which it
      // does not fall back from. Cross-adapter allocations require PAGE_SIZE alignment (WDDM 1.3 contract).
      // Nothing else moves - 64 bytes for every other allocation, as before.
@@ -2362,7 +2362,7 @@ index ef700f532..3e9d7fad5 100644
      if (object->Nv12.Alignment>info->Alignment) info->Alignment=object->Nv12.Alignment;
      info->HintedBank.Value = 0;
      info->MaximumRenamingListLength = 0;
-@@ -8017,6 +8200,29 @@ static BOOLEAN WddmNativeDmaMapping(ULONGLONG Root, DXGKARG_BUILDPAGINGBUFFER* B
+@@ -8201,6 +8384,29 @@ static BOOLEAN WddmNativeDmaMapping(ULONGLONG Root, DXGKARG_BUILDPAGINGBUFFER* B
      }
  }
  
@@ -2392,7 +2392,7 @@ index ef700f532..3e9d7fad5 100644
  static NTSTATUS WddmBuildNativeVirtual(BC250_DEVICE* Device, ULONGLONG Root,
      BOOLEAN Fill, DXGKARG_BUILDPAGINGBUFFER* Build, ULONGLONG* Moved)
  {
-@@ -8031,7 +8237,8 @@ static NTSTATUS WddmBuildNativeVirtual(BC250_DEVICE* Device, ULONGLONG Root,
+@@ -8215,7 +8421,8 @@ static NTSTATUS WddmBuildNativeVirtual(BC250_DEVICE* Device, ULONGLONG Root,
      if(!Root || !Build->DmaBufferGpuVirtualAddress ||
         !WddmNativeDataBounds(Device,Root,destination,total,TRUE,&dstLow,&dstHigh) ||
         (!Fill && (!WddmNativeDataBounds(Device,Root,source,total,FALSE,&srcLow,&srcHigh) ||
@@ -2402,7 +2402,7 @@ index ef700f532..3e9d7fad5 100644
      if(!Build->pDmaBufferPrivateData || Build->DmaBufferPrivateDataSize<PAGING_PRIVATE_NATIVE_BYTES+PAGING_PRIVATE_JOB_BYTES)
          return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
      status=GfxPagingBuildNative(Device,Fill,source,destination,total,Fill?Build->FillVirtual.FillPattern:0,
-@@ -10728,7 +10935,25 @@ static void WddmPresentBlit(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXGKARG_
+@@ -10954,7 +11161,25 @@ static void WddmPresentBlit(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXGKARG_
  #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
      Bd289BlitEnter(passive);        // blits inside, and whether this one holds the scan-out mutex
  #endif
@@ -2429,7 +2429,7 @@ index ef700f532..3e9d7fad5 100644
  #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
      Bd289BlitLeave();
  #endif
-@@ -12511,6 +12736,23 @@ static BOOLEAN WddmWriterEndLocked(_In_ PVOID Context)
+@@ -12737,6 +12962,23 @@ static BOOLEAN WddmWriterEndLocked(_In_ PVOID Context)
              w->Status = STATUS_DEVICE_HARDWARE_ERROR;
          }
      }
@@ -2453,7 +2453,7 @@ index ef700f532..3e9d7fad5 100644
      if (wddm->Faulting) w->Status = STATUS_DEVICE_HARDWARE_ERROR;
      if (w->Invalidate && !programmed && !(owes && !device->VidPnFlipEnabled)) WddmPrimaryInvalidate(wddm);
      WddmWuClose(device, wddm, w->Generation + 1u, w->Answer, result);
-@@ -12629,6 +12871,19 @@ static NTSTATUS WddmDestroyRestore(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_W
+@@ -12855,6 +13097,19 @@ static NTSTATUS WddmDestroyRestore(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_W
      if (d.Refused) return STATUS_DEVICE_BUSY;
      if (d.NeedWriter) {
          if (!WddmPrimaryExclusiveBegin(Device, BC250_WRITER_DESTROY, &generation)) return STATUS_DEVICE_BUSY;
@@ -2473,7 +2473,7 @@ index ef700f532..3e9d7fad5 100644
          status = WddmSection(Device, WddmDestroyTakeLocked, &d);
          if (!NT_SUCCESS(status)) {
              WddmWriterSectionFailure(Device, Wddm, status);
-@@ -12660,6 +12915,11 @@ typedef struct _BC250_WDDM_FLIP {
+@@ -12886,6 +13141,11 @@ typedef struct _BC250_WDDM_FLIP {
      ULONGLONG Bytes;
      ULONG PlaneFormat;
      BOOLEAN Mpo3;                       // BD-307: plane 0 of the MPO3 DDI, retired by PresentId (mpo3_track.h)
@@ -2485,7 +2485,7 @@ index ef700f532..3e9d7fad5 100644
      ULONGLONG PresentId;
      BOOLEAN EffectiveImmediate;         // BD-223: FALSE when address-only guard demoted FlipImmediate to VSync
  } BC250_WDDM_FLIP;
-@@ -12764,8 +13024,21 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -12990,8 +13250,21 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
          else if (allocation && allocation->ScanoutRequested &&
              ((device->VramMcBase | (ULONGLONG)device->VramPhysical.QuadPart) & 0xFFFull))
              admit=BC250_SCANOUT_ALIGNMENT;
@@ -2508,7 +2508,7 @@ index ef700f532..3e9d7fad5 100644
          InterlockedIncrement(&wddm->ScanoutAdmits[admit]);
          if (candidate.ScanoutRequested) InterlockedIncrement(&wddm->ScanoutRequests);
          if (admit!=BC250_SCANOUT_ADMIT_OK) {
-@@ -12777,6 +13050,11 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -13003,6 +13276,11 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
          else {
              scanout=candidate.ScanoutRequested?TRUE:FALSE;
              if (scanout) scanoutObject=allocation;
@@ -2520,7 +2520,7 @@ index ef700f532..3e9d7fad5 100644
              // Admission guarantees a plane encoding of the row's own size (scanout_admit.h).
              planeFormat=Bc250PlaneFormatOf(candidate.Format);
              status=STATUS_SUCCESS;
-@@ -12863,11 +13141,58 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -13089,11 +13367,58 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
      if (!device->VidPnFlipEnabled)
      {
          // The flip gate is closed (EnableVidPnFlip): publish only. The software timer reports Desired.
@@ -2580,7 +2580,7 @@ index ef700f532..3e9d7fad5 100644
          flip->Result = STATUS_SUCCESS;
      }
      else if (!changed && !(immediate && DcnFlipPending(device, (ULONGLONG)address)))
-@@ -13887,7 +14212,7 @@ static NTSTATUS Bc250WddmGetScanLine(_In_ const HANDLE hAdapter, _Inout_ DXGKARG
+@@ -14113,7 +14438,7 @@ static NTSTATUS Bc250WddmGetScanLine(_In_ const HANDLE hAdapter, _Inout_ DXGKARG
      // plausible answer rather than a measured one - it is here because a driver claiming FlipOnVSyncMmIo that
      // leaves GetScanLine NULL leaves dxgkrnl no way to ask where the beam is.
      now = KeQueryPerformanceCounter(&frequency);
@@ -2590,7 +2590,7 @@ index ef700f532..3e9d7fad5 100644
      if (period == 0 || since >= period)
      {
 diff --git a/driver/shim/bc250_dcn201_pipe.c b/driver/shim/bc250_dcn201_pipe.c
-index 09438eca0..ba02010ae 100644
+index 09438eca..ba02010a 100644
 --- a/driver/shim/bc250_dcn201_pipe.c
 +++ b/driver/shim/bc250_dcn201_pipe.c
 @@ -17,7 +17,8 @@ typedef int int32_t;
@@ -2692,7 +2692,7 @@ index 09438eca0..ba02010ae 100644
  {
      display_pipe_dest_params_st a=*x,b=*y;
 diff --git a/driver/shim/bc250_dcn201_pipe.h b/driver/shim/bc250_dcn201_pipe.h
-index bd6f75b6f..b655a2e4e 100644
+index bd6f75b6..b655a2e4 100644
 --- a/driver/shim/bc250_dcn201_pipe.h
 +++ b/driver/shim/bc250_dcn201_pipe.h
 @@ -56,6 +56,13 @@ long Bc250Dcn201RequestorValidate(const BC250_DML201_PLAN* Plan, unsigned int Dc
@@ -2710,7 +2710,7 @@ index bd6f75b6f..b655a2e4e 100644
  // whole is written whole; any other field is read, modified and written. The watermarks stay.
  long Bc250Dcn201RequestorRestoreLocked(BC250_DISP_IO* Io, const BC250_DCN201_REQUESTOR_SAVE* Save);
 diff --git a/driver/shim/bc250_dml201.c b/driver/shim/bc250_dml201.c
-index fce3189a2..7e8c6a9f9 100644
+index fce3189a..7e8c6a9f 100644
 --- a/driver/shim/bc250_dml201.c
 +++ b/driver/shim/bc250_dml201.c
 @@ -423,3 +423,114 @@ int Bc250Dml201PlanGroup(const BC250_DML201_INPUT *timing,
@@ -2829,7 +2829,7 @@ index fce3189a2..7e8c6a9f9 100644
 +    return result;
 +}
 diff --git a/driver/shim/bc250_dml201.h b/driver/shim/bc250_dml201.h
-index f0d84e12a..78bb4c785 100644
+index f0d84e12..78bb4c78 100644
 --- a/driver/shim/bc250_dml201.h
 +++ b/driver/shim/bc250_dml201.h
 @@ -115,4 +115,6 @@ typedef struct BC250_DML201_GROUP_PLAN {
@@ -2841,7 +2841,7 @@ index f0d84e12a..78bb4c785 100644
  #endif
 diff --git a/driver/shim/pipe_hubp3_remap.inc b/driver/shim/pipe_hubp3_remap.inc
 new file mode 100644
-index 000000000..e69de29bb
+index 00000000..e69de29b
 -- 
 2.47.3
 

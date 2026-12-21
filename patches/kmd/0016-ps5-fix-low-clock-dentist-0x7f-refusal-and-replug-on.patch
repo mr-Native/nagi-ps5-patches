@@ -1,7 +1,7 @@
-From 6efceaa48b91099c9a511bd43aa18ec4137c5822 Mon Sep 17 00:00:00 2001
+From 63f84394dc1d2c11426e79b5f3491baff77d136c Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 03:03:47 +0100
-Subject: [PATCH 16/19] ps5: fix low-clock dentist 0x7f refusal and replug on
+Subject: [PATCH 16/21] ps5: fix low-clock dentist 0x7f refusal and replug on
  failed CommitVidPn
 
 ---
@@ -14,7 +14,7 @@ Subject: [PATCH 16/19] ps5: fix low-clock dentist 0x7f refusal and replug on
  6 files changed, 57 insertions(+), 8 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index cbabda1ad..56237e1b3 100644
+index 4aee7fe6..daf81cac 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -832,6 +832,7 @@ void Ps5HpReject(_In_ const BC250_DEVICE* Device, ULONG ModeId);
@@ -26,7 +26,7 @@ index cbabda1ad..56237e1b3 100644
  ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
  ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
 diff --git a/driver/kmd/display_inherited_vidpn.h b/driver/kmd/display_inherited_vidpn.h
-index e277a6a89..7c1e82c77 100644
+index e277a6a8..7c1e82c7 100644
 --- a/driver/kmd/display_inherited_vidpn.h
 +++ b/driver/kmd/display_inherited_vidpn.h
 @@ -114,7 +114,12 @@ static NTSTATUS DisplayInheritedVidPn(BC250_DEVICE* Device, D3DKMDT_HVIDPN Handl
@@ -44,7 +44,7 @@ index e277a6a89..7c1e82c77 100644
          }
          if (Result) {
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
-index 62fe51f17..1c2d5795b 100644
+index 62fe51f1..1c2d5795 100644
 --- a/driver/kmd/ps5_hpmode.c
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -290,7 +290,7 @@ static int HpVsc(const struct ps5_dcn201_mmio* Io, uint32_t ClockKhz)
@@ -110,7 +110,7 @@ index 62fe51f17..1c2d5795b 100644
      else GuardLog("ps5 hpmode: %s programmed again", current.Name);
      GuardPs5Note(L"HotplugModeBackStep", back);
 diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
-index 065bf7c66..1fe8f9746 100644
+index 065bf7c6..1fe8f974 100644
 --- a/driver/kmd/ps5hp/dcn201-dispclk.h
 +++ b/driver/kmd/ps5hp/dcn201-dispclk.h
 @@ -49,7 +49,10 @@ static inline int ps5_dcn201_dispclk_raise(const struct ps5_dcn201_mmio *io,uint
@@ -126,7 +126,7 @@ index 065bf7c66..1fe8f9746 100644
   /* Upstream Linux dcn201_clk_mgr.c defaults dentist_vco_freq_khz to 3000000 kHz (FbMult_int=30) when
    * CLK4_CLK_PLL_REQ reads 0 (observed on PS5 Pro Viola 1002:13DA where CLK4 counters are gated). */
 diff --git a/driver/kmd/ps5hp/dcn201-generic.c b/driver/kmd/ps5hp/dcn201-generic.c
-index 130eec5bb..0be3f9ac7 100644
+index 130eec5b..0be3f9ac 100644
 --- a/driver/kmd/ps5hp/dcn201-generic.c
 +++ b/driver/kmd/ps5hp/dcn201-generic.c
 @@ -70,7 +70,11 @@ int ps5_dcn201_generic_build(const struct ps5_timing *t, void *workspace, unsign
@@ -143,10 +143,10 @@ index 130eec5bb..0be3f9ac7 100644
      {   /* PS5 Linux: both pipes carry the DLG/TTU of pipe 0 (symmetric split) */
          const display_dlg_regs_st *g = &plan[0].Dlg;
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index d9e8fbade..b48c2485b 100644
+index beb74823..10706a1f 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -6674,6 +6674,7 @@ static struct {
+@@ -6851,6 +6851,7 @@ static struct {
      ULONG Mode;
      KEVENT ModeRequest;                             /* 0.7.216.1230: a Settings commit asks for another real mode */
      volatile LONG RequestId;                        /* mode id + 1, 0 = none */
@@ -154,7 +154,7 @@ index d9e8fbade..b48c2485b 100644
  } g_Ps5Hp;
  static ULONG Ps5HpSetting(void);
  BOOLEAN Ps5HpRealModesOn(void)
-@@ -6698,6 +6699,12 @@ NTSTATUS Ps5HpRequestMode(ULONG ModeId)
+@@ -6875,6 +6876,12 @@ NTSTATUS Ps5HpRequestMode(ULONG ModeId)
      KeSetEvent(&g_Ps5Hp.ModeRequest, IO_NO_INCREMENT, FALSE);
      return STATUS_SUCCESS;
  }
@@ -167,7 +167,7 @@ index d9e8fbade..b48c2485b 100644
  static ULONG Ps5HpSetting(void)                     /* Parameters\EnableHotplugModeSet, 0 when absent or not a REG_DWORD */
  {
      static const WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\bc250kmd\\Parameters";
-@@ -6826,10 +6833,21 @@ static void Ps5HpOnPick(BC250_DEVICE* Device, ULONG* LastSeq)
+@@ -7003,10 +7010,21 @@ static void Ps5HpOnPick(BC250_DEVICE* Device, ULONG* LastSeq)
   * so dxgkrnl re-reads the running tuple), outside the DDI. */
  static void Ps5HpOnRequest(BC250_DEVICE* Device)
  {
@@ -190,7 +190,7 @@ index d9e8fbade..b48c2485b 100644
      if (id < 0 || !Ps5HpModeTiming((ULONG)id, &clk, &h, &v)) return;
      GuardLog("ps5 realmode: request %ld %ux%u %lu kHz", id, h, v, clk);
      status = Ps5HpModeChange(Device, (ULONG)id, clk, h, v);
-@@ -6904,6 +6922,7 @@ void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device)
+@@ -7081,6 +7099,7 @@ void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device)
      KeInitializeEvent(&g_Ps5Hp.Stop, NotificationEvent, FALSE);
      KeInitializeEvent(&g_Ps5Hp.ModeRequest, SynchronizationEvent, FALSE);
      InterlockedExchange(&g_Ps5Hp.RequestId, 0);

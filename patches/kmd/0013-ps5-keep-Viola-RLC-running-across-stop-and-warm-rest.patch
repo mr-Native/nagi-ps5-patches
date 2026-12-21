@@ -1,7 +1,7 @@
-From 1a081565be397faea877298687bd762158583138 Mon Sep 17 00:00:00 2001
+From 2d6d4727fa0eb15c185ee9a7d6906ded33f6e1b8 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 17:32:12 +0100
-Subject: [PATCH 13/19] ps5: keep Viola RLC running across stop and warm
+Subject: [PATCH 13/21] ps5: keep Viola RLC running across stop and warm
  restart to preserve MP1 SMU
 
 ---
@@ -13,7 +13,7 @@ Subject: [PATCH 13/19] ps5: keep Viola RLC running across stop and warm
  5 files changed, 35 insertions(+), 16 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index ea4b12059..cbabda1ad 100644
+index 35e07ffb..4aee7fe6 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -1024,6 +1024,7 @@ NTSTATUS Ps5AtomRunTable(_Inout_ BC250_DEVICE* Device, ULONG Root, PVOID Params,
@@ -25,7 +25,7 @@ index ea4b12059..cbabda1ad 100644
  NTSTATUS MmioWrite(_In_ const BC250_DEVICE* Device, ULONG Offset, ULONG Value);
  NTSTATUS MmioGartRead(_In_ const BC250_DEVICE* Device, ULONG Offset, _Out_ ULONG* Value);
 diff --git a/driver/kmd/ps5_direct_load.c b/driver/kmd/ps5_direct_load.c
-index d31511b8a..78caf2000 100644
+index d31511b8..78caf200 100644
 --- a/driver/kmd/ps5_direct_load.c
 +++ b/driver/kmd/ps5_direct_load.c
 @@ -53,6 +53,13 @@ void Ps5DirectGpaOverride(_In_ volatile ULONG *Mmio)
@@ -43,7 +43,7 @@ index d31511b8a..78caf2000 100644
  // side-effect-free check that the DriverStore blob is the expected ucode before any register write.
  NTSTATUS Ps5DirectInspect(_In_z_ const char *Name, _In_reads_bytes_(Len) const UCHAR *Blob, _In_ ULONG Len)
 diff --git a/driver/kmd/ps5lab/gfx10-ucode.c b/driver/kmd/ps5lab/gfx10-ucode.c
-index b1ce89dbb..673f7243d 100644
+index b1ce89db..673f7243 100644
 --- a/driver/kmd/ps5lab/gfx10-ucode.c
 +++ b/driver/kmd/ps5lab/gfx10-ucode.c
 @@ -18,7 +18,6 @@ int ps5_set_gc_bases(uint32_t seg0, uint32_t seg1)
@@ -71,7 +71,7 @@ index b1ce89dbb..673f7243d 100644
      for (uint32_t i = 0; i < u.size_dwords; i++)
          ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_DATA, le32(blob + u.offset_bytes + 4 * i));
 diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
-index a9e5a0f82..2763457a2 100644
+index a9e5a0f8..2763457a 100644
 --- a/driver/kmd/psp.c
 +++ b/driver/kmd/psp.c
 @@ -663,7 +663,15 @@ static void PspExecutePrepared(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAP
@@ -92,10 +92,10 @@ index a9e5a0f82..2763457a2 100644
  #else
                  if (i == 0)
 diff --git a/driver/shim/bc250_gfx.c b/driver/shim/bc250_gfx.c
-index 77a97e1df..4d712414a 100644
+index ad6e700b..c089a772 100644
 --- a/driver/shim/bc250_gfx.c
 +++ b/driver/shim/bc250_gfx.c
-@@ -691,17 +691,18 @@ static void bc250_update_spm_vmid(struct amdgpu_device *adev, unsigned int vmid)
+@@ -696,17 +696,18 @@ static void bc250_update_spm_vmid(struct amdgpu_device *adev, unsigned int vmid)
  		WREG32_SOC15(GC, 0, mmRLC_SPM_MC_CNTL, data);
  }
  
@@ -120,7 +120,7 @@ index 77a97e1df..4d712414a 100644
  	tmp = REG_SET_FIELD(tmp, RLC_CNTL, RLC_ENABLE_F32, 0);
  	WREG32_SOC15(GC, 0, mmRLC_CNTL, tmp);
  }
-@@ -892,6 +893,16 @@ int bc250_gfx_rlc_resume(struct amdgpu_device *adev)
+@@ -897,6 +898,16 @@ int bc250_gfx_rlc_resume(struct amdgpu_device *adev)
  	if (adev->gfx.rlc.cs_ptr == NULL)
  		return BC250_EINVAL;
  

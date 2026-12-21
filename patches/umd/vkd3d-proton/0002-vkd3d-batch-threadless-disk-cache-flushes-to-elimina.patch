@@ -1,4 +1,4 @@
-From 1787bd35ec31eaf8e753db4f3a0b0bbb1c83710e Mon Sep 17 00:00:00 2001
+From 604b41d411ba143483149fee024e957ae32696e8 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:12:27 +0100
 Subject: [PATCH 2/3] vkd3d: batch threadless disk cache flushes to eliminate
@@ -10,7 +10,7 @@ Subject: [PATCH 2/3] vkd3d: batch threadless disk cache flushes to eliminate
  2 files changed, 13 insertions(+), 1 deletion(-)
 
 diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
-index d83f1048..73ab31c7 100644
+index d67f08f..e18d6cc 100644
 --- a/libs/vkd3d/cache.c
 +++ b/libs/vkd3d/cache.c
 @@ -2902,7 +2902,17 @@ HRESULT vkd3d_pipeline_library_store_pipeline_to_disk_cache(
@@ -33,10 +33,10 @@ index d83f1048..73ab31c7 100644
          return S_OK;
      }
 diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
-index a8720157..900345f4 100644
+index 672cebd..e310798 100644
 --- a/libs/vkd3d/vkd3d_private.h
 +++ b/libs/vkd3d/vkd3d_private.h
-@@ -2944,6 +2944,8 @@ struct vkd3d_pipeline_library_disk_cache
+@@ -2949,6 +2949,8 @@ struct vkd3d_pipeline_library_disk_cache
       * on demand. */
      FILE *stream_archive_write_file;
      bool stream_archive_attempted_write;

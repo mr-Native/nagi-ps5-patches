@@ -1,12 +1,15 @@
-From ae37c1d986625b67563405b4a93be46fd73fed8f Mon Sep 17 00:00:00 2001
+From 6228be73a6c586fd03bfa1091140a0b3b8fb5fde Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 20 Dec 2026 12:31:21 +0100
-Subject: [PATCH] ps5: refresh FLAVA3 audio config (stages 12+13) after
+Subject: [PATCH 20/21] ps5: refresh FLAVA3 audio config (stages 12+13) after
  DpAudioStart on mode switch
 
+---
+ driver/kmd/ps5_hpmode.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
 
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
-index 4a12339c2..c9dc4b2bd 100644
+index 4a12339c..c9dc4b2b 100644
 --- a/driver/kmd/ps5_hpmode.c
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -43,6 +43,7 @@

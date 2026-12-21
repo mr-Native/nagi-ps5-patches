@@ -1,4 +1,4 @@
-From 849a3bdc9ee07daf809a61c715d2d36e97a75543 Mon Sep 17 00:00:00 2001
+From e3505cb1eaf21c19f1482321e22962fdd8be793a Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:11:30 +0100
 Subject: [PATCH 1/2] d3d12: admit DENY_L0_DEMOTION, linear shared fallback,
@@ -11,7 +11,7 @@ Subject: [PATCH 1/2] d3d12: admit DENY_L0_DEMOTION, linear shared fallback,
  3 files changed, 57 insertions(+), 33 deletions(-)
 
 diff --git a/driver/umd/d3d12/engine-ddi/caps.cpp b/driver/umd/d3d12/engine-ddi/caps.cpp
-index 239e40e13..52e944d62 100644
+index 239e40e1..52e944d6 100644
 --- a/driver/umd/d3d12/engine-ddi/caps.cpp
 +++ b/driver/umd/d3d12/engine-ddi/caps.cpp
 @@ -284,19 +284,25 @@ uint32_t vrs_contract_provenance_flags(const BC250_VKD3D_VRS_CONTRACT& v) noexce
@@ -46,10 +46,10 @@ index 239e40e13..52e944d62 100644
          if (rev >= 2u && (provenance & BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1) != 0u)
              return D3D12DDI_VARIABLE_SHADING_RATE_TIER_1;
 diff --git a/driver/umd/d3d12/engine-ddi/resources.cpp b/driver/umd/d3d12/engine-ddi/resources.cpp
-index 40cc2ddac..bcb57860f 100644
+index 8a6f185d..7682a631 100644
 --- a/driver/umd/d3d12/engine-ddi/resources.cpp
 +++ b/driver/umd/d3d12/engine-ddi/resources.cpp
-@@ -1168,38 +1168,56 @@ HRESULT create_heap_and_resource(DeviceContext* c, const D3D12DDIARG_CREATEHEAP_
+@@ -1178,38 +1178,56 @@ HRESULT create_heap_and_resource(DeviceContext* c, const D3D12DDIARG_CREATEHEAP_
          if (hr == kShareRequired) {
              // BD-075, BD-217: the shell requests a shared-capable surface before
              // allocating. Obtain the actual linear layout before the retry.
@@ -134,10 +134,10 @@ index 40cc2ddac..bcb57860f 100644
          if (FAILED(hr)) {
              // BD-101. The code this slot reports to the runtime is clamped to E_OUTOFMEMORY, because a create
 diff --git a/driver/umd/d3d12/heap-import.cpp b/driver/umd/d3d12/heap-import.cpp
-index c0af96caf..6ff39ce2b 100644
+index ee845f37..fdbcbd4e 100644
 --- a/driver/umd/d3d12/heap-import.cpp
 +++ b/driver/umd/d3d12/heap-import.cpp
-@@ -773,7 +773,7 @@ HRESULT RuntimeHeapImports::allocate_import(const engine_ddi::MemoryRequest* req
+@@ -883,7 +883,7 @@ HRESULT RuntimeHeapImports::allocate_import(const engine_ddi::MemoryRequest* req
      // The DDI does not tell the shell whether this create is actually shared.
      const bool shareable=(request->flags&engine_ddi::kMemoryShareable)!=0;
      unsigned allowed=D3D12DDI_HEAP_FLAG_BUFFERS|D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES|D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES|

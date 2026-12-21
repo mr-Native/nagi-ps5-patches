@@ -1,4 +1,4 @@
-From a834a2e3273dd6434355bc069d05ba9221a4232d Mon Sep 17 00:00:00 2001
+From e2a467cbbf400c736f2298e116c573e13ffd999d Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk(optional): add WDDM PSWloader FPS overlay compositor

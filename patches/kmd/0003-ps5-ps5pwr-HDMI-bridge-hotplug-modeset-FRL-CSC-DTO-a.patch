@@ -1,7 +1,7 @@
-From 5c847d50b591271973d53c3bf370b383af000e9f Mon Sep 17 00:00:00 2001
+From eb086802ceb38dfb088bcb4a7e5371dadf2886ab Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 12 Dec 2026 03:28:58 +0100
-Subject: [PATCH 03/19] ps5: ps5pwr HDMI bridge, hotplug modeset, FRL CSC/DTO,
+Subject: [PATCH 03/21] ps5: ps5pwr HDMI bridge, hotplug modeset, FRL CSC/DTO,
  and Viola DP audio
 
 ---
@@ -69,7 +69,7 @@ Subject: [PATCH 03/19] ps5: ps5pwr HDMI bridge, hotplug modeset, FRL CSC/DTO,
  create mode 100644 driver/kmd/ps5hp/ps5-display-mode.h
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index 337fb494a..f6690fb9b 100644
+index fa438c68..18134abf 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -806,6 +806,31 @@ void GuardReleaseStart(void);       // orderly stop of a started device: give th
@@ -104,7 +104,7 @@ index 337fb494a..f6690fb9b 100644
  ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
  ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
  // EnableHardwarePointer (REG_DWORD under Parameters, read only in DriverEntry, both flavours, absent = 1): the
-@@ -1765,6 +1790,9 @@ void WddmGateConsume(void);                     // BD-185: one-shot closure, aft
+@@ -1782,6 +1807,9 @@ void WddmGateConsume(void);                     // BD-185: one-shot closure, aft
  void WddmBuildTable(_Out_ DRIVER_INITIALIZATION_DATA* Data);
  void WddmLevelStart(_Inout_ BC250_DEVICE* Device);  // StartDevice: the WDDMVersion of this start (WddmVersionCap)
  NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device);   // required resources fail before paging DDIs begin
@@ -115,7 +115,7 @@ index 337fb494a..f6690fb9b 100644
  void WddmStop(_Inout_ BC250_DEVICE* Device);
  // BD-296 part (b): display.c's BC250_ESCAPE_SET_DESKTOP_COMPOSITOR. Compositor: the caller's token user is a Window
 diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
-index a1213fce1..72521e328 100644
+index a1213fce..72521e32 100644
 --- a/driver/kmd/connector.c
 +++ b/driver/kmd/connector.c
 @@ -367,6 +367,50 @@ static void Indicate(BC250_DEVICE* Device, BOOLEAN Connected, ULONG Generation)
@@ -187,7 +187,7 @@ index a1213fce1..72521e328 100644
      // a programming callback proved unavailable. Publish only the saved tuple.
      Bc250ModeListBuild(Device->Post.Width,Device->Post.Height,NULL,BC250_DISPLAY_MODES_OFF,&m->Modes);
 diff --git a/driver/kmd/connector.h b/driver/kmd/connector.h
-index 2bc208dd3..d36a51209 100644
+index 2bc208dd..d36a5120 100644
 --- a/driver/kmd/connector.h
 +++ b/driver/kmd/connector.h
 @@ -50,7 +50,8 @@ typedef struct _BC250_CONNECTOR {
@@ -201,7 +201,7 @@ index 2bc208dd3..d36a51209 100644
      BC250_CONNECTOR_OPEN_DIAG FirstOpen;
      BC250_CONNECTOR_TARGET_DIAG FirstAttempt;
 diff --git a/driver/kmd/display.c b/driver/kmd/display.c
-index c6bd1e0f2..af16ab22b 100644
+index a229828d..22ba74d1 100644
 --- a/driver/kmd/display.c
 +++ b/driver/kmd/display.c
 @@ -5,6 +5,7 @@
@@ -212,7 +212,7 @@ index c6bd1e0f2..af16ab22b 100644
  #include "escape_commands.h"
  #include "amd_identity.h"
  #include "log_rate.h"
-@@ -1110,6 +1111,36 @@ NTSTATUS DisplayPrepareInheritedTiming(_Inout_ BC250_DEVICE* Device)
+@@ -1113,6 +1114,36 @@ NTSTATUS DisplayPrepareInheritedTiming(_Inout_ BC250_DEVICE* Device)
      // Full WDDM must provide the actual inherited timing or refuse the mode;
      // nominal60Hz and zero blanking are not hardware measurements.
      if (Device->FullWddm) status=DisplayReadInheritedTiming(Device,Signal);
@@ -249,7 +249,7 @@ index c6bd1e0f2..af16ab22b 100644
      if (!NT_SUCCESS(status)) { DisplayLogRefusedTiming(Device,status); return status; }
      if (Device->FullWddm) status=ModesetPrepareInherited(Device,Signal);
      if (!NT_SUCCESS(status)) return status; // the pipe diagnostic retains the actual failure and read mask
-@@ -1197,6 +1228,42 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
+@@ -1200,6 +1231,42 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
      if (count == 0 || count > BC250_SOURCE_MODE_MAX) return STATUS_GRAPHICS_INVALID_PIXELFORMAT;
      status = VidPn->pfnCreateNewSourceModeSet(hVidPn, SourceId, &hSet, &set);
      if (!NT_SUCCESS(status)) return status;
@@ -292,7 +292,7 @@ index c6bd1e0f2..af16ab22b 100644
  
      for (size = 0; size < sizes && NT_SUCCESS(status); ++size)
      {
-@@ -1226,6 +1293,9 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
+@@ -1229,6 +1296,9 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
              else offered++;
          }
      }
@@ -302,7 +302,7 @@ index c6bd1e0f2..af16ab22b 100644
      // The native size is always cofunctional with identity; an empty set would leave dxgkrnl no mode at all.
      if (NT_SUCCESS(status) && offered == 0) status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
      if (NT_SUCCESS(status)) status = VidPn->pfnAssignSourceModeSet(hVidPn, SourceId, hSet);
-@@ -1243,6 +1313,33 @@ static NTSTATUS OfferTargetMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
+@@ -1246,6 +1316,33 @@ static NTSTATUS OfferTargetMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
  
      status = VidPn->pfnCreateNewTargetModeSet(hVidPn, TargetId, &hSet, &set);
      if (!NT_SUCCESS(status)) return status;
@@ -336,7 +336,7 @@ index c6bd1e0f2..af16ab22b 100644
  
      status = set->pfnCreateNewModeInfo(hSet, &mode);
      if (NT_SUCCESS(status))
-@@ -1358,6 +1455,30 @@ static const char* DisplayInheritedModeRefusal(const BC250_DEVICE* Device,
+@@ -1361,6 +1458,30 @@ static const char* DisplayInheritedModeRefusal(const BC250_DEVICE* Device,
      return NULL;
  }
  
@@ -367,7 +367,7 @@ index c6bd1e0f2..af16ab22b 100644
  static BOOLEAN DisplayInheritedModeMatches(const BC250_DEVICE* Device,
      const D3DKMDT_VIDPN_SOURCE_MODE* Mode, const D3DKMDT_VIDPN_PRESENT_PATH* Path,
      const D3DKMDT_VIDEO_SIGNAL_INFO* Target)
-@@ -1720,9 +1841,40 @@ done:
+@@ -1723,9 +1844,40 @@ done:
      return status;
  }
  
@@ -408,7 +408,7 @@ index c6bd1e0f2..af16ab22b 100644
  {
      BC250_DEVICE* device = (BC250_DEVICE*)hAdapter;
      const DXGK_VIDPN_INTERFACE* vidpn = NULL;
-@@ -1807,7 +1959,15 @@ NTSTATUS Bc250RecommendFunctionalVidPn(_In_ const HANDLE hAdapter, _In_ const DX
+@@ -1810,7 +1962,15 @@ NTSTATUS Bc250RecommendFunctionalVidPn(_In_ const HANDLE hAdapter, _In_ const DX
      return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
  }
  
@@ -424,7 +424,7 @@ index c6bd1e0f2..af16ab22b 100644
  {
      BC250_DEVICE* device = (BC250_DEVICE*)hAdapter;
      const DXGK_VIDPN_INTERFACE* vidpn = NULL;
-@@ -2281,7 +2441,13 @@ NTSTATUS Bc250CommitVidPn(_In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITV
+@@ -2284,7 +2444,13 @@ NTSTATUS Bc250CommitVidPn(_In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITV
      path.Flags=(Commit->Flags.PathPoweredOff ? 0u : BC250_PATH_ACTIVE) |
          (Commit->Flags.PathPowerTransition ? BC250_PATH_POWER_ONLY : 0u);
      DisplayRetainCommitPower(device,Commit);
@@ -439,7 +439,7 @@ index c6bd1e0f2..af16ab22b 100644
  }
  
  NTSTATUS Bc250UpdateActiveVidPnPresentPath(_In_ const HANDLE hAdapter, _In_ const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH* const Update)
-@@ -2378,6 +2544,37 @@ NTSTATUS Bc250RecommendMonitorModes(_In_ const HANDLE hAdapter, _In_ const DXGKA
+@@ -2381,6 +2547,37 @@ NTSTATUS Bc250RecommendMonitorModes(_In_ const HANDLE hAdapter, _In_ const DXGKA
          ConnectorSnapshotRelease(snapshot);
          return status;
      }
@@ -478,7 +478,7 @@ index c6bd1e0f2..af16ab22b 100644
      if (!NT_SUCCESS(status)) return status;
  
 diff --git a/driver/kmd/display_inherited_vidpn.h b/driver/kmd/display_inherited_vidpn.h
-index 01f3fcc3e..e277a6a89 100644
+index 01f3fcc3..e277a6a8 100644
 --- a/driver/kmd/display_inherited_vidpn.h
 +++ b/driver/kmd/display_inherited_vidpn.h
 @@ -22,6 +22,7 @@ static NTSTATUS DisplayInheritedVidPn(BC250_DEVICE* Device, D3DKMDT_HVIDPN Handl
@@ -545,7 +545,7 @@ index 01f3fcc3e..e277a6a89 100644
          reason = "commit-pins";
          if (!sourcePinned || !targetPinned) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
 diff --git a/driver/kmd/display_timing.h b/driver/kmd/display_timing.h
-index 7a51ecf44..d8e49524d 100644
+index 7a51ecf4..d8e49524 100644
 --- a/driver/kmd/display_timing.h
 +++ b/driver/kmd/display_timing.h
 @@ -73,11 +73,33 @@ static NTSTATUS DisplayReadInheritedTiming(BC250_DEVICE* Device, D3DKMDT_VIDEO_S
@@ -583,7 +583,7 @@ index 7a51ecf44..d8e49524d 100644
          return DisplayDecodeTiming(first,Device->Post.Width,Device->Post.Height,Signal);
      status=DisplayDecodeGeometry(first,Device->Post.Width,Device->Post.Height,Signal);
 diff --git a/driver/kmd/display_timing_snapshot.h b/driver/kmd/display_timing_snapshot.h
-index 03409bc51..20f956243 100644
+index 03409bc5..20f95624 100644
 --- a/driver/kmd/display_timing_snapshot.h
 +++ b/driver/kmd/display_timing_snapshot.h
 @@ -21,6 +21,24 @@ static NTSTATUS DisplayTimingSnapshot(const BC250_DEVICE* Device, ULONG Values[T
@@ -612,7 +612,7 @@ index 03409bc51..20f956243 100644
  }
  
 diff --git a/driver/kmd/dpaudio.c b/driver/kmd/dpaudio.c
-index 2f5391a0d..1db90c440 100644
+index 2f5391a0..1db90c44 100644
 --- a/driver/kmd/dpaudio.c
 +++ b/driver/kmd/dpaudio.c
 @@ -39,6 +39,7 @@
@@ -790,7 +790,7 @@ index 2f5391a0d..1db90c440 100644
      if (obs != NULL) Bc250DpAudioObserve(&io, obs);
      IoClose(audio, &io);
 diff --git a/driver/kmd/dpaudio_seq.c b/driver/kmd/dpaudio_seq.c
-index 6bc0d6d12..c60786062 100644
+index 6bc0d6d1..c6078606 100644
 --- a/driver/kmd/dpaudio_seq.c
 +++ b/driver/kmd/dpaudio_seq.c
 @@ -849,6 +849,16 @@ long Bc250DpAudioStreamDisable(BC250_AZ_IO* Io, unsigned long Stream, BC250_DPAU
@@ -819,7 +819,7 @@ index 6bc0d6d12..c60786062 100644
      // Read only: what the DTO source select holds now, for the record.
      if (Bc250AzRead(Io, BC250_REG_DMU_DCCG_AUDIO_DTO_SOURCE, &Result->DtoSource) < 0) Result->DtoSource = 0;
 diff --git a/driver/kmd/edid.c b/driver/kmd/edid.c
-index e7c59aed8..98e4ddbb3 100644
+index e7c59aed..98e4ddbb 100644
 --- a/driver/kmd/edid.c
 +++ b/driver/kmd/edid.c
 @@ -349,6 +349,11 @@ unsigned long Bc250EdidParse(const unsigned char* Bytes, unsigned long Length, B
@@ -835,7 +835,7 @@ index e7c59aed8..98e4ddbb3 100644
      { 1280, 800 }, { 1280, 720 }, { 1152, 864 }, { 1024, 768 }, { 800, 600 }, { 640, 480 } };
  
 diff --git a/driver/kmd/edid.h b/driver/kmd/edid.h
-index 10cb04aff..d0cccfeb2 100644
+index 10cb04af..d0cccfeb 100644
 --- a/driver/kmd/edid.h
 +++ b/driver/kmd/edid.h
 @@ -131,6 +131,8 @@ unsigned long Bc250EdidTargetList(const BC250_EDID_INFO* Info, unsigned long Clo
@@ -848,7 +848,7 @@ index 10cb04aff..d0cccfeb2 100644
  typedef struct _BC250_MODE_LIST {
      unsigned long Count;
 diff --git a/driver/kmd/modeset.c b/driver/kmd/modeset.c
-index b3a90767a..45cfd07f0 100644
+index b3a90767..45cfd07f 100644
 --- a/driver/kmd/modeset.c
 +++ b/driver/kmd/modeset.c
 @@ -9,11 +9,22 @@
@@ -1926,7 +1926,7 @@ index b3a90767a..45cfd07f0 100644
 +#endif
 +}
 diff --git a/driver/kmd/modeset.h b/driver/kmd/modeset.h
-index bc4525658..48f3559e6 100644
+index bc452565..48f3559e 100644
 --- a/driver/kmd/modeset.h
 +++ b/driver/kmd/modeset.h
 @@ -48,6 +48,19 @@ typedef struct _BC250_MODESET {
@@ -1971,7 +1971,7 @@ index bc4525658..48f3559e6 100644
  // The scalings (BC250_SCALING_BIT()s) a source mode of Width x Height gets on this start; 0 when it is not offered.
  ULONG ModesetScalingSupport(const struct _BC250_DEVICE* Device, ULONG Width, ULONG Height);
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index e769797ab..34480e4bf 100644
+index 84338e01..ced2755d 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -72,6 +72,10 @@ NTSTATUS Bc250RemoveDevice(_In_ const PVOID MiniportDeviceContext)
@@ -2031,7 +2031,7 @@ index e769797ab..34480e4bf 100644
      HangDetectorStop();     // first: a stop may legitimately wait, and the detector must not judge it
      GuardRecordStopBegin(device); // closes health and saves the pre-teardown log without KeepLog
      GuardStage(StageStopEnter);
-@@ -763,7 +785,9 @@ NTSTATUS Bc250QueryChildStatus(_In_ const PVOID MiniportDeviceContext, _Inout_ P
+@@ -760,7 +782,9 @@ NTSTATUS Bc250QueryChildStatus(_In_ const PVOID MiniportDeviceContext, _Inout_ P
      case StatusConnection:
      {
          // Computed into a local and written once: see the size rule above.
@@ -2042,7 +2042,7 @@ index e769797ab..34480e4bf 100644
          ChildStatus->HotPlug.Connected = connected;
          // BD-341: kept and logged, because "Windows has no monitor" starts with this answer.
          ConnectorChildRecord((BC250_DEVICE*)MiniportDeviceContext, BC250_CHILD_EVENT_STATUS, connected, -1,
-@@ -866,6 +890,10 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+@@ -863,6 +887,10 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
              // BD-170 r6: dxgmms2 flushed the flip queue before this call (facts M904), so the power writers below owe
              // no flip (wddm.c's WddmFlipFlushed).
              WddmFlipFlushed(device);
@@ -2053,7 +2053,7 @@ index e769797ab..34480e4bf 100644
              HangDetectorPause(); CpuPause(device); DpmPause(device,ActionType); FanPause(device);
              DpAudioStop(device);    // AUDIO_ENABLED 0 before the display block goes down
              // The display half, then the engines: a failed display step no longer skips the save of the
-@@ -892,6 +920,11 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+@@ -889,6 +917,11 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
              if (!ConnectorIsEnabled(device)) HdmiLinkStartAudio(device,TRUE);
              else if (!InterlockedCompareExchange(&device->Connector.Pending,0,0)) DpAudioStart(device);
              HangDetectorResume();
@@ -2065,7 +2065,7 @@ index e769797ab..34480e4bf 100644
              InteropAdapterPower(device,DevicePowerState,ActionType);
          }
          return status;
-@@ -899,6 +932,10 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+@@ -896,6 +929,10 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
      // Display-only/initial PnP handling retains its existing ownership boundary.
      if (DeviceUid==DISPLAY_ADAPTER_HW_ID && DevicePowerState!=PowerDeviceD0) {
          StartHealthClose(device);
@@ -2076,7 +2076,7 @@ index e769797ab..34480e4bf 100644
          CpuStop(device);
          DpmStop(device);
          SmuMetricsStop(device);
-@@ -913,6 +950,10 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+@@ -910,6 +947,10 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
  void Bc250Unload(void)
  {
      HangDetectorStop();     // its thread and DPC run this image's code: joined before the image goes
@@ -2089,7 +2089,7 @@ index e769797ab..34480e4bf 100644
      PspDriverCleanup();     // retained images and device workers have drained before driver unload
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
 new file mode 100644
-index 000000000..62fe51f17
+index 00000000..62fe51f1
 --- /dev/null
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -0,0 +1,745 @@
@@ -2840,7 +2840,7 @@ index 000000000..62fe51f17
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
 new file mode 100644
-index 000000000..065bf7c66
+index 00000000..065bf7c6
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-dispclk.h
 @@ -0,0 +1,97 @@
@@ -2943,7 +2943,7 @@ index 000000000..065bf7c66
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-generic.c b/driver/kmd/ps5hp/dcn201-generic.c
 new file mode 100644
-index 000000000..130eec5bb
+index 00000000..130eec5b
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-generic.c
 @@ -0,0 +1,116 @@
@@ -3065,7 +3065,7 @@ index 000000000..130eec5bb
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-generic.h b/driver/kmd/ps5hp/dcn201-generic.h
 new file mode 100644
-index 000000000..3f6f9a067
+index 00000000..3f6f9a06
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-generic.h
 @@ -0,0 +1,23 @@
@@ -3094,7 +3094,7 @@ index 000000000..3f6f9a067
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-mode-replay.h b/driver/kmd/ps5hp/dcn201-mode-replay.h
 new file mode 100644
-index 000000000..0a4d735bc
+index 00000000..0a4d735b
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-mode-replay.h
 @@ -0,0 +1,21 @@
@@ -3121,7 +3121,7 @@ index 000000000..0a4d735bc
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-2560x1440p120.h b/driver/kmd/ps5hp/dcn201-pipe-replay-2560x1440p120.h
 new file mode 100644
-index 000000000..a773c48c9
+index 00000000..a773c48c
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-2560x1440p120.h
 @@ -0,0 +1,414 @@
@@ -3541,7 +3541,7 @@ index 000000000..a773c48c9
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-3440p100.h b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p100.h
 new file mode 100644
-index 000000000..ce8cd82b9
+index 00000000..ce8cd82b
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p100.h
 @@ -0,0 +1,414 @@
@@ -3961,7 +3961,7 @@ index 000000000..ce8cd82b9
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-3440p60.h b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p60.h
 new file mode 100644
-index 000000000..b16635d59
+index 00000000..b16635d5
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p60.h
 @@ -0,0 +1,414 @@
@@ -4381,7 +4381,7 @@ index 000000000..b16635d59
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-720p144.h b/driver/kmd/ps5hp/dcn201-pipe-replay-720p144.h
 new file mode 100644
-index 000000000..b6b5ddbca
+index 00000000..b6b5ddbc
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-720p144.h
 @@ -0,0 +1,414 @@
@@ -4801,7 +4801,7 @@ index 000000000..b6b5ddbca
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-ugreen1440p60.h b/driver/kmd/ps5hp/dcn201-pipe-replay-ugreen1440p60.h
 new file mode 100644
-index 000000000..d98b0c2d2
+index 00000000..d98b0c2d
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-ugreen1440p60.h
 @@ -0,0 +1,414 @@
@@ -5221,7 +5221,7 @@ index 000000000..d98b0c2d2
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay.h b/driver/kmd/ps5hp/dcn201-pipe-replay.h
 new file mode 100644
-index 000000000..8f8ad35d2
+index 00000000..8f8ad35d
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay.h
 @@ -0,0 +1,410 @@
@@ -5637,7 +5637,7 @@ index 000000000..8f8ad35d2
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-stream.c b/driver/kmd/ps5hp/dcn201-stream.c
 new file mode 100644
-index 000000000..75d8a4308
+index 00000000..75d8a430
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-stream.c
 @@ -0,0 +1,144 @@
@@ -5787,7 +5787,7 @@ index 000000000..75d8a4308
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-stream.h b/driver/kmd/ps5hp/dcn201-stream.h
 new file mode 100644
-index 000000000..80b0d3708
+index 00000000..80b0d370
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-stream.h
 @@ -0,0 +1,23 @@
@@ -5816,7 +5816,7 @@ index 000000000..80b0d3708
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-test-pattern.c b/driver/kmd/ps5hp/dcn201-test-pattern.c
 new file mode 100644
-index 000000000..b68b22c07
+index 00000000..b68b22c0
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-test-pattern.c
 @@ -0,0 +1,21 @@
@@ -5843,7 +5843,7 @@ index 000000000..b68b22c07
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-test-pattern.h b/driver/kmd/ps5hp/dcn201-test-pattern.h
 new file mode 100644
-index 000000000..53144a8cf
+index 00000000..53144a8c
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-test-pattern.h
 @@ -0,0 +1,11 @@
@@ -5860,7 +5860,7 @@ index 000000000..53144a8cf
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-timing.c b/driver/kmd/ps5hp/dcn201-timing.c
 new file mode 100644
-index 000000000..0e6103558
+index 00000000..0e610355
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-timing.c
 @@ -0,0 +1,98 @@
@@ -5964,7 +5964,7 @@ index 000000000..0e6103558
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-timing.h b/driver/kmd/ps5hp/dcn201-timing.h
 new file mode 100644
-index 000000000..f358823f5
+index 00000000..f358823f
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-timing.h
 @@ -0,0 +1,34 @@
@@ -6004,7 +6004,7 @@ index 000000000..f358823f5
 +#endif
 diff --git a/driver/kmd/ps5hp/edid-hdr-strip.h b/driver/kmd/ps5hp/edid-hdr-strip.h
 new file mode 100644
-index 000000000..3d201c553
+index 00000000..3d201c55
 --- /dev/null
 +++ b/driver/kmd/ps5hp/edid-hdr-strip.h
 @@ -0,0 +1,78 @@
@@ -6088,7 +6088,7 @@ index 000000000..3d201c553
 +#endif /* PS5_EDID_HDR_STRIP_H */
 diff --git a/driver/kmd/ps5hp/flava3-manual.h b/driver/kmd/ps5hp/flava3-manual.h
 new file mode 100644
-index 000000000..681e160b0
+index 00000000..681e160b
 --- /dev/null
 +++ b/driver/kmd/ps5hp/flava3-manual.h
 @@ -0,0 +1,38 @@
@@ -6132,7 +6132,7 @@ index 000000000..681e160b0
 +#endif
 diff --git a/driver/kmd/ps5hp/flava3-mode.h b/driver/kmd/ps5hp/flava3-mode.h
 new file mode 100644
-index 000000000..671d83c2f
+index 00000000..671d83c2
 --- /dev/null
 +++ b/driver/kmd/ps5hp/flava3-mode.h
 @@ -0,0 +1,25 @@
@@ -6163,7 +6163,7 @@ index 000000000..671d83c2f
 +#endif
 diff --git a/driver/kmd/ps5hp/icc-power.h b/driver/kmd/ps5hp/icc-power.h
 new file mode 100644
-index 000000000..97de363fb
+index 00000000..97de363f
 --- /dev/null
 +++ b/driver/kmd/ps5hp/icc-power.h
 @@ -0,0 +1,70 @@
@@ -6239,7 +6239,7 @@ index 000000000..97de363fb
 +#endif
 diff --git a/driver/kmd/ps5hp/ps5-display-mode.c b/driver/kmd/ps5hp/ps5-display-mode.c
 new file mode 100644
-index 000000000..2e88cf190
+index 00000000..2e88cf19
 --- /dev/null
 +++ b/driver/kmd/ps5hp/ps5-display-mode.c
 @@ -0,0 +1,762 @@
@@ -7007,7 +7007,7 @@ index 000000000..2e88cf190
 +}
 diff --git a/driver/kmd/ps5hp/ps5-display-mode.h b/driver/kmd/ps5hp/ps5-display-mode.h
 new file mode 100644
-index 000000000..8b30f22bb
+index 00000000..8b30f22b
 --- /dev/null
 +++ b/driver/kmd/ps5hp/ps5-display-mode.h
 @@ -0,0 +1,178 @@
@@ -7190,10 +7190,10 @@ index 000000000..8b30f22bb
 +                                unsigned bridge, uint8_t trained_frl_rate);
 +#endif
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index 3e9d7fad5..562cb2053 100644
+index e019ff6d..54cdf788 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -6402,6 +6402,535 @@ static BOOLEAN Ps5HoldNonNative(_In_ const BC250_DEVICE* Device)
+@@ -6579,6 +6579,535 @@ static BOOLEAN Ps5HoldNonNative(_In_ const BC250_DEVICE* Device)
  #endif
      return FALSE;
  }
@@ -7729,7 +7729,7 @@ index 3e9d7fad5..562cb2053 100644
  #endif
  static DXGKDDI_QUERYADAPTERINFO Bc250WddmQueryAdapterInfo;
  static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const DXGKARG_QUERYADAPTERINFO* QueryAdapterInfo)
-@@ -6453,10 +6982,56 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
+@@ -6630,10 +7159,56 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
          *(UINT*)QueryAdapterInfo->pOutputData = 0;
          status = STATUS_SUCCESS;
          break;
@@ -7786,7 +7786,7 @@ index 3e9d7fad5..562cb2053 100644
          // BD-404: the performance data of Task Manager and of the HLK test "WDDM2.7 Query Adapter Perf Data"
          // (perf_data.c). The 3D and compute nodes run on the GFX clock; the copy node does not.
          status = PerfDataQuery(device, QueryAdapterInfo, (wddm != NULL) ? wddm->NodeCount : BC250_WDDM_NODE_COUNT,
-@@ -12748,6 +13323,7 @@ static BOOLEAN WddmWriterEndLocked(_In_ PVOID Context)
+@@ -12974,6 +13549,7 @@ static BOOLEAN WddmWriterEndLocked(_In_ PVOID Context)
              InterlockedIncrement(&device->Ps5MirrorEnd);
              programmed = TRUE;
              wddm->PrimaryNeedsRestore = FALSE;
@@ -7794,7 +7794,7 @@ index 3e9d7fad5..562cb2053 100644
          }
          else InterlockedIncrement(&device->Ps5MirrorRefused);
          if (wrote && !NT_SUCCESS(mirror)) device->Ps5SplitMirror = FALSE;
-@@ -13144,7 +13720,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -13370,7 +13946,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
  #if defined(BC250_PS5)
          BOOLEAN ps5MirroredOk = FALSE;
          if (device->Ps5SplitMirror && (args->hAllocation != NULL || address != 0) &&
@@ -7803,7 +7803,7 @@ index 3e9d7fad5..562cb2053 100644
              !Ps5HoldNonNative(device)) {
              const LONG64 record = (args->hAllocation != NULL && scanoutObject != NULL)
                  ? (LONG64)scanoutObject->Serial : 0ll;
-@@ -13159,6 +13735,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -13385,6 +13961,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
                  ps5MirroredOk = TRUE;
                  InterlockedIncrement(&device->Ps5MirrorFlips);
                  if (planeFormat < BC250_PLANE_FORMATS) InterlockedIncrement(&wddm->ScanoutFlipsByFormat[planeFormat]);
@@ -7811,7 +7811,7 @@ index 3e9d7fad5..562cb2053 100644
              } else {
                  InterlockedIncrement(&device->Ps5MirrorRefused);
                  if (!wrote) {
-@@ -13373,6 +13950,29 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
+@@ -13599,6 +14176,29 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
      // The refusal line is deliberately left as it is: its worst case is already baselined over the guard-log
      // line's width (BD-070), and the flags of a refused flip are in the summary. BD-170 folded the logging of
      // this DDI into the flip state machine and left this sentence behind with the block it explained.

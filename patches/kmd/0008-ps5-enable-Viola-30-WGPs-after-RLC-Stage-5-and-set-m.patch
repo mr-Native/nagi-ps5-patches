@@ -1,7 +1,7 @@
-From 07c983d9e14f39bb44c717f380981589e1f10fcd Mon Sep 17 00:00:00 2001
+From 8a6f822983ede7f42374c461e9691a4e1ca9547e Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 13 Dec 2026 21:46:50 +0100
-Subject: [PATCH 08/19] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
+Subject: [PATCH 08/21] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
  max_cu_per_sh=16
 
 ---
@@ -12,7 +12,7 @@ Subject: [PATCH 08/19] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
  4 files changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index f6690fb9b..ea4b12059 100644
+index 18134abf..35e07ffb 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -810,6 +810,8 @@ void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Mode
@@ -25,10 +25,10 @@ index f6690fb9b..ea4b12059 100644
  void Ps5ClkSamplerStop(void);
  void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device);
 diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
-index 4f6a0f955..9211d9f15 100644
+index 21f58ab3..d1e1532f 100644
 --- a/driver/kmd/gfx.c
 +++ b/driver/kmd/gfx.c
-@@ -101,6 +101,7 @@ static const struct { const char* Name; BC250_GFX_STAGE_FUNCTION Run; } g_Stages
+@@ -105,6 +105,7 @@ static const struct { const char* Name; BC250_GFX_STAGE_FUNCTION Run; } g_Stages
      { "interrupt sources", StageInterrupts },                   // 8  amdgpu_fence_driver_hw_init, gfx_v10_0_late_init, amdkfd
  };
  #define BC250_GFX_STAGE_COUNT (RTL_NUMBER_OF(g_Stages) - 1)
@@ -36,7 +36,7 @@ index 4f6a0f955..9211d9f15 100644
  #define BC250_GFX_STAGE_CP 6
  #define BC250_GFX_STAGE_SDMA 7
  #define BC250_GFX_STAGE_INTERRUPTS 8
-@@ -411,6 +412,7 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
+@@ -425,6 +426,7 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
      }
      inputs.max_backends_per_se = 2;
      Adev->ps5_viola_fw = Gfx->Sequence.Device->Ps5ViolaFw ? true : false;
@@ -44,7 +44,7 @@ index 4f6a0f955..9211d9f15 100644
      inputs.async_gfx_ring = true;       // the trace: no CP_RB0 programming, a KIQ MAP_QUEUES for the gfx queue
      // Full WDDM uses AMD's no-GFXOFF startup policy until its power lifecycle
      // is implemented. This selects the original RLC-SMU handshake-off branch;
-@@ -986,7 +988,7 @@ NTSTATUS GfxInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_GFX* Report)
+@@ -1034,7 +1036,7 @@ NTSTATUS GfxInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_GFX* Report)
      else if (Device->GpuStopUnconfirmed) status=STATUS_DEVICE_HARDWARE_ERROR;
      else {
          trace=GuardReadSetting(L"KeepLog",0)!=0;
@@ -53,7 +53,7 @@ index 4f6a0f955..9211d9f15 100644
          status=STATUS_SUCCESS;
          // Startup owns the unpublished device. Incremental RUN already preserves
          // setup and completed stages. Outer snapshots run outside GfxExecute's
-@@ -1016,6 +1018,15 @@ NTSTATUS GfxInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_GFX* Report)
+@@ -1064,6 +1066,15 @@ NTSTATUS GfxInitializeHardware(BC250_DEVICE* Device, BC250_ESCAPE_GFX* Report)
                  Report->FailedStage || Report->StagesDone<stage)) status=STATUS_IO_DEVICE_ERROR;
              if (trace) GuardLogKeep();
              if (!NT_SUCCESS(status)) break;
@@ -70,7 +70,7 @@ index 4f6a0f955..9211d9f15 100644
      }
      if (NT_SUCCESS(status)) status=SdmaIbStartupControl(Device);
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index 34480e4bf..083cb6564 100644
+index ced2755d..855f2f87 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -445,7 +445,7 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
@@ -90,7 +90,7 @@ index 34480e4bf..083cb6564 100644
  #endif
      HangDetectorStop();     // first: a stop may legitimately wait, and the detector must not judge it
      GuardRecordStopBegin(device); // closes health and saves the pre-teardown log without KeepLog
-@@ -922,7 +923,7 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+@@ -919,7 +920,7 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
              HangDetectorResume();
  #if defined(BC250_PS5)
              Ps5ClkSamplerStart(device);
@@ -99,7 +99,7 @@ index 34480e4bf..083cb6564 100644
              Ps5HotplugWaiterStart(device);
  #endif
              InteropAdapterPower(device,DevicePowerState,ActionType);
-@@ -935,6 +936,7 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
+@@ -932,6 +933,7 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
  #if defined(BC250_PS5)
          Ps5ClkSamplerStop();
          Ps5HotplugWaiterStop();
@@ -108,10 +108,10 @@ index 34480e4bf..083cb6564 100644
          CpuStop(device);
          DpmStop(device);
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index 562cb2053..8517173ab 100644
+index 54cdf788..e74dcf9c 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -6451,6 +6451,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
+@@ -6628,6 +6628,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
      }
  }
  BOOLEAN Ps5ViolaReportPending(void) { return InterlockedCompareExchange(&g_Ps5ViolaReported, 0, 0) == 0; }

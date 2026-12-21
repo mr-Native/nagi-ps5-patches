@@ -1,0 +1,97 @@
+From 9f4cde8f3e2a83ab2c3cc151430d71091227d6b4 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sun, 20 Dec 2026 22:36:51 +0100
+Subject: [PATCH 21/21] ps5: fix 4K120/4K100 FRL DP_DTO0_MODULO regression,
+ reset DP/MSA on stop, and record audio refresh (#132, #145)
+
+---
+ driver/kmd/ps5_hpmode.c | 40 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index c9dc4b2b..168ea318 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -332,21 +332,22 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+             /* Disable any prior fractional pixel DTO when driving exact 600 MHz (1:1 DPREFCLK) TMDS. */
+             if ((r = HpUpdate(&io, 0x500u, 0x10u, 0)) != 0) { *Detail = r; return HP_STEP_DTO; }
+         } else {
+-            /* GitHub #111 / #132: HDMI 2.1 FRL (> 600 MHz, e.g. 1188 MHz for 4K@100/120) MUST keep DP_DTO0_ENABLE=1
+-             * with PHASE < MODULO. On DCN201, >600 MHz pixel clocks derive from DISPCLK (e.g. 1200 MHz at DID 0x0A),
+-             * NOT 600 MHz DPREFCLK; writing MODULO=600 MHz with PHASE=1188 MHz violated PHASE < MODULO. */
++            /* GitHub #111 / #132: On DCN201, DP_DTO0 is clocked by DPREFCLK (600 MHz), NOT DISPCLK:
++             * live silicon measurement at 3440x1440@100 (PHASE=543.5 MHz, MODULO=600 MHz, DISPCLK=571.4 MHz)
++             * runs at 99.987 Hz, and PS5 VBIOS AtomBIOS Table 12 (SetPixelClock) itself programs
++             * DP_DTO0_MODULO=600 MHz (0x23C34600) with PHASE=1188 MHz (4K120) / 990 MHz (4K100).
++             * Never replace MODULO with 1200 MHz DISPCLK (which halved 4K120/4K100 to 594 MHz / 60 Hz). */
+             uint32_t dto_ctl = 0, dto_phase = 0, dto_mod = 0;
+             (void)HpRead(Device, 0x500u, &dto_ctl);
+             (void)HpRead(Device, 0x504u, &dto_phase);
+             (void)HpRead(Device, 0x508u, &dto_mod);
+-            if (!(dto_ctl & 0x10u) || dto_mod == 0 || dto_phase == 0 || dto_phase >= dto_mod) {
+-                unsigned disp_div = ps5_dentist_divider(clk.after & 0x7fu);
+-                uint32_t target_hz = M->t.clock_khz * 1000u;
+-                uint32_t disp_hz = disp_div ? (uint32_t)(12000000000ull / disp_div) : 1200000000u;
+-                uint32_t mod_hz = (disp_hz > target_hz) ? disp_hz : 1200000000u;
++            if (!(dto_ctl & 0x10u) || dto_mod == 0 || dto_phase == 0) {
++                uint32_t cnt = 0;
++                (void)HpRead(Device, 0x6c9fcu, &cnt);
++                if (cnt < 1000u || cnt > 12000u) cnt = 6000u;
+                 if (HpUpdate(&io, 0x500u, 0x10u, 0) ||
+-                    HpWrite(Device, 0x504u, target_hz) ||
+-                    HpWrite(Device, 0x508u, mod_hz) ||
++                    HpWrite(Device, 0x504u, M->t.clock_khz * 1000u) ||
++                    HpWrite(Device, 0x508u, cnt * 100000u) ||
+                     HpUpdate(&io, 0x500u, 0x10u, 0x10u)) { *Detail = -2; return HP_STEP_DTO; }
+             }
+             (void)HpRead(Device, 0x500u, &dto_ctl);
+@@ -526,9 +527,22 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         if (!HpVerde()) {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
++            GuardPs5Note(L"HotplugAudioRefreshSt", (ULONG)audSt);
++            GuardPs5Note(L"HotplugAudioRefreshRes", (ULONG)audRes);
+             if (audSt != STATUS_INVALID_DEVICE_REQUEST)
+                 GuardLog("ps5 hpmode: FLAVA3 audio refresh after DpAudioStart 0x%08X result %ld", (ULONG)audSt, audRes);
+         }
++        if (!HpVerde() && ps5_hdmi_frl_selector(&target.T) != 0) {
++            uint32_t f_optc = 0, f_fmt = 0, f_clamp = 0, f_dp = 0, f_misc = 0;
++            (void)HpRead(Device, 0x13E30u, &f_optc);
++            (void)HpRead(Device, 0x13400u, &f_fmt);
++            (void)HpRead(Device, 0x13414u, &f_clamp);
++            (void)HpRead(Device, 0x15724u, &f_dp);
++            (void)HpRead(Device, 0x15728u, &f_misc);
++            GuardLog("ps5 hpmode: %s FRL post optc=%08lX fmt=%08lX clamp=%08lX dp=%08lX misc=%08lX",
++                     target.Name, f_optc, f_fmt, f_clamp, f_dp, f_misc);
++            GuardTrailFlush();
++        }
+         HangDetectorResume();
+         GuardPs5Note(L"HotplugModeId", ModeId);
+         return STATUS_SUCCESS;
+@@ -552,10 +566,13 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         if (!HpVerde()) {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
++            GuardPs5Note(L"HotplugAudioRefreshSt", (ULONG)audSt);
++            GuardPs5Note(L"HotplugAudioRefreshRes", (ULONG)audRes);
+             if (audSt != STATUS_INVALID_DEVICE_REQUEST)
+                 GuardLog("ps5 hpmode: FLAVA3 rollback audio refresh 0x%08X result %ld", (ULONG)audSt, audRes);
+         }
+     }
++    if (!HpVerde() && ps5_hdmi_frl_selector(&target.T) != 0) GuardTrailFlush();
+     HangDetectorResume();
+     return STATUS_UNSUCCESSFUL;
+ }
+@@ -573,6 +590,9 @@ void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device)
+     (void)HpWrite(Device, 0x13E30u, 0u);
+     (void)HpUpdate(&io, 0x13400u, 0x002f0000u, 0u);
+     (void)HpUpdate(&io, 0x13414u, 0x00070001u, 0u);
++    (void)HpUpdate(&io, 0x15724u, 0x07000007u, 0x01000000u);
++    (void)HpWrite(Device, 0x15728u, 0x20000000u);
++    (void)HpUpdate(&io, 0x15738u, 0xC0u, 0u);
+     GuardLog("ps5 hpmode: reset FRL YCbCr output to RGB on stop (csc=%08lX optc=%08lX)", csc, optc);
+ }
+ 
+-- 
+2.47.3
+

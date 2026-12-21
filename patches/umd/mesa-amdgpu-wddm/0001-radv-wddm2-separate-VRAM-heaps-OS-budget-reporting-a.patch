@@ -1,4 +1,4 @@
-From 848aa952f043847b6597079a7869374b2c5fe366 Mon Sep 17 00:00:00 2001
+From 9c7f003601f78015e954bc54140f7e2ee2a7b321 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 23:11:30 +0100
 Subject: [PATCH 1/3] radv/wddm2: separate VRAM heaps, OS budget reporting, and
@@ -16,7 +16,7 @@ Subject: [PATCH 1/3] radv/wddm2: separate VRAM heaps, OS budget reporting, and
  8 files changed, 124 insertions(+), 25 deletions(-)
 
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index a44c9f60143..806b07684bf 100644
+index d1183b0..42bc5b2 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
 @@ -2022,7 +2022,11 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
@@ -41,7 +41,7 @@ index a44c9f60143..806b07684bf 100644
        }
        default:
 diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
-index 3eb65604c6f..a8a169d6d97 100644
+index 3eb6560..a8a169d 100644
 --- a/src/amd/vulkan/radv_device_memory.c
 +++ b/src/amd/vulkan/radv_device_memory.c
 @@ -20,6 +20,9 @@
@@ -113,7 +113,7 @@ index 3eb65604c6f..a8a169d6d97 100644
           }
           goto fail;
 diff --git a/src/amd/vulkan/radv_device_memory.h b/src/amd/vulkan/radv_device_memory.h
-index d1ff127f596..66367bfa228 100644
+index d1ff127..66367bf 100644
 --- a/src/amd/vulkan/radv_device_memory.h
 +++ b/src/amd/vulkan/radv_device_memory.h
 @@ -26,6 +26,7 @@ struct radv_device_memory {
@@ -125,7 +125,7 @@ index d1ff127f596..66367bfa228 100644
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(radv_device_memory, vk.base, VkDeviceMemory, VK_OBJECT_TYPE_DEVICE_MEMORY)
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index fc3a844c918..2af266a3c15 100644
+index fc3a844..2af266a 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -574,6 +574,10 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
@@ -248,7 +248,7 @@ index fc3a844c918..2af266a3c15 100644
           /* RADV_BC250_TRACE_MEM=1: budget snapshot at most every 2 s (see radv_device_memory.c). */
           static int trace_budget = -1;
 diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
-index 22747d072b6..955f2155d49 100644
+index 22747d0..955f215 100644
 --- a/src/amd/vulkan/radv_physical_device.h
 +++ b/src/amd/vulkan/radv_physical_device.h
 @@ -405,4 +405,18 @@ radv_use_shader_query_buf(const struct radv_physical_device *pdev)
@@ -271,10 +271,10 @@ index 22747d072b6..955f2155d49 100644
 +
  #endif /* RADV_PHYSICAL_DEVICE_H */
 diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-index a0caa6d1fb0..be2e852aafa 100644
+index 4c8ae2c..1fbd37c 100644
 --- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
 +++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-@@ -750,6 +750,22 @@ radv_wddm2_query_local(struct radeon_winsys *base, uint64_t *budget, uint64_t *u
+@@ -751,6 +751,22 @@ radv_wddm2_query_local(struct radeon_winsys *base, uint64_t *budget, uint64_t *u
     return true;
  }
  
@@ -298,7 +298,7 @@ index a0caa6d1fb0..be2e852aafa 100644
  radv_wddm2_winsys_destroy(struct radeon_winsys *_ws)
  {
 diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h
-index 6cdeffaf742..c67526052f0 100644
+index 6cdeffa..c675260 100644
 --- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h
 +++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h
 @@ -57,4 +57,7 @@ bool radv_wddm2_query_budget(struct radeon_winsys *ws, uint64_t *budget);
@@ -310,7 +310,7 @@ index 6cdeffaf742..c67526052f0 100644
 +
  #endif /* RADV_WDDM2_WINSYS_PUBLIC_H */
 diff --git a/src/util/u_driconf_file.c b/src/util/u_driconf_file.c
-index 74bbaa60d43..3f44f287e90 100644
+index 74bbaa6..3f44f28 100644
 --- a/src/util/u_driconf_file.c
 +++ b/src/util/u_driconf_file.c
 @@ -12,6 +12,7 @@
