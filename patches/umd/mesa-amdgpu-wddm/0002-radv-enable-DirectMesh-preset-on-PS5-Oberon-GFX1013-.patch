@@ -1,4 +1,4 @@
-From 3e5407e72840958b125e8e6197b3249dcf93cd5f Mon Sep 17 00:00:00 2001
+From 301198fdc64b142265da203e620d3ad94f656b9b Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 21 Dec 2026 06:40:31 +0100
 Subject: [PATCH 2/3] radv: enable DirectMesh preset on PS5 Oberon GFX1013 PCI
@@ -12,7 +12,7 @@ Subject: [PATCH 2/3] radv: enable DirectMesh preset on PS5 Oberon GFX1013 PCI
  4 files changed, 40 insertions(+), 15 deletions(-)
 
 diff --git a/src/amd/vulkan/radv_bc250.c b/src/amd/vulkan/radv_bc250.c
-index 699e449..be3c647 100644
+index 699e4498c10..be3c64764a5 100644
 --- a/src/amd/vulkan/radv_bc250.c
 +++ b/src/amd/vulkan/radv_bc250.c
 @@ -8313,22 +8313,17 @@ radv_bc250_draw_merge_indirect(struct radv_cmd_buffer *cmd_buffer, unsigned merg
@@ -52,7 +52,7 @@ index 699e449..be3c647 100644
     }
     return false;
 diff --git a/src/amd/vulkan/radv_directmesh.h b/src/amd/vulkan/radv_directmesh.h
-index 6caed61..c0549e7 100644
+index 6caed61aa3f..c0549e78ae8 100644
 --- a/src/amd/vulkan/radv_directmesh.h
 +++ b/src/amd/vulkan/radv_directmesh.h
 @@ -14,16 +14,43 @@ radv_directmesh_family(enum radeon_family family)
@@ -103,7 +103,7 @@ index 6caed61..c0549e7 100644
     case 0x731a: case 0x731b: case 0x731e: case 0x731f:
     case 0x7340: case 0x7341: case 0x7347: case 0x734f:
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 2af266a..6d3e95a 100644
+index 7cac48ef1a1..614c0ed2e46 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -33,6 +33,7 @@
@@ -114,7 +114,7 @@ index 2af266a..6d3e95a 100644
  #include "radv_no16.h"
  #include "radv_pipeline_rt.h"
  #include "radv_video.h"
-@@ -3129,8 +3130,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -3144,8 +3145,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        (pdev->info.gfx_level >= GFX10 && pdev->info.family != CHIP_NAVI14 && !(RADV_DEBUG(instance, NO_NGG))) ||
        pdev->info.gfx_level >= GFX11;
  
@@ -127,10 +127,10 @@ index 2af266a..6d3e95a 100644
        radv_compute_queue_enabled(pdev) &&
        (BC250_ENV_BOOL(BC250_NATIVE_TASK_COMPILE, false) ||
 diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-index 1fbd37c..67cd459 100644
+index f876182a4be..70a2965da4e 100644
 --- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
 +++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-@@ -298,6 +298,8 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
+@@ -309,6 +309,8 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
     info->instr_prefetch_distance = !info->has_graphics && info->family >= CHIP_MI200 ? 16 :
                                     info->gfx_level >= GFX10 ? 3 : 0;
  
@@ -139,6 +139,3 @@ index 1fbd37c..67cd459 100644
     ws->bc250 = true;
     amdgpu_wddm_log("bc250: caps blob, device 0x%x family %u gfx %u, compute node %s, compute queues %u, multi-IB %s\n",
                     dev->device_id, info->family, info->gfx_level, info->has_bc250_compute_node ? "open" : "absent",
--- 
-2.47.3
-

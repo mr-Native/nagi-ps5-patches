@@ -1,4 +1,4 @@
-From 05335b2fb34dd5f1d36eba2f33e3b6821c79eecf Mon Sep 17 00:00:00 2001
+From c463db219d54ea059ab5ffb7bf7f8f17a3a4ada5 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 03:29:12 +0100
 Subject: [PATCH 17/21] ps5: offer composed source mode formats on split-mirror
@@ -8,10 +8,10 @@ Subject: [PATCH 17/21] ps5: offer composed source mode formats on split-mirror
  1 file changed, 7 insertions(+)
 
 diff --git a/driver/kmd/display.c b/driver/kmd/display.c
-index 22ba74d1..5036f477 100644
+index fe2c06c83..d2212ca45 100644
 --- a/driver/kmd/display.c
 +++ b/driver/kmd/display.c
-@@ -1205,8 +1205,15 @@ static NTSTATUS FillSignalInfo(_In_ const BC250_DEVICE* Device, _Out_ D3DKMDT_VI
+@@ -1215,8 +1215,15 @@ static NTSTATUS FillSignalInfo(_In_ const BC250_DEVICE* Device, _Out_ D3DKMDT_VI
  // ConnectorTargetPlanned.
  static ULONG DisplaySourcePlanned(const BC250_DEVICE* Device)
  {
@@ -27,6 +27,3 @@ index 22ba74d1..5036f477 100644
  }
  
  // Display modes (modeset.c): every size of this start's mode list, each in every pixel format of display_modes.h.
--- 
-2.47.3
-

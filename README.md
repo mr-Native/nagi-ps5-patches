@@ -8,11 +8,11 @@ Everything PS5-specific in the KMD is gated behind `BC250_PS5` so stock BC-250 b
 
 | Component | Upstream Repo | Base Tag / Commit | Patches |
 | --- | --- | --- | --- |
-| KMD (`bc250kmd.sys`) | `D-Ogi/amdgpu-wddm` | `v0.7.216.121-tester.39v9` (`991d11294adf`) | `patches/kmd/0001`–`0021` |
-| D3D12 shell & ADL | `D-Ogi/amdgpu-wddm` | `v0.7.216.121-tester.39v9` (`991d11294adf`) | `patches/umd/amdgpu-wddm/0001`–`0002` |
-| VKD3D-Proton (ABI 1.15) | `D-Ogi/vkd3d-proton` | `f76f3c20b92a` | `patches/umd/vkd3d-proton/0001`–`0003` |
-| Mesa RADV & Zink | `D-Ogi/mesa-amdgpu-wddm` | Hosted `0c72fc51163d`, System VK `735969fe5b3e` (x64) / `22ca648dc0fd` (x86), Zink `761bc638b2d2` / GL `8ed290efc7e4` | `patches/umd/mesa-amdgpu-wddm/` (`0001`–`0003` + `system-vulkan-{x64,x86}/0001`) |
-| DXVK (D3D11 engine) | `D-Ogi/dxvk` | `f4dcfc715e50` | `patches/umd/dxvk/0001` *(standalone upstream-ready)*, `optional/0002` *(PSWloader HUD)* |
+| KMD (`bc250kmd.sys`) | `D-Ogi/amdgpu-wddm` | `v0.7.216.122-tester.39v10` (`e5210d3a93f6`) | `patches/kmd/0001`–`0021` |
+| D3D12 shell & ADL | `D-Ogi/amdgpu-wddm` | `v0.7.216.122-tester.39v10` (`e5210d3a93f6`) | `patches/umd/amdgpu-wddm/0001`–`0002` |
+| VKD3D-Proton (ABI 1.16) | `D-Ogi/vkd3d-proton` | `edc5fc2b7b5c` | `patches/umd/vkd3d-proton/0001`–`0003` |
+| Mesa RADV & Zink | `D-Ogi/mesa-amdgpu-wddm` | Unified RADV / System VK x64+x86 `ba70f69dac90`, Zink `761bc638b2d2` / GL `8ed290efc7e4` | `patches/umd/mesa-amdgpu-wddm/` (`0001`–`0003` + `system-vulkan-{x64,x86}/0001`) |
+| DXVK (D3D11 engine) | `D-Ogi/dxvk` | `f24e49d1fa5a` | `patches/umd/dxvk/0001` *(standalone upstream-ready)*, `optional/0002` *(PSWloader HUD)* |
 
 Corresponding PSWloader release: **`PSWloader v1.4`** (tag `pswloader-v1.4`).
 

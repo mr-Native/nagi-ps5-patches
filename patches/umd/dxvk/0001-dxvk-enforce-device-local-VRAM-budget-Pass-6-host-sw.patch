@@ -1,4 +1,4 @@
-From 0d3cb8e2523c360c711c72959277d5bc6939c8df Mon Sep 17 00:00:00 2001
+From 5eaca12be4265ece982147544b7ac84931cff0b6 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
@@ -16,25 +16,25 @@ Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
  src/ddi/ddi_device.cpp          |   4 +-
  src/ddi/ddi_memory_report.cpp   |  21 +-
  src/ddi/ddi_memory_report.h     |   5 +
- src/dxvk/dxvk_context.cpp       | 533 ++++++++++++++++++++++++++-
+ src/dxvk/dxvk_context.cpp       | 533 +++++++++++++++++++++++++-
  src/dxvk/dxvk_context.h         |  20 +
- src/dxvk/dxvk_cs.cpp            |  58 ++-
+ src/dxvk/dxvk_cs.cpp            |  60 ++-
  src/dxvk/dxvk_cs.h              |   4 +
  src/dxvk/dxvk_device.cpp        |  64 +++-
  src/dxvk/dxvk_device.h          |  42 +++
  src/dxvk/dxvk_device_info.cpp   |  15 +-
  src/dxvk/dxvk_image.cpp         |  84 ++++-
  src/dxvk/dxvk_image.h           |  27 ++
- src/dxvk/dxvk_memory.cpp        | 631 +++++++++++++++++++++++++++-----
+ src/dxvk/dxvk_memory.cpp        | 638 +++++++++++++++++++++++++++-----
  src/dxvk/dxvk_memory.h          |  92 +++++
  src/dxvk/dxvk_queue.cpp         |  59 ++-
  src/dxvk/dxvk_queue.h           |  29 ++
  src/dxvk/dxvk_sparse.cpp        |  24 ++
  src/dxvk/dxvk_sparse.h          |  30 ++
- 26 files changed, 2047 insertions(+), 186 deletions(-)
+ 26 files changed, 2050 insertions(+), 192 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
-index 895ce168..2f5be8e4 100644
+index 4fea58b3..f6c3950b 100644
 --- a/src/d3d11/d3d11_context.cpp
 +++ b/src/d3d11/d3d11_context.cpp
 @@ -5907,47 +5907,73 @@ namespace dxvk {
@@ -408,7 +408,7 @@ index 94db979a..2e2877e1 100644
  
      DxvkCsThread            m_csThread;
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 4b2d05d3..181b0bff 100644
+index 22b53dc4..eedf3ae7 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -69,6 +69,109 @@ namespace dxvk {
@@ -762,10 +762,10 @@ index 80d5fc26..56e433eb 100644
        if (stagingSize) {
          // Unconditionally signal staging memory so that we don't
 diff --git a/src/ddi/ddi_device.cpp b/src/ddi/ddi_device.cpp
-index bdc019c2..8fa910bd 100644
+index c5b60dfd..2c4069cd 100644
 --- a/src/ddi/ddi_device.cpp
 +++ b/src/ddi/ddi_device.cpp
-@@ -1447,7 +1447,7 @@ namespace dxvk::ddi {
+@@ -1533,7 +1533,7 @@ namespace dxvk::ddi {
        }
  
        for (const auto& image : targets.images) {
@@ -774,7 +774,7 @@ index bdc019c2..8fa910bd 100644
            return S_FALSE;
        }
  
-@@ -1517,7 +1517,7 @@ namespace dxvk::ddi {
+@@ -1603,7 +1603,7 @@ namespace dxvk::ddi {
          std::vector<Rc<DxvkImage>> images;
  
          for (const auto& image : targets.images) {
@@ -1614,10 +1614,10 @@ index c0fb8226..0b53c189 100644
      
      Rc<DxvkDevice>          m_device;
 diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
-index a8a140a3..e5aa6de5 100644
+index 3e0c2270..2f0fcb5f 100644
 --- a/src/dxvk/dxvk_cs.cpp
 +++ b/src/dxvk/dxvk_cs.cpp
-@@ -99,7 +99,7 @@ namespace dxvk {
+@@ -131,7 +131,7 @@ namespace dxvk {
      const Rc<DxvkDevice>&   device,
      const Rc<DxvkContext>&  context)
    : m_device(device), m_context(context),
@@ -1626,7 +1626,7 @@ index a8a140a3..e5aa6de5 100644
      if (!m_inline)
        m_thread = dxvk::thread([this] { threadFunc(); });
    }
-@@ -190,7 +190,8 @@ namespace dxvk {
+@@ -246,7 +246,8 @@ namespace dxvk {
  
      if (seq >= MaxQueuedCsChunks)
        synchronize(seq - MaxQueuedCsChunks);
@@ -1636,7 +1636,7 @@ index a8a140a3..e5aa6de5 100644
      return seq;
    }
  
-@@ -223,11 +224,24 @@ namespace dxvk {
+@@ -279,12 +280,25 @@ namespace dxvk {
      }
  
      if (synchronize) {
@@ -1654,10 +1654,12 @@ index a8a140a3..e5aa6de5 100644
 +        std::unique_lock<dxvk::mutex> lock(m_counterMutex);
  
 -      m_condOnSync.wait(lock, [this, queue, timeline] {
--        return getCounter(queue).load() >= timeline;
+-        return getCounter(queue).load() >= timeline
+-            || m_stopped.load();
 -      });
 +        m_condOnSync.wait(lock, [this, queue, timeline] {
-+          return getCounter(queue).load() >= timeline;
++          return getCounter(queue).load() >= timeline
++              || m_stopped.load();
 +        });
 +      }
 +    } else {
@@ -1665,7 +1667,7 @@ index a8a140a3..e5aa6de5 100644
      }
    }
  
-@@ -250,7 +264,16 @@ namespace dxvk {
+@@ -307,7 +321,16 @@ namespace dxvk {
  
        auto t0 = dxvk::high_resolution_clock::now();
  
@@ -1681,9 +1683,9 @@ index a8a140a3..e5aa6de5 100644
 +      } else {
 +        std::unique_lock<dxvk::mutex> lock(m_counterMutex);
          m_condOnSync.wait(lock, [this, seq] {
-           return m_seqOrdered.load() >= seq;
-         });
-@@ -262,12 +285,33 @@ namespace dxvk {
+           return m_seqOrdered.load() >= seq
+               || m_stopped.load();
+@@ -320,12 +343,33 @@ namespace dxvk {
        m_device->addStatCtr(DxvkStatCounter::CsSyncCount, 1);
        m_device->addStatCtr(DxvkStatCounter::CsSyncTicks, ticks.count());
      }
@@ -1956,7 +1958,7 @@ index e8df3483..a9424d7d 100644
        // Enable any supported feature that we know about
        if ((*f.featureEnabled = *f.featureSupported)) {
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
-index 57f309b8..344f3a17 100644
+index 2b3ae751..edf0c6ec 100644
 --- a/src/dxvk/dxvk_image.cpp
 +++ b/src/dxvk/dxvk_image.cpp
 @@ -1,3 +1,5 @@
@@ -2072,7 +2074,7 @@ index 57f309b8..344f3a17 100644
  
      if (likely(m_storage != old)) {
        m_imageInfo = m_storage->getImageInfo();
-@@ -915,6 +994,9 @@ namespace dxvk {
+@@ -919,6 +998,9 @@ namespace dxvk {
        key.minLodFixed = clamp.minLodFixed;
      }
  
@@ -2083,7 +2085,7 @@ index 57f309b8..344f3a17 100644
    }
  
 diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
-index 4300c8f8..33a73a7e 100644
+index f65bf058..ea9a35a4 100644
 --- a/src/dxvk/dxvk_image.h
 +++ b/src/dxvk/dxvk_image.h
 @@ -10,6 +10,13 @@
@@ -2135,7 +2137,7 @@ index 4300c8f8..33a73a7e 100644
  
      VkImageLayout               m_globalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
-index f153f9d2..32b9aa1e 100644
+index 89086969..0679eb26 100644
 --- a/src/dxvk/dxvk_memory.cpp
 +++ b/src/dxvk/dxvk_memory.cpp
 @@ -1,7 +1,16 @@
@@ -2166,7 +2168,7 @@ index f153f9d2..32b9aa1e 100644
          && m_device->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
      }
  
-@@ -1065,6 +1076,9 @@ namespace dxvk {
+@@ -1095,6 +1106,9 @@ namespace dxvk {
      if (unlikely(m_injectOutOfMemory) && isFirstAllocationMode(allocationInfo.mode) && isOutOfMemoryInjected())
        throw DxvkOutOfMemoryError(str::format("Injected out of memory for buffer: ", createInfo.size, " bytes"));
  
@@ -2176,18 +2178,18 @@ index f153f9d2..32b9aa1e 100644
      // bc250 (BD-309): DxvkAllocationMode::Dedicated skips the global buffers
      const bool dedicated = allocationInfo.mode.test(DxvkAllocationMode::Dedicated);
  
-@@ -1112,7 +1126,8 @@ namespace dxvk {
+@@ -1142,7 +1156,8 @@ namespace dxvk {
              return allocation;
  
            if (!allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
--          && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
-+          && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
-+          && canFallbackToSysmem(memoryRequirements.size)) {
+-           && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
++           && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
++           && canFallbackToSysmem(memoryRequirements.size)) {
              DxvkAllocationInfo fallbackInfo = allocationInfo;
              fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
  
-@@ -1122,6 +1137,22 @@ namespace dxvk {
-               return allocation;
+@@ -1154,6 +1169,22 @@ namespace dxvk {
+             }
            }
  
 +          if (!allocation && m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode)
@@ -2209,14 +2211,10 @@ index f153f9d2..32b9aa1e 100644
            // If we can't get an allocation for a global buffer, there's no
            // real point in retrying with a dedicated buffer since the result
            // will most likely be the same.
-@@ -1173,40 +1204,47 @@ namespace dxvk {
-       if (unlikely(allocationInfo.mode.test(DxvkAllocationMode::NoDeviceMemory)))
-         requirements.memoryRequirements.memoryTypeBits &= ~getMemoryTypeMask(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
- 
--      // When allocating memory for a descriptor heap, use a dedicated allocation. We
--      // ca expect these to be long-lived and mapped, and potentially use a dedicated
--      // memory type that may have unexpected size restrictions. Also make sure not
--      // to ever relocate these buffers since they require a stable GPU address.
+@@ -1209,40 +1240,49 @@ namespace dxvk {
+       // can expect these to be long-lived and mapped, and potentially use a dedicated
+       // memory type that may have unexpected size restrictions. Also make sure not
+       // to ever relocate these buffers since they require a stable GPU address.
 -      if (dedicated || (createInfo.usage & (DescriptorBufferUsage | DescriptorHeapUsage))) {
 -        VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
 -        dedicatedInfo.buffer = buffer;
@@ -2229,7 +2227,10 @@ index f153f9d2..32b9aa1e 100644
 -          allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
 +          if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo)))
 +            allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
-+
+ 
+-        // bc250 (BD-309): a dedicated request may still leave video memory, but stays dedicated
+-        if (dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+-         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
 +          // bc250 (BD-309): a dedicated request may still leave video memory, but stays dedicated
 +          if (dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 +           && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
@@ -2247,19 +2248,19 @@ index f153f9d2..32b9aa1e 100644
 +         || (allocation->m_size < requirements.memoryRequirements.size)
 +         || (allocation->m_address & requirements.memoryRequirements.alignment)))
 +          allocation = allocateMemory(requirements.memoryRequirements, allocationInfo);
- 
--        // bc250 (BD-309): a dedicated request may still leave video memory, but stays dedicated
--        if (dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
--         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
++
 +        if (!dedicated && !allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 +         && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
 +         && canFallbackToSysmem(requirements.memoryRequirements.size)) {
            DxvkAllocationInfo fallbackInfo = allocationInfo;
            fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
  
--          if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, fallbackInfo, &dedicatedInfo)))
+-          if ((allocation = allocateDedicatedMemory(requirements.memoryRequirements, fallbackInfo, &dedicatedInfo))) {
 -            allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
 +          allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
++          if (allocation)
+             allocation->m_flags.set(DxvkAllocationFlag::Fallback);
+-          }
          }
 -      }
 +      };
@@ -2277,13 +2278,15 @@ index f153f9d2..32b9aa1e 100644
 -        fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 -
 -        allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+-        if (allocation)
+-          allocation->m_flags.set(DxvkAllocationFlag::Fallback);
 +      if (!allocation && m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode)
 +       && tryWaitForIdleOnOom()) {
 +        tryAllocateBuffer();
        }
  
        if (!allocation && allocationInfo.mode.isClear()) {
-@@ -1268,6 +1306,9 @@ namespace dxvk {
+@@ -1304,6 +1344,9 @@ namespace dxvk {
          createInfo.extent.width, "x", createInfo.extent.height, "x", createInfo.extent.depth));
      }
  
@@ -2293,7 +2296,7 @@ index f153f9d2..32b9aa1e 100644
      VkImage image = VK_NULL_HANDLE;
      VkResult vr = vk->vkCreateImage(vk->device(), &createInfo, nullptr, &image);
  
-@@ -1312,46 +1353,58 @@ namespace dxvk {
+@@ -1350,53 +1393,60 @@ namespace dxvk {
        if (unlikely(allocationInfo.mode.test(DxvkAllocationMode::NoDeviceMemory)))
          requirements.memoryRequirements.memoryTypeBits &= ~getMemoryTypeMask(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
  
@@ -2302,28 +2305,10 @@ index f153f9d2..32b9aa1e 100644
 -       && !allocationInfo.mode.test(DxvkAllocationMode::NoAllocation)) {
 -        VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
 -        dedicatedInfo.image = image;
-+      // Pad alignment as necessary to not overlap tiled and linear memory.
-+      if (!dedicatedRequirements.requiresDedicatedAllocation && createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
-+        requirements.memoryRequirements.alignment = std::max(
-+          requirements.memoryRequirements.alignment,
-+          m_device->properties().core.properties.limits.bufferImageGranularity);
-+      }
- 
+-
 -        allocation = allocateDedicatedMemory(requirements.memoryRequirements,
 -          allocationInfo, &dedicatedInfo);
-+      auto tryDeviceLocal = [&]() -> Rc<DxvkResourceAllocation> {
-+        Rc<DxvkResourceAllocation> res;
-+        if (dedicatedRequirements.prefersDedicatedAllocation
-+         && !allocationInfo.mode.test(DxvkAllocationMode::NoAllocation)) {
-+          VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
-+          dedicatedInfo.image = image;
-+          res = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo);
-+        }
-+        if (!res && !dedicatedRequirements.requiresDedicatedAllocation)
-+          res = allocateMemory(requirements.memoryRequirements, allocationInfo);
-+        return res;
-+      };
- 
+-
 -        // Only retry with a dedicated sysmem allocation if a dedicated allocation
 -        // is required. Otherwise, we should try to suballocate in device memory.
 -        if (!allocation && dedicatedRequirements.requiresDedicatedAllocation
@@ -2331,20 +2316,44 @@ index f153f9d2..32b9aa1e 100644
 -         && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
 -          DxvkAllocationInfo fallbackInfo = allocationInfo;
 -          fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++      // Pad alignment as necessary to not overlap tiled and linear memory.
++      if (!dedicatedRequirements.requiresDedicatedAllocation && createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
++        requirements.memoryRequirements.alignment = std::max(
++          requirements.memoryRequirements.alignment,
++          m_device->properties().core.properties.limits.bufferImageGranularity);
++      }
+ 
+-          allocation = allocateDedicatedMemory(requirements.memoryRequirements,
+-            fallbackInfo, &dedicatedInfo);
+-          if (allocation)
+-            isFallback = true;
++      auto tryDeviceLocal = [&]() -> Rc<DxvkResourceAllocation> {
++        Rc<DxvkResourceAllocation> res;
++        if (dedicatedRequirements.prefersDedicatedAllocation
++         && !allocationInfo.mode.test(DxvkAllocationMode::NoAllocation)) {
++          VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
++          dedicatedInfo.image = image;
++          res = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo);
+         }
++        if (!res && !dedicatedRequirements.requiresDedicatedAllocation)
++          res = allocateMemory(requirements.memoryRequirements, allocationInfo);
++        return res;
++      };
+ 
+-        if (!allocation)
+-          isFallback = true;
+-      }
 +      auto trySysmemFallback = [&]() -> Rc<DxvkResourceAllocation> {
 +        if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 +         || allocationInfo.mode.test(DxvkAllocationMode::NoFallback)
 +         || !canFallbackToSysmem(requirements.memoryRequirements.size))
 +          return nullptr;
- 
--          allocation = allocateDedicatedMemory(requirements.memoryRequirements,
--            fallbackInfo, &dedicatedInfo);
--        }
--      }
++
 +        DxvkAllocationInfo fallbackInfo = allocationInfo;
 +        fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
  
--      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation) {
+-      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation
+-       && (!allocationInfo.mode.test(DxvkAllocationMode::NoSuballocation) || !isFallback)) {
 -        // Pad alignment as necessary to not overlap tiled and linear memory.
 -        if (createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
 -          requirements.memoryRequirements.alignment = std::max(
@@ -2357,6 +2366,8 @@ index f153f9d2..32b9aa1e 100644
 +          VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
 +          dedicatedInfo.image = image;
 +          res = allocateDedicatedMemory(requirements.memoryRequirements, fallbackInfo, &dedicatedInfo);
++          if (res)
++            res->m_flags.set(DxvkAllocationFlag::Fallback);
          }
 +        if (!res && !dedicatedRequirements.requiresDedicatedAllocation)
 +          res = allocateMemory(requirements.memoryRequirements, fallbackInfo);
@@ -2375,6 +2386,7 @@ index f153f9d2..32b9aa1e 100644
 +        allocation = trySysmemFallback();
  
 -          allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+-          isFallback = true;
 -        }
 +      if (!allocation && m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode)
 +       && tryWaitForIdleOnOom()) {
@@ -2384,7 +2396,7 @@ index f153f9d2..32b9aa1e 100644
        }
      } else {
        // Create a sparse page table and determine whether we need to allocate
-@@ -1515,8 +1568,19 @@ namespace dxvk {
+@@ -1563,6 +1613,17 @@ namespace dxvk {
      // Preemptively free some unused allocations to reduce memory waste.
      freeEmptyChunksForType(type, size, high_resolution_clock::now());
  
@@ -2400,12 +2412,9 @@ index f153f9d2..32b9aa1e 100644
 +      dedicated->pNext != nullptr);
 +
      // If we're exceeding vram budget on a dedicated GPU, fall back to system memory.
--    if (!next && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
-+    if (!isSharedDedicated && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
-       return DxvkDeviceMemory();
+     bool resourceIsShared = nextChainIsSharedResource(next);
  
-     VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next };
-@@ -1558,10 +1622,12 @@ namespace dxvk {
+@@ -1608,10 +1669,12 @@ namespace dxvk {
      DxvkDeviceMemory result = { };
      result.size = size;
  
@@ -2420,7 +2429,7 @@ index f153f9d2..32b9aa1e 100644
          return DxvkDeviceMemory();
      }
  
-@@ -1958,14 +2024,23 @@ namespace dxvk {
+@@ -2008,14 +2071,23 @@ namespace dxvk {
      // For mapped memory allocations, we need to be more lenient since
      // applications will frequently allocate staging buffers or dynamic
      // resources.
@@ -2449,7 +2458,7 @@ index f153f9d2..32b9aa1e 100644
  
      VkDeviceSize unusedMemory = 0u;
  
-@@ -1994,11 +2069,18 @@ namespace dxvk {
+@@ -2044,11 +2116,18 @@ namespace dxvk {
  
        // Free chunks that have not been used in some time, but only free
        // one chunk per iteration. Reset the timer if we already freed one.
@@ -2469,7 +2478,7 @@ index f153f9d2..32b9aa1e 100644
        }
  
        if (shouldFree) {
-@@ -2200,6 +2282,12 @@ namespace dxvk {
+@@ -2250,6 +2329,12 @@ namespace dxvk {
      while (MinAllocationsPerHeap * size > type.heap->properties.size)
        size /= 2u;
  
@@ -2482,7 +2491,7 @@ index f153f9d2..32b9aa1e 100644
      // Always use at least the minimum chunk size
      return std::max(size, DxvkMemoryPool::MinChunkSize);
    }
-@@ -2433,6 +2521,7 @@ namespace dxvk {
+@@ -2483,6 +2568,7 @@ namespace dxvk {
      }
  
      result.memoryBudget = m_memHeaps[heap].memoryBudget;
@@ -2490,7 +2499,7 @@ index f153f9d2..32b9aa1e 100644
      return result;
    }
  
-@@ -2757,20 +2846,38 @@ namespace dxvk {
+@@ -2806,20 +2892,38 @@ namespace dxvk {
  
      for (uint32_t i = 0; i < m_memHeapCount; i++) {
        if (memBudget.heapBudget[i]) {
@@ -2538,7 +2547,7 @@ index f153f9d2..32b9aa1e 100644
  
            if (maxBudget)
              m_memHeaps[i].memoryBudget = std::min(m_memHeaps[i].memoryBudget, maxBudget);
-@@ -2780,6 +2887,14 @@ namespace dxvk {
+@@ -2829,6 +2933,14 @@ namespace dxvk {
    }
  
  
@@ -2553,7 +2562,7 @@ index f153f9d2..32b9aa1e 100644
    void DxvkMemoryAllocator::updateMemoryHeapStats(uint32_t heapIndex) {
      DxvkMemoryStats stats = getMemoryStats(heapIndex);
  
-@@ -2852,7 +2967,13 @@ namespace dxvk {
+@@ -2901,7 +3013,13 @@ namespace dxvk {
      // amount of memory wasted, or if we're under memory pressure.
      auto heapStats = getMemoryStats(type.heap->index);
  
@@ -2568,7 +2577,7 @@ index f153f9d2..32b9aa1e 100644
        uint32_t pagesTotal = 0u;
        uint32_t pagesUsed = 0u;
  
-@@ -2927,7 +3048,10 @@ namespace dxvk {
+@@ -2976,7 +3094,10 @@ namespace dxvk {
          freePages += pageCount - pagesUsed;
      }
  
@@ -2580,7 +2589,7 @@ index f153f9d2..32b9aa1e 100644
        return;
  
      // We only want one non-empty dead chunk at a time in order to prevent
-@@ -2950,6 +3074,12 @@ namespace dxvk {
+@@ -2999,6 +3120,12 @@ namespace dxvk {
  
    void DxvkMemoryAllocator::evictResources(
            DxvkMemoryType&       type) {
@@ -2593,7 +2602,7 @@ index f153f9d2..32b9aa1e 100644
      auto& pool = type.devicePool;
  
      // Doing this on integrated graphics would be harmful, so don't
-@@ -3052,6 +3182,21 @@ namespace dxvk {
+@@ -3101,6 +3228,21 @@ namespace dxvk {
    }
  
  
@@ -2615,7 +2624,7 @@ index f153f9d2..32b9aa1e 100644
    void DxvkMemoryAllocator::trimUnusedMemory() {
      std::unique_lock lock(m_mutex);
  
-@@ -3069,7 +3214,9 @@ namespace dxvk {
+@@ -3118,7 +3260,9 @@ namespace dxvk {
  
  
    void DxvkMemoryAllocator::performTimedTasks() {
@@ -2626,7 +2635,7 @@ index f153f9d2..32b9aa1e 100644
  
      // This function shouldn't be called concurrently, so checking and
      // updating the deadline is fine without taking the global lock
-@@ -3080,10 +3227,10 @@ namespace dxvk {
+@@ -3129,10 +3273,10 @@ namespace dxvk {
        return;
  
      if (m_taskDeadline == high_resolution_clock::time_point()
@@ -2640,8 +2649,8 @@ index f153f9d2..32b9aa1e 100644
  
      std::unique_lock lock(m_mutex);
      performTimedTasksLocked(currentTime);
-@@ -3138,4 +3285,322 @@ namespace dxvk {
-     }
+@@ -3204,4 +3348,322 @@ namespace dxvk {
+     return false;
    }
  
 +
@@ -2964,7 +2973,7 @@ index f153f9d2..32b9aa1e 100644
 +
  }
 diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
-index 103abc2b..c1c58491 100644
+index a8bf74d3..2cb462d3 100644
 --- a/src/dxvk/dxvk_memory.h
 +++ b/src/dxvk/dxvk_memory.h
 @@ -18,8 +18,70 @@ namespace dxvk {
@@ -3054,7 +3063,7 @@ index 103abc2b..c1c58491 100644
      VkMemoryHeap      properties    = { };
      bool              enforceBudget = false;
    };
-@@ -1601,6 +1665,24 @@ namespace dxvk {
+@@ -1610,6 +1674,24 @@ namespace dxvk {
        return m_relocations.poll(count, size);
      }
  
@@ -3079,7 +3088,7 @@ index 103abc2b..c1c58491 100644
    private:
  
      DxvkDevice* m_device;
-@@ -1632,8 +1714,13 @@ namespace dxvk {
+@@ -1641,8 +1723,13 @@ namespace dxvk {
      // bc250 (BD-373): protected by m_mutex
      DxvkOfferDedicatedStats m_offerDedicated = { };
  
@@ -3093,7 +3102,7 @@ index 103abc2b..c1c58491 100644
      std::array<DxvkMemoryStats, VK_MAX_MEMORY_HEAPS> m_adapterHeapStats = { };
  
      alignas(CACHE_LINE_SIZE)
-@@ -1680,6 +1767,8 @@ namespace dxvk {
+@@ -1689,6 +1776,8 @@ namespace dxvk {
  
      bool isOutOfMemoryInjected() const;
  
@@ -3102,7 +3111,7 @@ index 103abc2b..c1c58491 100644
      void freeEmptyChunksForType(
              DxvkMemoryType&       type,
              VkDeviceSize          allocationSize,
-@@ -1764,6 +1853,9 @@ namespace dxvk {
+@@ -1773,6 +1862,9 @@ namespace dxvk {
  
      void updateMemoryHeapBudgets();
  
@@ -3293,7 +3302,7 @@ index e7a418a4..f92ef61f 100644
      dxvk::thread                m_finishThread;
  
 diff --git a/src/dxvk/dxvk_sparse.cpp b/src/dxvk/dxvk_sparse.cpp
-index 852a67cc..d31b0608 100644
+index 7afe07ca..a9317ef3 100644
 --- a/src/dxvk/dxvk_sparse.cpp
 +++ b/src/dxvk/dxvk_sparse.cpp
 @@ -9,6 +9,30 @@
@@ -3328,10 +3337,10 @@ index 852a67cc..d31b0608 100644
  
    DxvkPagedResource::~DxvkPagedResource() {
 diff --git a/src/dxvk/dxvk_sparse.h b/src/dxvk/dxvk_sparse.h
-index 1dacd92d..f4bdadd8 100644
+index 32dbbfc3..e7fbf783 100644
 --- a/src/dxvk/dxvk_sparse.h
 +++ b/src/dxvk/dxvk_sparse.h
-@@ -626,6 +626,9 @@ namespace dxvk {
+@@ -628,6 +628,9 @@ namespace dxvk {
       *    if the resource was already tracked with the same ID.
       */
      bool trackId(uint64_t trackingId, DxvkAccess access) {
@@ -3341,7 +3350,7 @@ index 1dacd92d..f4bdadd8 100644
        // Encode write access in the least significant bit
        uint64_t trackId = (trackingId << 1u) + uint64_t(access >= DxvkAccess::Write);
  
-@@ -636,6 +639,27 @@ namespace dxvk {
+@@ -638,6 +641,27 @@ namespace dxvk {
        return true;
      }
  
@@ -3369,7 +3378,7 @@ index 1dacd92d..f4bdadd8 100644
      /**
       * \brief Checks whether a resource has been tracked
       *
-@@ -845,6 +869,8 @@ namespace dxvk {
+@@ -865,6 +889,8 @@ namespace dxvk {
      std::atomic<uint64_t> m_useCount = { 0u };
      uint64_t              m_trackId = { 0u };
      uint64_t              m_cookie = { 0u };
@@ -3378,9 +3387,9 @@ index 1dacd92d..f4bdadd8 100644
  
      std::atomic<DxvkResourceResidency> m_residency = { DxvkResourceResidency::Resident };
  
-@@ -852,11 +878,15 @@ namespace dxvk {
+@@ -872,11 +898,15 @@ namespace dxvk {
  
-     void makeResourceResident();
+     void makeResourceResident(DxvkAllocationModes mode);
  
 +    static uint64_t currentClockMs();
 +
@@ -3394,6 +3403,3 @@ index 1dacd92d..f4bdadd8 100644
  
    };
  
--- 
-2.47.3
-

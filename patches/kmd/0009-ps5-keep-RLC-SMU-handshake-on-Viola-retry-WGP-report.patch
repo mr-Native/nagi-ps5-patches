@@ -1,4 +1,4 @@
-From 3fefbc038a481f92aa3f1d8183e44171e8a8295b Mon Sep 17 00:00:00 2001
+From 919bd1f2288c9615c683b97710edca5a7f471d49 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 13 Dec 2026 22:13:42 +0100
 Subject: [PATCH 09/21] ps5: keep RLC-SMU handshake on Viola, retry WGP report,
@@ -11,7 +11,7 @@ Subject: [PATCH 09/21] ps5: keep RLC-SMU handshake on Viola, retry WGP report,
  3 files changed, 17 insertions(+), 10 deletions(-)
 
 diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
-index d1e1532f..9801955b 100644
+index d1e1532fa..9801955bd 100644
 --- a/driver/kmd/gfx.c
 +++ b/driver/kmd/gfx.c
 @@ -431,7 +431,10 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
@@ -27,7 +27,7 @@ index d1e1532f..9801955b 100644
      result = bc250_gfx_setup(Adev, &inputs);
      if (result != 0) return result;
 diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
-index eb981681..a9e5a0f8 100644
+index eb981681b..a9e5a0f82 100644
 --- a/driver/kmd/psp.c
 +++ b/driver/kmd/psp.c
 @@ -328,16 +328,20 @@ static NTSTATUS LayOut(_In_ const BC250_PSP_FILES* Files, _Inout_ BC250_ESCAPE_P
@@ -60,10 +60,10 @@ index eb981681..a9e5a0f8 100644
      Data->Commands[0].CommandId = GFX_CMD_ID_SETUP_TMR;
      Data->Commands[0].Size = PSP_TMR_SIZE(0);
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index e74dcf9c..beb74823 100644
+index b22047552..78276262d 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -6618,7 +6618,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
+@@ -6647,7 +6647,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
      RtlZeroMemory(&out, sizeof(out));
      st = Ps5PwrCall(PS5PWR_IOCTL_GPU_FW, &in, sizeof(in), &out, sizeof(out));
      if (NT_SUCCESS(st)) {
@@ -72,6 +72,3 @@ index e74dcf9c..beb74823 100644
          GuardPs5Note(L"ViolaReportState", out.State);
          GuardLog("ps5 viola: GPU %04lX viola firmware %lu -> ps5pwr state %lu, WGPs %lu -> %lu (rc %ld)",
                   in.GpuId, in.ViolaFw, out.State, out.Before, out.After, out.Result);
--- 
-2.47.3
-

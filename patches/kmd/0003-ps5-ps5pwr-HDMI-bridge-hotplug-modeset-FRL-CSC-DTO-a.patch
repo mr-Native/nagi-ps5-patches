@@ -1,4 +1,4 @@
-From eb086802ceb38dfb088bcb4a7e5371dadf2886ab Mon Sep 17 00:00:00 2001
+From 9de634b26432f88508450c153b65e992ca548948 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 12 Dec 2026 03:28:58 +0100
 Subject: [PATCH 03/21] ps5: ps5pwr HDMI bridge, hotplug modeset, FRL CSC/DTO,
@@ -69,10 +69,10 @@ Subject: [PATCH 03/21] ps5: ps5pwr HDMI bridge, hotplug modeset, FRL CSC/DTO,
  create mode 100644 driver/kmd/ps5hp/ps5-display-mode.h
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index fa438c68..18134abf 100644
+index 45694cb62..f3d28cd52 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
-@@ -806,6 +806,31 @@ void GuardReleaseStart(void);       // orderly stop of a started device: give th
+@@ -824,6 +824,31 @@ void GuardReleaseStart(void);       // orderly stop of a started device: give th
  void GuardLog(_In_z_ const char* Format, ...);                  // DbgPrintEx and the log ring; IRQL <= DISPATCH_LEVEL
  void GuardTrailFlush(void);                                      // display trail -> Ps5Modes\DisplayTrail (PASSIVE)
  void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Modes\<Name> = Value (PASSIVE)
@@ -104,7 +104,7 @@ index fa438c68..18134abf 100644
  ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
  ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
  // EnableHardwarePointer (REG_DWORD under Parameters, read only in DriverEntry, both flavours, absent = 1): the
-@@ -1782,6 +1807,9 @@ void WddmGateConsume(void);                     // BD-185: one-shot closure, aft
+@@ -1806,6 +1831,9 @@ void WddmGateConsume(void);                     // BD-185: one-shot closure, aft
  void WddmBuildTable(_Out_ DRIVER_INITIALIZATION_DATA* Data);
  void WddmLevelStart(_Inout_ BC250_DEVICE* Device);  // StartDevice: the WDDMVersion of this start (WddmVersionCap)
  NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device);   // required resources fail before paging DDIs begin
@@ -115,10 +115,10 @@ index fa438c68..18134abf 100644
  void WddmStop(_Inout_ BC250_DEVICE* Device);
  // BD-296 part (b): display.c's BC250_ESCAPE_SET_DESKTOP_COMPOSITOR. Compositor: the caller's token user is a Window
 diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
-index a1213fce..72521e32 100644
+index eab6b8ea0..ec6cdd1da 100644
 --- a/driver/kmd/connector.c
 +++ b/driver/kmd/connector.c
-@@ -367,6 +367,50 @@ static void Indicate(BC250_DEVICE* Device, BOOLEAN Connected, ULONG Generation)
+@@ -383,6 +383,50 @@ static void Indicate(BC250_DEVICE* Device, BOOLEAN Connected, ULONG Generation)
      StartHealthOutput(Device, Device->DisplayStart, Connected);
  }
  
@@ -168,8 +168,8 @@ index a1213fce..72521e32 100644
 +
  static void ConnectorWorker(PDEVICE_OBJECT Object, PVOID Context);
  
- void ConnectorDpc(BC250_DEVICE* Device)
-@@ -662,6 +706,16 @@ static NTSTATUS ConnectorStartInherited(BC250_DEVICE* Device)
+ void ConnectorResetHdrMetaCache(BC250_DEVICE* Device)
+@@ -879,6 +923,16 @@ static NTSTATUS ConnectorStartInherited(BC250_DEVICE* Device)
      for(scaling=0;scaling<BC250_SCALING_COUNT;scaling++)
          if(m->InheritedSupport & BC250_SCALING_BIT(scaling)) break;
      if(scaling==BC250_SCALING_COUNT) return STATUS_NOT_SUPPORTED;
@@ -187,10 +187,10 @@ index a1213fce..72521e32 100644
      // a programming callback proved unavailable. Publish only the saved tuple.
      Bc250ModeListBuild(Device->Post.Width,Device->Post.Height,NULL,BC250_DISPLAY_MODES_OFF,&m->Modes);
 diff --git a/driver/kmd/connector.h b/driver/kmd/connector.h
-index 2bc208dd..d36a5120 100644
+index b933fbf7a..4d182bb8d 100644
 --- a/driver/kmd/connector.h
 +++ b/driver/kmd/connector.h
-@@ -50,7 +50,8 @@ typedef struct _BC250_CONNECTOR {
+@@ -64,7 +64,8 @@ typedef struct _BC250_CONNECTOR {
      volatile LONG DisableSpent;
      volatile LONG Interrupts, RxInterrupts, Workers, Discoveries, Publications;
      volatile LONG Refusals, Notifications, NotifyFailures, Stale, Rearms;
@@ -201,7 +201,7 @@ index 2bc208dd..d36a5120 100644
      BC250_CONNECTOR_OPEN_DIAG FirstOpen;
      BC250_CONNECTOR_TARGET_DIAG FirstAttempt;
 diff --git a/driver/kmd/display.c b/driver/kmd/display.c
-index a229828d..22ba74d1 100644
+index 005b5e8af..fe2c06c83 100644
 --- a/driver/kmd/display.c
 +++ b/driver/kmd/display.c
 @@ -5,6 +5,7 @@
@@ -212,7 +212,7 @@ index a229828d..22ba74d1 100644
  #include "escape_commands.h"
  #include "amd_identity.h"
  #include "log_rate.h"
-@@ -1113,6 +1114,36 @@ NTSTATUS DisplayPrepareInheritedTiming(_Inout_ BC250_DEVICE* Device)
+@@ -1123,6 +1124,36 @@ NTSTATUS DisplayPrepareInheritedTiming(_Inout_ BC250_DEVICE* Device)
      // Full WDDM must provide the actual inherited timing or refuse the mode;
      // nominal60Hz and zero blanking are not hardware measurements.
      if (Device->FullWddm) status=DisplayReadInheritedTiming(Device,Signal);
@@ -249,7 +249,7 @@ index a229828d..22ba74d1 100644
      if (!NT_SUCCESS(status)) { DisplayLogRefusedTiming(Device,status); return status; }
      if (Device->FullWddm) status=ModesetPrepareInherited(Device,Signal);
      if (!NT_SUCCESS(status)) return status; // the pipe diagnostic retains the actual failure and read mask
-@@ -1200,6 +1231,42 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
+@@ -1210,6 +1241,42 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
      if (count == 0 || count > BC250_SOURCE_MODE_MAX) return STATUS_GRAPHICS_INVALID_PIXELFORMAT;
      status = VidPn->pfnCreateNewSourceModeSet(hVidPn, SourceId, &hSet, &set);
      if (!NT_SUCCESS(status)) return status;
@@ -292,7 +292,7 @@ index a229828d..22ba74d1 100644
  
      for (size = 0; size < sizes && NT_SUCCESS(status); ++size)
      {
-@@ -1229,6 +1296,9 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
+@@ -1239,6 +1306,9 @@ static NTSTATUS OfferSourceMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
              else offered++;
          }
      }
@@ -302,7 +302,7 @@ index a229828d..22ba74d1 100644
      // The native size is always cofunctional with identity; an empty set would leave dxgkrnl no mode at all.
      if (NT_SUCCESS(status) && offered == 0) status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
      if (NT_SUCCESS(status)) status = VidPn->pfnAssignSourceModeSet(hVidPn, SourceId, hSet);
-@@ -1246,6 +1316,33 @@ static NTSTATUS OfferTargetMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
+@@ -1256,6 +1326,33 @@ static NTSTATUS OfferTargetMode(_In_ const BC250_DEVICE* Device, _In_ const DXGK
  
      status = VidPn->pfnCreateNewTargetModeSet(hVidPn, TargetId, &hSet, &set);
      if (!NT_SUCCESS(status)) return status;
@@ -336,7 +336,7 @@ index a229828d..22ba74d1 100644
  
      status = set->pfnCreateNewModeInfo(hSet, &mode);
      if (NT_SUCCESS(status))
-@@ -1361,6 +1458,30 @@ static const char* DisplayInheritedModeRefusal(const BC250_DEVICE* Device,
+@@ -1371,6 +1468,30 @@ static const char* DisplayInheritedModeRefusal(const BC250_DEVICE* Device,
      return NULL;
  }
  
@@ -367,7 +367,7 @@ index a229828d..22ba74d1 100644
  static BOOLEAN DisplayInheritedModeMatches(const BC250_DEVICE* Device,
      const D3DKMDT_VIDPN_SOURCE_MODE* Mode, const D3DKMDT_VIDPN_PRESENT_PATH* Path,
      const D3DKMDT_VIDEO_SIGNAL_INFO* Target)
-@@ -1723,9 +1844,40 @@ done:
+@@ -1774,9 +1895,40 @@ done:
      return status;
  }
  
@@ -408,7 +408,7 @@ index a229828d..22ba74d1 100644
  {
      BC250_DEVICE* device = (BC250_DEVICE*)hAdapter;
      const DXGK_VIDPN_INTERFACE* vidpn = NULL;
-@@ -1810,7 +1962,15 @@ NTSTATUS Bc250RecommendFunctionalVidPn(_In_ const HANDLE hAdapter, _In_ const DX
+@@ -1861,7 +2013,15 @@ NTSTATUS Bc250RecommendFunctionalVidPn(_In_ const HANDLE hAdapter, _In_ const DX
      return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
  }
  
@@ -424,7 +424,7 @@ index a229828d..22ba74d1 100644
  {
      BC250_DEVICE* device = (BC250_DEVICE*)hAdapter;
      const DXGK_VIDPN_INTERFACE* vidpn = NULL;
-@@ -2284,7 +2444,13 @@ NTSTATUS Bc250CommitVidPn(_In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITV
+@@ -2346,7 +2506,13 @@ NTSTATUS Bc250CommitVidPn(_In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITV
      path.Flags=(Commit->Flags.PathPoweredOff ? 0u : BC250_PATH_ACTIVE) |
          (Commit->Flags.PathPowerTransition ? BC250_PATH_POWER_ONLY : 0u);
      DisplayRetainCommitPower(device,Commit);
@@ -439,7 +439,7 @@ index a229828d..22ba74d1 100644
  }
  
  NTSTATUS Bc250UpdateActiveVidPnPresentPath(_In_ const HANDLE hAdapter, _In_ const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH* const Update)
-@@ -2381,6 +2547,37 @@ NTSTATUS Bc250RecommendMonitorModes(_In_ const HANDLE hAdapter, _In_ const DXGKA
+@@ -2443,6 +2609,37 @@ NTSTATUS Bc250RecommendMonitorModes(_In_ const HANDLE hAdapter, _In_ const DXGKA
          ConnectorSnapshotRelease(snapshot);
          return status;
      }
@@ -478,7 +478,7 @@ index a229828d..22ba74d1 100644
      if (!NT_SUCCESS(status)) return status;
  
 diff --git a/driver/kmd/display_inherited_vidpn.h b/driver/kmd/display_inherited_vidpn.h
-index 01f3fcc3..e277a6a8 100644
+index 01f3fcc3e..e277a6a89 100644
 --- a/driver/kmd/display_inherited_vidpn.h
 +++ b/driver/kmd/display_inherited_vidpn.h
 @@ -22,6 +22,7 @@ static NTSTATUS DisplayInheritedVidPn(BC250_DEVICE* Device, D3DKMDT_HVIDPN Handl
@@ -545,7 +545,7 @@ index 01f3fcc3..e277a6a8 100644
          reason = "commit-pins";
          if (!sourcePinned || !targetPinned) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
 diff --git a/driver/kmd/display_timing.h b/driver/kmd/display_timing.h
-index 7a51ecf4..d8e49524 100644
+index 7a51ecf44..d8e49524d 100644
 --- a/driver/kmd/display_timing.h
 +++ b/driver/kmd/display_timing.h
 @@ -73,11 +73,33 @@ static NTSTATUS DisplayReadInheritedTiming(BC250_DEVICE* Device, D3DKMDT_VIDEO_S
@@ -583,7 +583,7 @@ index 7a51ecf4..d8e49524 100644
          return DisplayDecodeTiming(first,Device->Post.Width,Device->Post.Height,Signal);
      status=DisplayDecodeGeometry(first,Device->Post.Width,Device->Post.Height,Signal);
 diff --git a/driver/kmd/display_timing_snapshot.h b/driver/kmd/display_timing_snapshot.h
-index 03409bc5..20f95624 100644
+index 03409bc51..20f956243 100644
 --- a/driver/kmd/display_timing_snapshot.h
 +++ b/driver/kmd/display_timing_snapshot.h
 @@ -21,6 +21,24 @@ static NTSTATUS DisplayTimingSnapshot(const BC250_DEVICE* Device, ULONG Values[T
@@ -612,7 +612,7 @@ index 03409bc5..20f95624 100644
  }
  
 diff --git a/driver/kmd/dpaudio.c b/driver/kmd/dpaudio.c
-index 2f5391a0..1db90c44 100644
+index 2f5391a0d..1db90c440 100644
 --- a/driver/kmd/dpaudio.c
 +++ b/driver/kmd/dpaudio.c
 @@ -39,6 +39,7 @@
@@ -790,7 +790,7 @@ index 2f5391a0..1db90c44 100644
      if (obs != NULL) Bc250DpAudioObserve(&io, obs);
      IoClose(audio, &io);
 diff --git a/driver/kmd/dpaudio_seq.c b/driver/kmd/dpaudio_seq.c
-index 6bc0d6d1..c6078606 100644
+index 6bc0d6d12..c60786062 100644
 --- a/driver/kmd/dpaudio_seq.c
 +++ b/driver/kmd/dpaudio_seq.c
 @@ -849,6 +849,16 @@ long Bc250DpAudioStreamDisable(BC250_AZ_IO* Io, unsigned long Stream, BC250_DPAU
@@ -819,10 +819,10 @@ index 6bc0d6d1..c6078606 100644
      // Read only: what the DTO source select holds now, for the record.
      if (Bc250AzRead(Io, BC250_REG_DMU_DCCG_AUDIO_DTO_SOURCE, &Result->DtoSource) < 0) Result->DtoSource = 0;
 diff --git a/driver/kmd/edid.c b/driver/kmd/edid.c
-index e7c59aed..98e4ddbb 100644
+index 4e41f4ef0..dac7019c6 100644
 --- a/driver/kmd/edid.c
 +++ b/driver/kmd/edid.c
-@@ -349,6 +349,11 @@ unsigned long Bc250EdidParse(const unsigned char* Bytes, unsigned long Length, B
+@@ -556,6 +556,11 @@ int Bc250EdidVrrRange(const BC250_EDID_INFO* Info, unsigned long* MinHz, unsigne
  // Common desktop sizes, offered when they fit the native mode even when the EDID does not list them: the 16:9,
  // 16:10, 4:3 and 5:4 sizes that Windows and games ask for most.
  static const unsigned short g_Common[][2] = {
@@ -835,10 +835,10 @@ index e7c59aed..98e4ddbb 100644
      { 1280, 800 }, { 1280, 720 }, { 1152, 864 }, { 1024, 768 }, { 800, 600 }, { 640, 480 } };
  
 diff --git a/driver/kmd/edid.h b/driver/kmd/edid.h
-index 10cb04af..d0cccfeb 100644
+index 8c90af98a..28872912f 100644
 --- a/driver/kmd/edid.h
 +++ b/driver/kmd/edid.h
-@@ -131,6 +131,8 @@ unsigned long Bc250EdidTargetList(const BC250_EDID_INFO* Info, unsigned long Clo
+@@ -223,6 +223,8 @@ int Bc250EdidTimingAllowsYCbCr420(const BC250_EDID_INFO* Info, const BC250_TARGE
  #define BC250_DISPLAY_MODES_OFF 0ul     // the driver before this feature: no AUX, no descriptor, one mode
  #define BC250_DISPLAY_MODES_CENTERED 1ul// EDID and descriptor; smaller modes centered 1:1 (no scaler ratio)
  #define BC250_DISPLAY_MODES_SCALED 2ul  // the default: smaller modes scaled (aspect ratio kept, stretched, centered)
@@ -848,10 +848,10 @@ index 10cb04af..d0cccfeb 100644
  typedef struct _BC250_MODE_LIST {
      unsigned long Count;
 diff --git a/driver/kmd/modeset.c b/driver/kmd/modeset.c
-index b3a90767..45cfd07f 100644
+index 1c6a20318..15e4b3410 100644
 --- a/driver/kmd/modeset.c
 +++ b/driver/kmd/modeset.c
-@@ -9,11 +9,22 @@
+@@ -9,13 +9,24 @@
  // centered 1:1, 2 = the default: smaller modes scaled as the VidPN path asks (aspect ratio kept, stretched or
  // centered). A value above 2 counts as 0.
  #include "bc250kmd.h"
@@ -860,6 +860,8 @@ index b3a90767..45cfd07f 100644
 +#include "dpaudio_seq.h"
 +#include "ps5hp/edid-hdr-strip.h"
  #include "../shim/bc250_dp_train.h"
+ #include "../shim/bc250_dp_cec.h"
+ #include "../shim/dpcd_constants.inc"
  #include "dcn_2_0_1_sh_mask.h"
  #include "regs.generated.h"     // BD-341: the timing generator offsets of the cold pipe line
  #include <ntstrsafe.h>
@@ -874,7 +876,7 @@ index b3a90767..45cfd07f 100644
  
  #define MODESET_SETTING L"EnableDisplayModes"
  #define MODESET_AUX_BUDGET_US 200000ul      // the whole EDID read: E03 measured 780-920 us per transaction, ~40 here
-@@ -53,6 +64,21 @@ static void ModesetStall(void* Context, unsigned long Microseconds)
+@@ -55,6 +66,21 @@ static void ModesetStall(void* Context, unsigned long Microseconds)
      KeStallExecutionProcessor(Microseconds);
  }
  
@@ -896,7 +898,7 @@ index b3a90767..45cfd07f 100644
  static void IoOpen(_In_ BC250_DEVICE* Device, _Out_ BC250_DISP_IO* Io, ULONG BudgetUs)
  {
      RtlZeroMemory(Io, sizeof(*Io));
-@@ -65,6 +91,301 @@ static void IoOpen(_In_ BC250_DEVICE* Device, _Out_ BC250_DISP_IO* Io, ULONG Bud
+@@ -67,6 +93,301 @@ static void IoOpen(_In_ BC250_DEVICE* Device, _Out_ BC250_DISP_IO* Io, ULONG Bud
  
  // ---- start ------------------------------------------------------------------------------------------------
  
@@ -1198,7 +1200,7 @@ index b3a90767..45cfd07f 100644
  void ModesetInitialize(_Inout_ BC250_DEVICE* Device)
  {
      RtlZeroMemory(&Device->Modeset, sizeof(Device->Modeset));
-@@ -121,6 +442,56 @@ NTSTATUS ModesetPrepareInherited(BC250_DEVICE* Device, const D3DKMDT_VIDEO_SIGNA
+@@ -123,6 +444,56 @@ NTSTATUS ModesetPrepareInherited(BC250_DEVICE* Device, const D3DKMDT_VIDEO_SIGNA
          m->InheritedGate = reason.Gate;
          m->InheritedGateWord = reason.Word;
      }
@@ -1255,7 +1257,7 @@ index b3a90767..45cfd07f 100644
      if (NT_SUCCESS(status) && !m->InheritedSupport) status = STATUS_NOT_SUPPORTED;
      if (m->InheritedSupport && !(m->InheritedSupport & BC250_SCALING_BIT(BC250_SCALING_IDENTITY)))
          m->InheritedFixed = TRUE;
-@@ -338,20 +709,100 @@ static void LogModes(_In_ const BC250_MODESET* Modes)
+@@ -415,14 +786,88 @@ static void LogModes(_In_ const BC250_MODESET* Modes)
      }
  }
  
@@ -1347,8 +1349,9 @@ index b3a90767..45cfd07f 100644
      m->Level = BC250_DISPLAY_MODES_OFF;
      m->PipeVerdict = BC250_PIPE_VERDICT_COUNT;
      m->AuxStatus = STATUS_NOT_SUPPORTED;
-     m->EdidReason = BC250_EDID_SHORT;
-     m->EdidValid = m->DescriptorServed = m->DpcdValid = m->DownstreamRead = FALSE;
+@@ -432,6 +877,12 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+     m->CecCaps = 0u;
+     m->CecCapsRead = FALSE;
      m->PipeChanged = m->Suspended = FALSE;
 +    m->Ps5Split = FALSE;
 +    m->Ps5EdidStatus = STATUS_NOT_SUPPORTED;
@@ -1359,7 +1362,7 @@ index b3a90767..45cfd07f 100644
      m->EdidLength = 0;
      RtlZeroMemory(m->Edid, sizeof(m->Edid));
      RtlZeroMemory(m->Dpcd, sizeof(m->Dpcd));
-@@ -377,6 +828,24 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+@@ -462,6 +913,24 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
          BC250_PIPE_SHAPE shape;
          long status;
  
@@ -1384,7 +1387,7 @@ index b3a90767..45cfd07f 100644
          if (Device->Profile != NULL && Device->Profile->DisplayRoute == BC250_DISPLAY_EXTERNAL_BRIDGE) {
              if (Device->DisplayBridgeOps != NULL && Device->DisplayBridgeContext != NULL &&
                  Device->DisplayBridgeOps->GetEdid != NULL) {
-@@ -393,6 +862,7 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+@@ -478,6 +947,7 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
          } else {
              ReadMonitor(Device);
          }
@@ -1392,7 +1395,7 @@ index b3a90767..45cfd07f 100644
          if (m->EdidLength >= BC250_EDID_BLOCK)
          {
              m->EdidReason = Bc250EdidParse(m->Edid, m->EdidLength, &m->Info);
-@@ -422,6 +892,18 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+@@ -507,6 +977,18 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
              goto done;
          }
  
@@ -1411,7 +1414,7 @@ index b3a90767..45cfd07f 100644
          // The pipe the firmware lit. Reads only (no budget: no stall).
          RtlZeroMemory(&shape, sizeof(shape));
          IoOpen(Device, &io, 0);
-@@ -437,11 +919,19 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+@@ -522,11 +1004,19 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
          if (Device->FullWddm) m->Level = m->Requested < maxLevel ? m->Requested : maxLevel;
      }
  done:
@@ -1432,7 +1435,7 @@ index b3a90767..45cfd07f 100644
  }
  
  // ---- commit -----------------------------------------------------------------------------------------------
-@@ -463,8 +953,8 @@ ULONG ModesetScalingSupport(_In_ const BC250_DEVICE* Device, ULONG Width, ULONG
+@@ -548,8 +1038,8 @@ ULONG ModesetScalingSupport(_In_ const BC250_DEVICE* Device, ULONG Width, ULONG
  // Begin already put the plane on a driver-owned bridge. Grow selects the
  // firmware surface, whose native dimensions cover the larger viewport. End
  // alone selects the latest application primary after the new shape is ready.
@@ -1443,7 +1446,7 @@ index b3a90767..45cfd07f 100644
  {
      BC250_MODESET* m = &Device->Modeset;
      BC250_DISP_IO io;
-@@ -481,7 +971,15 @@ static long ProgramLocked(_Inout_ BC250_DEVICE* Device, _In_ const BC250_SCALER_
+@@ -566,7 +1056,15 @@ static long ProgramLocked(_Inout_ BC250_DEVICE* Device, _In_ const BC250_SCALER_
      }
      IoOpen(Device, &io, MODESET_PIPE_BUDGET_US);
      DcnPlaneShapeModeset(Device, FALSE);       // BD-223: the mode shape replaces the shape of a plane
@@ -1460,7 +1463,7 @@ index b3a90767..45cfd07f 100644
      if ((m->LastResult.HubpCntlAfter & HUBP0_DCHUBP_CNTL__HUBP_UNDERFLOW_STATUS_MASK) != 0) m->Underflows++;
      return status;
  }
-@@ -491,7 +989,7 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
+@@ -576,7 +1074,7 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
  {
      BC250_MODESET* m = &Device->Modeset;
      const ULONG postWidth = Device->Post.Width, postHeight = Device->Post.Height;
@@ -1469,7 +1472,7 @@ index b3a90767..45cfd07f 100644
      ULONG generation, support;
      BOOLEAN native = (Width == postWidth && Height == postHeight), invalidate = FALSE, grow;
      long status;
-@@ -514,10 +1012,10 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
+@@ -599,10 +1097,10 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
          }
          // This is an equivalent name for the existing transform, never a new
          // scaler plan. No register, pipe size or restore obligation changes.
@@ -1482,7 +1485,7 @@ index b3a90767..45cfd07f 100644
          out->Outcome = BC250_PATH_UNCHANGED;
          out->Picture = BC250_PATH_PICTURE_KEPT;
          out->PrimaryPipes = 1;
-@@ -529,35 +1027,48 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
+@@ -614,35 +1112,48 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
      else if (Scaling >= BC250_SCALING_COUNT || !(support & BC250_SCALING_BIT(Scaling)))
          Scaling = Bc250ScalingDefault(m->Level, Width, Height, postWidth, postHeight);
  
@@ -1538,7 +1541,7 @@ index b3a90767..45cfd07f 100644
          out->Outcome = BC250_PATH_UNCHANGED;
          out->Picture = BC250_PATH_PICTURE_KEPT;
          out->PrimaryPipes = 1;
-@@ -567,14 +1078,14 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
+@@ -652,14 +1163,14 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
      if (!WddmPrimaryExclusiveBegin(Device, BC250_WRITER_MODESET_COMMIT, &generation))
      {
          m->Busy++;
@@ -1555,7 +1558,7 @@ index b3a90767..45cfd07f 100644
      m->LastStatus = status;
      if (status >= 0)
      {
-@@ -582,6 +1093,8 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
+@@ -667,6 +1178,8 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
          InterlockedExchange(&m->SourceHeight, (LONG)Height);
          m->Scaling = Scaling;
          m->Plan = plan;
@@ -1564,7 +1567,7 @@ index b3a90767..45cfd07f 100644
          m->PipeChanged = !native;
          m->Changes++;
          out->Outcome = BC250_PATH_PLANE_PLAN;
-@@ -601,17 +1114,31 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
+@@ -686,17 +1199,31 @@ NTSTATUS ModesetCommitResult(_Inout_ BC250_DEVICE* Device, ULONG Width, ULONG He
          }
          m->LastStatus=status;
      }
@@ -1598,7 +1601,7 @@ index b3a90767..45cfd07f 100644
      out->Status = status >= 0 ? STATUS_SUCCESS : (NTSTATUS)status;
      return out->Status;
  }
-@@ -631,6 +1158,16 @@ static long RestoreNative(_Inout_ BC250_DEVICE* Device, _Out_ BC250_SCALER_RESUL
+@@ -716,6 +1243,16 @@ static long RestoreNative(_Inout_ BC250_DEVICE* Device, _Out_ BC250_SCALER_RESUL
  
      IoOpen(Device, &io, MODESET_PIPE_BUDGET_US);
      DcnPlaneShapeModeset(Device, FALSE);       // BD-223
@@ -1615,7 +1618,7 @@ index b3a90767..45cfd07f 100644
      return Bc250ScalerRestoreNative(&io, Device->Post.Width, Device->Post.Height, Result);
  }
  
-@@ -644,7 +1181,7 @@ NTSTATUS ModesetStop(_Inout_ BC250_DEVICE* Device)
+@@ -729,7 +1266,7 @@ NTSTATUS ModesetStop(_Inout_ BC250_DEVICE* Device)
      long status = STATUS_SUCCESS;
  
      if (InterlockedCompareExchange(&Device->RuntimeDisplayChanged,0,0)) return STATUS_SUCCESS;
@@ -1624,7 +1627,7 @@ index b3a90767..45cfd07f 100644
      if (m->PipeChanged)
      {
          status = RestoreNative(Device, &result);
-@@ -659,7 +1196,7 @@ NTSTATUS ModesetStop(_Inout_ BC250_DEVICE* Device)
+@@ -744,7 +1281,7 @@ NTSTATUS ModesetStop(_Inout_ BC250_DEVICE* Device)
      m->Scaling = BC250_SCALING_IDENTITY;
      GuardLog("display modes: stop: %lu commits, %lu changes, %lu refusals, %lu busy, %lu underflows, %lu restores",
               m->Commits, m->Changes, m->Refusals, m->Busy, m->Underflows, m->Restores);
@@ -1633,7 +1636,7 @@ index b3a90767..45cfd07f 100644
      return status >= 0 ? STATUS_SUCCESS : (NTSTATUS)status;
  }
  
-@@ -689,7 +1226,7 @@ void ModesetPowerDown(_Inout_ BC250_DEVICE* Device)
+@@ -774,7 +1311,7 @@ void ModesetPowerDown(_Inout_ BC250_DEVICE* Device)
      long status = STATUS_SUCCESS, flip = STATUS_SUCCESS;
  
      if (InterlockedCompareExchange(&Device->RuntimeDisplayChanged,0,0)) return;
@@ -1642,7 +1645,7 @@ index b3a90767..45cfd07f 100644
      if (m->PipeChanged && !m->Suspended)
      {
          if (WddmPrimaryExclusiveBegin(Device, BC250_WRITER_MODESET_D3, &generation))
-@@ -707,7 +1244,7 @@ void ModesetPowerDown(_Inout_ BC250_DEVICE* Device)
+@@ -792,7 +1329,7 @@ void ModesetPowerDown(_Inout_ BC250_DEVICE* Device)
          GuardLog("display modes: D3: firmware surface 0x%08X, native shape 0x%08X", (ULONG)flip, (ULONG)status);
      }
      m->Suspended = TRUE;
@@ -1651,7 +1654,7 @@ index b3a90767..45cfd07f 100644
  }
  
  void ModesetPowerUp(_Inout_ BC250_DEVICE* Device)
-@@ -719,24 +1256,31 @@ void ModesetPowerUp(_Inout_ BC250_DEVICE* Device)
+@@ -804,24 +1341,31 @@ void ModesetPowerUp(_Inout_ BC250_DEVICE* Device)
      long status;
  
      if (InterlockedCompareExchange(&Device->RuntimeDisplayChanged,0,0)) return;
@@ -1692,7 +1695,7 @@ index b3a90767..45cfd07f 100644
      if (NT_SUCCESS(status) &&
          !WddmPrimaryExclusiveBegin(Device, BC250_WRITER_MODESET_D0, &generation)) status=STATUS_DEVICE_BUSY;
      if (!NT_SUCCESS(status))
-@@ -746,20 +1290,28 @@ void ModesetPowerUp(_Inout_ BC250_DEVICE* Device)
+@@ -831,20 +1375,28 @@ void ModesetPowerUp(_Inout_ BC250_DEVICE* Device)
          InterlockedExchange(&m->SourceHeight, (LONG)Device->Post.Height);
          m->Scaling = BC250_SCALING_IDENTITY;
          m->LastStatus=status;
@@ -1725,7 +1728,7 @@ index b3a90767..45cfd07f 100644
      GuardLog("display modes: D0: %lux%lu %s programmed again 0x%08X", m->Plan.SourceWidth, m->Plan.SourceHeight,
               Bc250ScalingName(m->Scaling), (ULONG)status);
  }
-@@ -783,7 +1335,199 @@ NTSTATUS ModesetQueryDescriptor(_In_ BC250_DEVICE* Device, _Inout_ PDXGK_DEVICE_
+@@ -868,7 +1420,199 @@ NTSTATUS ModesetQueryDescriptor(_In_ BC250_DEVICE* Device, _Inout_ PDXGK_DEVICE_
      return STATUS_SUCCESS;
  }
  
@@ -1926,10 +1929,10 @@ index b3a90767..45cfd07f 100644
 +#endif
 +}
 diff --git a/driver/kmd/modeset.h b/driver/kmd/modeset.h
-index bc452565..48f3559e 100644
+index b090da8cd..4b69286be 100644
 --- a/driver/kmd/modeset.h
 +++ b/driver/kmd/modeset.h
-@@ -48,6 +48,19 @@ typedef struct _BC250_MODESET {
+@@ -59,6 +59,19 @@ typedef struct _BC250_MODESET {
      LONG LastStatus;
      ULONG AuxStallUs;                       // the stall time the EDID read spent
      ULONG Commits, Changes, Refusals, Restores, Underflows, Busy;
@@ -1949,7 +1952,7 @@ index bc452565..48f3559e 100644
  } BC250_MODESET;
  
  struct _BC250_DEVICE;
-@@ -68,7 +81,20 @@ void ModesetRestoreQuiet(struct _BC250_DEVICE* Device);                 // bugch
+@@ -79,7 +92,20 @@ void ModesetRestoreQuiet(struct _BC250_DEVICE* Device);                 // bugch
  void ModesetPowerDown(struct _BC250_DEVICE* Device);                    // before D3
  void ModesetPowerUp(struct _BC250_DEVICE* Device);                      // back in D0
  NTSTATUS ModesetQueryDescriptor(struct _BC250_DEVICE* Device, PDXGK_DEVICE_DESCRIPTOR Descriptor);
@@ -1971,7 +1974,7 @@ index bc452565..48f3559e 100644
  // The scalings (BC250_SCALING_BIT()s) a source mode of Width x Height gets on this start; 0 when it is not offered.
  ULONG ModesetScalingSupport(const struct _BC250_DEVICE* Device, ULONG Width, ULONG Height);
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index 84338e01..ced2755d 100644
+index 84338e018..ced2755d7 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -72,6 +72,10 @@ NTSTATUS Bc250RemoveDevice(_In_ const PVOID MiniportDeviceContext)
@@ -2089,7 +2092,7 @@ index 84338e01..ced2755d 100644
      PspDriverCleanup();     // retained images and device workers have drained before driver unload
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
 new file mode 100644
-index 00000000..62fe51f1
+index 000000000..62fe51f17
 --- /dev/null
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -0,0 +1,745 @@
@@ -2840,7 +2843,7 @@ index 00000000..62fe51f1
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-dispclk.h b/driver/kmd/ps5hp/dcn201-dispclk.h
 new file mode 100644
-index 00000000..065bf7c6
+index 000000000..065bf7c66
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-dispclk.h
 @@ -0,0 +1,97 @@
@@ -2943,7 +2946,7 @@ index 00000000..065bf7c6
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-generic.c b/driver/kmd/ps5hp/dcn201-generic.c
 new file mode 100644
-index 00000000..130eec5b
+index 000000000..130eec5bb
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-generic.c
 @@ -0,0 +1,116 @@
@@ -3065,7 +3068,7 @@ index 00000000..130eec5b
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-generic.h b/driver/kmd/ps5hp/dcn201-generic.h
 new file mode 100644
-index 00000000..3f6f9a06
+index 000000000..3f6f9a067
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-generic.h
 @@ -0,0 +1,23 @@
@@ -3094,7 +3097,7 @@ index 00000000..3f6f9a06
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-mode-replay.h b/driver/kmd/ps5hp/dcn201-mode-replay.h
 new file mode 100644
-index 00000000..0a4d735b
+index 000000000..0a4d735bc
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-mode-replay.h
 @@ -0,0 +1,21 @@
@@ -3121,7 +3124,7 @@ index 00000000..0a4d735b
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-2560x1440p120.h b/driver/kmd/ps5hp/dcn201-pipe-replay-2560x1440p120.h
 new file mode 100644
-index 00000000..a773c48c
+index 000000000..a773c48c9
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-2560x1440p120.h
 @@ -0,0 +1,414 @@
@@ -3541,7 +3544,7 @@ index 00000000..a773c48c
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-3440p100.h b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p100.h
 new file mode 100644
-index 00000000..ce8cd82b
+index 000000000..ce8cd82b9
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p100.h
 @@ -0,0 +1,414 @@
@@ -3961,7 +3964,7 @@ index 00000000..ce8cd82b
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-3440p60.h b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p60.h
 new file mode 100644
-index 00000000..b16635d5
+index 000000000..b16635d59
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-3440p60.h
 @@ -0,0 +1,414 @@
@@ -4381,7 +4384,7 @@ index 00000000..b16635d5
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-720p144.h b/driver/kmd/ps5hp/dcn201-pipe-replay-720p144.h
 new file mode 100644
-index 00000000..b6b5ddbc
+index 000000000..b6b5ddbca
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-720p144.h
 @@ -0,0 +1,414 @@
@@ -4801,7 +4804,7 @@ index 00000000..b6b5ddbc
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay-ugreen1440p60.h b/driver/kmd/ps5hp/dcn201-pipe-replay-ugreen1440p60.h
 new file mode 100644
-index 00000000..d98b0c2d
+index 000000000..d98b0c2d2
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay-ugreen1440p60.h
 @@ -0,0 +1,414 @@
@@ -5221,7 +5224,7 @@ index 00000000..d98b0c2d
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-pipe-replay.h b/driver/kmd/ps5hp/dcn201-pipe-replay.h
 new file mode 100644
-index 00000000..8f8ad35d
+index 000000000..8f8ad35d2
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-pipe-replay.h
 @@ -0,0 +1,410 @@
@@ -5637,7 +5640,7 @@ index 00000000..8f8ad35d
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-stream.c b/driver/kmd/ps5hp/dcn201-stream.c
 new file mode 100644
-index 00000000..75d8a430
+index 000000000..75d8a4308
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-stream.c
 @@ -0,0 +1,144 @@
@@ -5787,7 +5790,7 @@ index 00000000..75d8a430
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-stream.h b/driver/kmd/ps5hp/dcn201-stream.h
 new file mode 100644
-index 00000000..80b0d370
+index 000000000..80b0d3708
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-stream.h
 @@ -0,0 +1,23 @@
@@ -5816,7 +5819,7 @@ index 00000000..80b0d370
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-test-pattern.c b/driver/kmd/ps5hp/dcn201-test-pattern.c
 new file mode 100644
-index 00000000..b68b22c0
+index 000000000..b68b22c07
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-test-pattern.c
 @@ -0,0 +1,21 @@
@@ -5843,7 +5846,7 @@ index 00000000..b68b22c0
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-test-pattern.h b/driver/kmd/ps5hp/dcn201-test-pattern.h
 new file mode 100644
-index 00000000..53144a8c
+index 000000000..53144a8cf
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-test-pattern.h
 @@ -0,0 +1,11 @@
@@ -5860,7 +5863,7 @@ index 00000000..53144a8c
 +#endif
 diff --git a/driver/kmd/ps5hp/dcn201-timing.c b/driver/kmd/ps5hp/dcn201-timing.c
 new file mode 100644
-index 00000000..0e610355
+index 000000000..0e6103558
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-timing.c
 @@ -0,0 +1,98 @@
@@ -5964,7 +5967,7 @@ index 00000000..0e610355
 +}
 diff --git a/driver/kmd/ps5hp/dcn201-timing.h b/driver/kmd/ps5hp/dcn201-timing.h
 new file mode 100644
-index 00000000..f358823f
+index 000000000..f358823f5
 --- /dev/null
 +++ b/driver/kmd/ps5hp/dcn201-timing.h
 @@ -0,0 +1,34 @@
@@ -6004,7 +6007,7 @@ index 00000000..f358823f
 +#endif
 diff --git a/driver/kmd/ps5hp/edid-hdr-strip.h b/driver/kmd/ps5hp/edid-hdr-strip.h
 new file mode 100644
-index 00000000..3d201c55
+index 000000000..3d201c553
 --- /dev/null
 +++ b/driver/kmd/ps5hp/edid-hdr-strip.h
 @@ -0,0 +1,78 @@
@@ -6088,7 +6091,7 @@ index 00000000..3d201c55
 +#endif /* PS5_EDID_HDR_STRIP_H */
 diff --git a/driver/kmd/ps5hp/flava3-manual.h b/driver/kmd/ps5hp/flava3-manual.h
 new file mode 100644
-index 00000000..681e160b
+index 000000000..681e160b0
 --- /dev/null
 +++ b/driver/kmd/ps5hp/flava3-manual.h
 @@ -0,0 +1,38 @@
@@ -6132,7 +6135,7 @@ index 00000000..681e160b
 +#endif
 diff --git a/driver/kmd/ps5hp/flava3-mode.h b/driver/kmd/ps5hp/flava3-mode.h
 new file mode 100644
-index 00000000..671d83c2
+index 000000000..671d83c2f
 --- /dev/null
 +++ b/driver/kmd/ps5hp/flava3-mode.h
 @@ -0,0 +1,25 @@
@@ -6163,7 +6166,7 @@ index 00000000..671d83c2
 +#endif
 diff --git a/driver/kmd/ps5hp/icc-power.h b/driver/kmd/ps5hp/icc-power.h
 new file mode 100644
-index 00000000..97de363f
+index 000000000..97de363fb
 --- /dev/null
 +++ b/driver/kmd/ps5hp/icc-power.h
 @@ -0,0 +1,70 @@
@@ -6239,7 +6242,7 @@ index 00000000..97de363f
 +#endif
 diff --git a/driver/kmd/ps5hp/ps5-display-mode.c b/driver/kmd/ps5hp/ps5-display-mode.c
 new file mode 100644
-index 00000000..2e88cf19
+index 000000000..2e88cf190
 --- /dev/null
 +++ b/driver/kmd/ps5hp/ps5-display-mode.c
 @@ -0,0 +1,762 @@
@@ -7007,7 +7010,7 @@ index 00000000..2e88cf19
 +}
 diff --git a/driver/kmd/ps5hp/ps5-display-mode.h b/driver/kmd/ps5hp/ps5-display-mode.h
 new file mode 100644
-index 00000000..8b30f22b
+index 000000000..8b30f22bb
 --- /dev/null
 +++ b/driver/kmd/ps5hp/ps5-display-mode.h
 @@ -0,0 +1,178 @@
@@ -7190,10 +7193,10 @@ index 00000000..8b30f22b
 +                                unsigned bridge, uint8_t trained_frl_rate);
 +#endif
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index e019ff6d..54cdf788 100644
+index 4351c5efb..c41772ab4 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -6579,6 +6579,535 @@ static BOOLEAN Ps5HoldNonNative(_In_ const BC250_DEVICE* Device)
+@@ -6608,6 +6608,535 @@ static BOOLEAN Ps5HoldNonNative(_In_ const BC250_DEVICE* Device)
  #endif
      return FALSE;
  }
@@ -7729,7 +7732,7 @@ index e019ff6d..54cdf788 100644
  #endif
  static DXGKDDI_QUERYADAPTERINFO Bc250WddmQueryAdapterInfo;
  static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const DXGKARG_QUERYADAPTERINFO* QueryAdapterInfo)
-@@ -6630,10 +7159,56 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
+@@ -6666,10 +7195,56 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
          *(UINT*)QueryAdapterInfo->pOutputData = 0;
          status = STATUS_SUCCESS;
          break;
@@ -7786,7 +7789,7 @@ index e019ff6d..54cdf788 100644
          // BD-404: the performance data of Task Manager and of the HLK test "WDDM2.7 Query Adapter Perf Data"
          // (perf_data.c). The 3D and compute nodes run on the GFX clock; the copy node does not.
          status = PerfDataQuery(device, QueryAdapterInfo, (wddm != NULL) ? wddm->NodeCount : BC250_WDDM_NODE_COUNT,
-@@ -12974,6 +13549,7 @@ static BOOLEAN WddmWriterEndLocked(_In_ PVOID Context)
+@@ -13015,6 +13590,7 @@ static BOOLEAN WddmWriterEndLocked(_In_ PVOID Context)
              InterlockedIncrement(&device->Ps5MirrorEnd);
              programmed = TRUE;
              wddm->PrimaryNeedsRestore = FALSE;
@@ -7794,7 +7797,7 @@ index e019ff6d..54cdf788 100644
          }
          else InterlockedIncrement(&device->Ps5MirrorRefused);
          if (wrote && !NT_SUCCESS(mirror)) device->Ps5SplitMirror = FALSE;
-@@ -13370,7 +13946,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -13439,7 +14015,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
  #if defined(BC250_PS5)
          BOOLEAN ps5MirroredOk = FALSE;
          if (device->Ps5SplitMirror && (args->hAllocation != NULL || address != 0) &&
@@ -7803,7 +7806,7 @@ index e019ff6d..54cdf788 100644
              !Ps5HoldNonNative(device)) {
              const LONG64 record = (args->hAllocation != NULL && scanoutObject != NULL)
                  ? (LONG64)scanoutObject->Serial : 0ll;
-@@ -13385,6 +13961,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
+@@ -13454,6 +14030,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
                  ps5MirroredOk = TRUE;
                  InterlockedIncrement(&device->Ps5MirrorFlips);
                  if (planeFormat < BC250_PLANE_FORMATS) InterlockedIncrement(&wddm->ScanoutFlipsByFormat[planeFormat]);
@@ -7811,7 +7814,7 @@ index e019ff6d..54cdf788 100644
              } else {
                  InterlockedIncrement(&device->Ps5MirrorRefused);
                  if (!wrote) {
-@@ -13599,6 +14176,29 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
+@@ -13682,6 +14259,29 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
      // The refusal line is deliberately left as it is: its worst case is already baselined over the guard-log
      // line's width (BD-070), and the flags of a refused flip are in the summary. BD-170 folded the logging of
      // this DDI into the flip state machine and left this sentence behind with the block it explained.
@@ -7841,6 +7844,3 @@ index e019ff6d..54cdf788 100644
      if (flip.LogRefusal && InterlockedIncrement(&wddm->ScanoutNotes)<=BC250_WDDM_LOG_CALLS)
          GuardLog("wddm: scan-out refused: %s (%lux%lu pitch %lu format %lu segment %lu address 0x%llX)",
                   Bc250ScanoutStatusText(flip.Admit),flip.Candidate.Width,flip.Candidate.Height,flip.Candidate.Pitch,
--- 
-2.47.3
-

@@ -1,4 +1,4 @@
-From 8a6f822983ede7f42374c461e9691a4e1ca9547e Mon Sep 17 00:00:00 2001
+From 2000f2fec3f4770b96417b938451cdc7bc88852a Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 13 Dec 2026 21:46:50 +0100
 Subject: [PATCH 08/21] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
@@ -12,10 +12,10 @@ Subject: [PATCH 08/21] ps5: enable Viola 30 WGPs after RLC Stage 5 and set
  4 files changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index 18134abf..35e07ffb 100644
+index f3d28cd52..fa3d7d529 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
-@@ -810,6 +810,8 @@ void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Mode
+@@ -828,6 +828,8 @@ void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);              // Data\Ps5Mode
  extern UCHAR g_Ps5HdmiBridge;                                    // Ps5HdmiBridge (2 FLAVA3, 3 VERDE, 0 unknown)
  UCHAR ModesetPs5HdmiBridgeNow(void);
  void Ps5ViolaReport(_In_ BC250_DEVICE* Device);
@@ -25,7 +25,7 @@ index 18134abf..35e07ffb 100644
  void Ps5ClkSamplerStop(void);
  void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device);
 diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
-index 21f58ab3..d1e1532f 100644
+index 21f58ab35..d1e1532fa 100644
 --- a/driver/kmd/gfx.c
 +++ b/driver/kmd/gfx.c
 @@ -105,6 +105,7 @@ static const struct { const char* Name; BC250_GFX_STAGE_FUNCTION Run; } g_Stages
@@ -70,7 +70,7 @@ index 21f58ab3..d1e1532f 100644
      }
      if (NT_SUCCESS(status)) status=SdmaIbStartupControl(Device);
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index ced2755d..855f2f87 100644
+index ced2755d7..855f2f87c 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -445,7 +445,7 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
@@ -108,10 +108,10 @@ index ced2755d..855f2f87 100644
          CpuStop(device);
          DpmStop(device);
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index 54cdf788..e74dcf9c 100644
+index c41772ab4..b22047552 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
-@@ -6628,6 +6628,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
+@@ -6657,6 +6657,7 @@ void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
      }
  }
  BOOLEAN Ps5ViolaReportPending(void) { return InterlockedCompareExchange(&g_Ps5ViolaReported, 0, 0) == 0; }
@@ -119,6 +119,3 @@ index 54cdf788..e74dcf9c 100644
  NTSTATUS Ps5PwrIoctl(ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen)   /* v10.18: for ps5_hpmode.c */
  {
      return Ps5PwrCall(Code, In, InLen, Out, OutLen);
--- 
-2.47.3
-

@@ -1,4 +1,4 @@
-From 57eb5c8afef58cf58646c4ef9d4462057f40edec Mon Sep 17 00:00:00 2001
+From c2e5f7304d5ac24ce23d26de59707784c6dc8196 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 11:28:00 +0100
 Subject: [PATCH 11/21] ps5: disable Viola RLC-SMU handshake before RLC stop
@@ -9,7 +9,7 @@ Subject: [PATCH 11/21] ps5: disable Viola RLC-SMU handshake before RLC stop
  2 files changed, 15 insertions(+), 1 deletion(-)
 
 diff --git a/driver/kmd/ps5lab/gfx10-ucode.c b/driver/kmd/ps5lab/gfx10-ucode.c
-index 673f7243..b1ce89db 100644
+index 673f7243d..b1ce89dbb 100644
 --- a/driver/kmd/ps5lab/gfx10-ucode.c
 +++ b/driver/kmd/ps5lab/gfx10-ucode.c
 @@ -18,6 +18,7 @@ int ps5_set_gc_bases(uint32_t seg0, uint32_t seg1)
@@ -37,7 +37,7 @@ index 673f7243..b1ce89db 100644
      for (uint32_t i = 0; i < u.size_dwords; i++)
          ops->wr(ops->ctx, PS5_GC_SEG1 + mmRLC_GPM_UCODE_DATA, le32(blob + u.offset_bytes + 4 * i));
 diff --git a/driver/shim/bc250_gfx.c b/driver/shim/bc250_gfx.c
-index ab23127c..ad6e700b 100644
+index ab23127c1..ad6e700b4 100644
 --- a/driver/shim/bc250_gfx.c
 +++ b/driver/shim/bc250_gfx.c
 @@ -696,11 +696,17 @@ static void bc250_update_spm_vmid(struct amdgpu_device *adev, unsigned int vmid)
@@ -58,6 +58,3 @@ index ab23127c..ad6e700b 100644
  	tmp = REG_SET_FIELD(tmp, RLC_CNTL, RLC_ENABLE_F32, 0);
  	WREG32_SOC15(GC, 0, mmRLC_CNTL, tmp);
  }
--- 
-2.47.3
-

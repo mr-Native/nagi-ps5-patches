@@ -1,4 +1,4 @@
-From d8ccbef5939d164c1a8071405dfa60a061e97705 Mon Sep 17 00:00:00 2001
+From 37c4a5e3b1ecc7c6b1cd242232fe7bcb31b440c0 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 20:14:38 +0100
 Subject: [PATCH 14/21] ps5: use WDDM 2.2 ConnectionChangeReportMonitor for
@@ -10,10 +10,10 @@ Subject: [PATCH 14/21] ps5: use WDDM 2.2 ConnectionChangeReportMonitor for
  2 files changed, 25 insertions(+), 15 deletions(-)
 
 diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
-index e7148a6d..a81b8d31 100644
+index a493dbfd2..f0f5b2e42 100644
 --- a/driver/kmd/connector.c
 +++ b/driver/kmd/connector.c
-@@ -146,6 +146,12 @@ ULONG ConnectorChildHpd(BC250_DEVICE* Device)
+@@ -148,6 +148,12 @@ ULONG ConnectorChildHpd(BC250_DEVICE* Device)
  
  BOOLEAN ConnectorChildConnected(BC250_DEVICE* Device)
  {
@@ -26,7 +26,7 @@ index e7148a6d..a81b8d31 100644
      if (Device->DisplayBridgeOps != NULL && Device->DisplayBridgeContext != NULL &&
          Device->DisplayBridgeOps->IsConnected != NULL) {
          return Device->DisplayBridgeOps->IsConnected(Device, Device->DisplayBridgeContext);
-@@ -370,25 +376,15 @@ static void Indicate(BC250_DEVICE* Device, BOOLEAN Connected, ULONG Generation)
+@@ -386,25 +392,15 @@ static void Indicate(BC250_DEVICE* Device, BOOLEAN Connected, ULONG Generation)
  #if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
  NTSTATUS ConnectorPs5Reindicate(BC250_DEVICE* Device, PKEVENT Stop)
  {
@@ -55,7 +55,7 @@ index e7148a6d..a81b8d31 100644
      GuardLog("connector: ps5 replug for the new descriptor: disconnected %08lX connected %08lX", (ULONG)off, (ULONG)on);
      return NT_SUCCESS(off) ? on : off;
  }
-@@ -398,7 +394,19 @@ NTSTATUS ConnectorPs5Indicate(BC250_DEVICE* Device, BOOLEAN Connected)
+@@ -414,7 +410,19 @@ NTSTATUS ConnectorPs5Indicate(BC250_DEVICE* Device, BOOLEAN Connected)
      DXGK_CHILD_STATUS child = {0};
      NTSTATUS status;
      if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
@@ -76,7 +76,7 @@ index e7148a6d..a81b8d31 100644
      child.Type = StatusConnection;
      child.ChildUid = BC250_CHILD_UID;
      child.HotPlug.Connected = Connected;
-@@ -406,6 +414,7 @@ NTSTATUS ConnectorPs5Indicate(BC250_DEVICE* Device, BOOLEAN Connected)
+@@ -422,6 +430,7 @@ NTSTATUS ConnectorPs5Indicate(BC250_DEVICE* Device, BOOLEAN Connected)
      status = Device->Dxgk.DxgkCbIndicateChildStatus(Device->Dxgk.DeviceHandle, &child);
      InterlockedIncrement(&Device->Connector.Notifications);
      if (!NT_SUCCESS(status)) InterlockedIncrement(&Device->Connector.NotifyFailures);
@@ -85,7 +85,7 @@ index e7148a6d..a81b8d31 100644
      return status;
  }
 diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
-index 855f2f87..19b9b386 100644
+index 855f2f87c..19b9b386d 100644
 --- a/driver/kmd/pnp.c
 +++ b/driver/kmd/pnp.c
 @@ -825,7 +825,8 @@ NTSTATUS Bc250QueryDeviceDescriptor(_In_ const PVOID MiniportDeviceContext, _In_
@@ -98,6 +98,3 @@ index 855f2f87..19b9b386 100644
          device->DisplayBridgeContext != NULL && device->DisplayBridgeOps->GetEdid != NULL) {
          PUCHAR edidBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, BC250_EDID_MAX_BYTES, BC250_PS5_BRIDGE_TAG);
          if (edidBuf != NULL) {
--- 
-2.47.3
-

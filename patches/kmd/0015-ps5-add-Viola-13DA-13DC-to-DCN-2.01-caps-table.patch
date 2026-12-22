@@ -1,4 +1,4 @@
-From 1ce66b409222a08e561bac3ca95a8ecbaec9a0c8 Mon Sep 17 00:00:00 2001
+From 3ad0ba423b3f2d726d8494cc5d45a43463f617ab Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Wed, 16 Dec 2026 01:40:12 +0100
 Subject: [PATCH 15/21] ps5: add Viola 13DA/13DC to DCN 2.01 caps table
@@ -9,10 +9,10 @@ Subject: [PATCH 15/21] ps5: add Viola 13DA/13DC to DCN 2.01 caps table
  2 files changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/driver/kmd/dcn_caps.h b/driver/kmd/dcn_caps.h
-index e4dd77f1..497bab1d 100644
+index ebad83964..c50ddbd9d 100644
 --- a/driver/kmd/dcn_caps.h
 +++ b/driver/kmd/dcn_caps.h
-@@ -113,6 +113,7 @@ static inline const BC250_DCN_CAPS* Bc250DcnCapsForPci(unsigned VendorId, unsign
+@@ -169,6 +169,7 @@ static inline const BC250_DCN_CAPS* Bc250DcnCapsForPci(unsigned VendorId, unsign
      switch (DeviceId) {
      case 0x13FEu: case 0x143Fu: case 0x13F9u: case 0x13FAu:
      case 0x13FBu: case 0x13FCu: case 0x13DBu:
@@ -21,7 +21,7 @@ index e4dd77f1..497bab1d 100644
      default:
          return 0;
 diff --git a/driver/kmd/test/device_profile_test.c b/driver/kmd/test/device_profile_test.c
-index c2cecdc2..b32636f9 100644
+index c2cecdc2b..b32636f99 100644
 --- a/driver/kmd/test/device_profile_test.c
 +++ b/driver/kmd/test/device_profile_test.c
 @@ -145,7 +145,7 @@ static void test_ps5_viola_rows(void)
@@ -33,6 +33,3 @@ index c2cecdc2..b32636f9 100644
      }
  }
  
--- 
-2.47.3
-

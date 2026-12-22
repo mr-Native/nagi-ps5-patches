@@ -1,4 +1,4 @@
-From 9f4cde8f3e2a83ab2c3cc151430d71091227d6b4 Mon Sep 17 00:00:00 2001
+From c73c2c25f91758d2e2da53e345a6a871f9f47f91 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 20 Dec 2026 22:36:51 +0100
 Subject: [PATCH 21/21] ps5: fix 4K120/4K100 FRL DP_DTO0_MODULO regression,
@@ -9,7 +9,7 @@ Subject: [PATCH 21/21] ps5: fix 4K120/4K100 FRL DP_DTO0_MODULO regression,
  1 file changed, 30 insertions(+), 10 deletions(-)
 
 diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
-index c9dc4b2b..168ea318 100644
+index c9dc4b2bd..168ea318e 100644
 --- a/driver/kmd/ps5_hpmode.c
 +++ b/driver/kmd/ps5_hpmode.c
 @@ -332,21 +332,22 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
@@ -92,6 +92,3 @@ index c9dc4b2b..168ea318 100644
      GuardLog("ps5 hpmode: reset FRL YCbCr output to RGB on stop (csc=%08lX optc=%08lX)", csc, optc);
  }
  
--- 
-2.47.3
-

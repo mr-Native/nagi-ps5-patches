@@ -1,4 +1,4 @@
-From e2a467cbbf400c736f2298e116c573e13ffd999d Mon Sep 17 00:00:00 2001
+From c7511ff36d76adec3db4dae3b5556ec2bb9714b9 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk(optional): add WDDM PSWloader FPS overlay compositor
@@ -398,7 +398,7 @@ index 2e2877e1..bb56a2d4 100644
    
  }
 diff --git a/src/ddi/ddi_device.cpp b/src/ddi/ddi_device.cpp
-index 8fa910bd..1afdca83 100644
+index 2c4069cd..3c281697 100644
 --- a/src/ddi/ddi_device.cpp
 +++ b/src/ddi/ddi_device.cpp
 @@ -6,6 +6,9 @@
@@ -411,7 +411,7 @@ index 8fa910bd..1afdca83 100644
  
  namespace dxvk::ddi {
  
-@@ -118,6 +121,14 @@ namespace dxvk::ddi {
+@@ -119,6 +122,14 @@ namespace dxvk::ddi {
        m_hud = nullptr;
      }
  
@@ -426,7 +426,7 @@ index 8fa910bd..1afdca83 100644
      LogShaderStats();
      LogMemoryStats();
  
-@@ -777,40 +788,44 @@ namespace dxvk::ddi {
+@@ -863,40 +874,44 @@ namespace dxvk::ddi {
      if (m_hud != nullptr && pSource)
        RenderHud(pSource, Subresource);
  
@@ -479,7 +479,7 @@ index 8fa910bd..1afdca83 100644
  
      VkImageSubresource subresource = texture->GetSubresourceFromIndex(VK_IMAGE_ASPECT_COLOR_BIT, Subresource);
  
-@@ -824,12 +839,195 @@ namespace dxvk::ddi {
+@@ -910,12 +925,195 @@ namespace dxvk::ddi {
      key.layerIndex = subresource.arrayLayer;
      key.layerCount = 1u;
  
@@ -679,10 +679,10 @@ index 8fa910bd..1afdca83 100644
    }
  
 diff --git a/src/ddi/ddi_device.h b/src/ddi/ddi_device.h
-index 6ca6b350..968d5106 100644
+index 26164da7..04334f2c 100644
 --- a/src/ddi/ddi_device.h
 +++ b/src/ddi/ddi_device.h
-@@ -212,6 +212,28 @@ namespace dxvk::ddi {
+@@ -221,6 +221,28 @@ namespace dxvk::ddi {
              ID3D11Resource*                   pSource,
              UINT                              Subresource);
  
@@ -894,6 +894,3 @@ index 00000000..e840b8ab
 +	0x0003003e,0x00000069,0x0000006a,0x000200f9,0x00000038,0x000200f8,0x00000038,0x0004003d,
 +	0x00000007,0x0000006d,0x00000009,0x0003003e,0x0000006c,0x0000006d,0x000100fd,0x00010038
 +};
--- 
-2.47.3
-

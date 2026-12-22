@@ -1,4 +1,4 @@
-From 6f21bc797ef4d62a1c9d979a181bb73e4dc02390 Mon Sep 17 00:00:00 2001
+From 6569e596614167d96b398b2eb9ec17eea800188b Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Mon, 14 Dec 2026 09:13:47 +0100
 Subject: [PATCH 10/21] ps5: restore Ps5RealModes on external bridge route
@@ -9,10 +9,10 @@ Subject: [PATCH 10/21] ps5: restore Ps5RealModes on external bridge route
  2 files changed, 13 insertions(+), 3 deletions(-)
 
 diff --git a/driver/kmd/connector.c b/driver/kmd/connector.c
-index 72521e32..e7148a6d 100644
+index ec6cdd1da..a493dbfd2 100644
 --- a/driver/kmd/connector.c
 +++ b/driver/kmd/connector.c
-@@ -805,7 +805,14 @@ NTSTATUS ConnectorStart(BC250_DEVICE* Device)
+@@ -1022,7 +1022,14 @@ NTSTATUS ConnectorStart(BC250_DEVICE* Device)
          // External bridge owns HPD and link programming; never arm direct DCN HPD0 or open CONNECTOR_LINK.
          c->StartPreserved = 1;
          GuardLog("connector: external bridge route; direct HPD0 and CONNECTOR_LINK skipped");
@@ -28,10 +28,10 @@ index 72521e32..e7148a6d 100644
      if (Device->DisplayStart == BC250_DISPLAY_START_NO_POST) {
          // BD-341: no firmware display, so no inherited pipe to keep, no timing to plan from and nothing on the wire.
 diff --git a/driver/kmd/modeset.c b/driver/kmd/modeset.c
-index 45cfd07f..e0094fde 100644
+index 15e4b3410..d0421c8ae 100644
 --- a/driver/kmd/modeset.c
 +++ b/driver/kmd/modeset.c
-@@ -759,7 +759,7 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+@@ -836,7 +836,7 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
      BC250_MODESET* m = &Device->Modeset;
      ULONG requested = GuardReadSetting(MODESET_SETTING, BC250_DISPLAY_MODES_SCALED);
  #if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
@@ -40,7 +40,7 @@ index 45cfd07f..e0094fde 100644
  #endif
      ULONG maxLevel = BC250_DISPLAY_MODES_OFF;
  #if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
-@@ -883,8 +883,11 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+@@ -968,8 +968,11 @@ void ModesetStart(_Inout_ BC250_DEVICE* Device)
                       Device->Post.Width, Device->Post.Height);
          m->DescriptorServed = m->EdidValid;
  
@@ -54,6 +54,3 @@ index 45cfd07f..e0094fde 100644
              GuardLog("display modes: EDID HDMI %u max sink TMDS %lu kHz; inherited output timing and transform retained",
                  (UINT)m->Info.Hdmi, m->Info.MaxTmdsClockKhz);
              // The PLL/PHY and any firmware scaler still belong to the inherited mode. Do not claim
--- 
-2.47.3
-

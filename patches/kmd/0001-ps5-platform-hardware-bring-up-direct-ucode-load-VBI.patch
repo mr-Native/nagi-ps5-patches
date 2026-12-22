@@ -1,4 +1,4 @@
-From 00c63730da66b45941d515d2260b25c3c9afbd90 Mon Sep 17 00:00:00 2001
+From 96c737d11a717f42c7e13bde87c22f325241758d Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 12 Dec 2026 03:15:08 +0100
 Subject: [PATCH 01/21] ps5: platform hardware bring-up (direct ucode load,
@@ -42,7 +42,7 @@ Subject: [PATCH 01/21] ps5: platform hardware bring-up (direct ucode load,
  create mode 100644 driver/kmd/ps5lab/ps5lab-glue.c
 
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
-index 5d296824..dd7d99e1 100644
+index f31c0efd3..d0a4beb5d 100644
 --- a/driver/kmd/bc250kmd.h
 +++ b/driver/kmd/bc250kmd.h
 @@ -514,6 +514,7 @@ typedef struct _BC250_DEVICE {
@@ -53,7 +53,7 @@ index 5d296824..dd7d99e1 100644
      BOOLEAN ComposedSourceModes;        // display_modes.h: offer the composed formats' source modes too (full table,
                                          // OfferComposedSourceModes not 0; read at WddmStart)
      ULONG CommittedSourceFormat;        // D3DDDIFORMAT of the last committed source mode, for the commit log
-@@ -797,6 +798,8 @@ void GuardMarkStopUnconfirmed(void);        // a remove after an unconfirmed GPU
+@@ -815,6 +816,8 @@ void GuardMarkStopUnconfirmed(void);        // a remove after an unconfirmed GPU
  BOOLEAN GuardStopUnconfirmedThisBoot(void);  // TRUE when an earlier image of this boot left that mark
  void GuardReleaseStart(void);       // orderly stop of a started device: give the count back in a confirmed boot (BD-090)
  void GuardLog(_In_z_ const char* Format, ...);                  // DbgPrintEx and the log ring; IRQL <= DISPATCH_LEVEL
@@ -62,7 +62,7 @@ index 5d296824..dd7d99e1 100644
  ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
  ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
  // EnableHardwarePointer (REG_DWORD under Parameters, read only in DriverEntry, both flavours, absent = 1): the
-@@ -980,6 +983,15 @@ _IRQL_requires_(PASSIVE_LEVEL) void HangDetectorResume(void);
+@@ -1002,6 +1005,15 @@ _IRQL_requires_(PASSIVE_LEVEL) void HangDetectorResume(void);
  NTSTATUS MmioStart(_Inout_ BC250_DEVICE* Device);
  void MmioStop(_Inout_ BC250_DEVICE* Device);
  NTSTATUS MmioRead(_In_ const BC250_DEVICE* Device, ULONG Offset, _Out_ ULONG* Value);
@@ -79,10 +79,10 @@ index 5d296824..dd7d99e1 100644
  NTSTATUS MmioGartRead(_In_ const BC250_DEVICE* Device, ULONG Offset, _Out_ ULONG* Value);
  NTSTATUS MmioGartWrite(_In_ const BC250_DEVICE* Device, ULONG Offset, ULONG Value);
 diff --git a/driver/kmd/bc250kmd_escape.h b/driver/kmd/bc250kmd_escape.h
-index e985e781..d127b1b3 100644
+index de06985b9..8f50ea309 100644
 --- a/driver/kmd/bc250kmd_escape.h
 +++ b/driver/kmd/bc250kmd_escape.h
-@@ -1291,6 +1291,7 @@ typedef struct _BC250_ESCAPE_GART {
+@@ -1292,6 +1292,7 @@ typedef struct _BC250_ESCAPE_GART {
  #define BC250_PSP_STATE_RING 1u             // the PSP has been told about our ring
  #define BC250_PSP_STATE_TMR 2u              // the PSP has been told about our TMR
  #define BC250_PSP_STATE_GART 4u             // the GART sequence is enabled (LOAD needs it)
@@ -91,7 +91,7 @@ index e985e781..d127b1b3 100644
  #define BC250_PSP_MAX_COMMANDS 16
  
 diff --git a/driver/kmd/board_provider.c b/driver/kmd/board_provider.c
-index 9f2068b7..66af9b21 100644
+index e095bff79..822335f07 100644
 --- a/driver/kmd/board_provider.c
 +++ b/driver/kmd/board_provider.c
 @@ -31,6 +31,9 @@ void BoardProviderBind(BC250_DEVICE* device)
@@ -105,7 +105,7 @@ index 9f2068b7..66af9b21 100644
      device->Smu.BoardAllowed = allowed;
  }
 diff --git a/driver/kmd/chip_table_gen.h b/driver/kmd/chip_table_gen.h
-index 7725541f..60460cff 100644
+index 7725541f3..60460cffb 100644
 --- a/driver/kmd/chip_table_gen.h
 +++ b/driver/kmd/chip_table_gen.h
 @@ -21,7 +21,7 @@ static PCWSTR ChipTableLookup(USHORT DeviceId)
@@ -118,7 +118,7 @@ index 7725541f..60460cff 100644
      case 0x73E0: case 0x73E1: case 0x73E2: case 0x73E3: case 0x73E8: case 0x73E9: case 0x73EA: case 0x73EB: case 0x73EC: case 0x73ED: case 0x73EF: case 0x73FF:
          return L"Dimgrey Cavefish";
 diff --git a/driver/kmd/gfx.c b/driver/kmd/gfx.c
-index 27bc2de9..21f58ab3 100644
+index 27bc2de94..21f58ab35 100644
 --- a/driver/kmd/gfx.c
 +++ b/driver/kmd/gfx.c
 @@ -424,6 +424,7 @@ static int SetUp(_Inout_ BC250_GFX* Gfx, _In_ struct amdgpu_device* Adev)
@@ -130,7 +130,7 @@ index 27bc2de9..21f58ab3 100644
      // Full WDDM uses AMD's no-GFXOFF startup policy until its power lifecycle
      // is implemented. This selects the original RLC-SMU handshake-off branch;
 diff --git a/driver/kmd/guard.c b/driver/kmd/guard.c
-index 67558d71..fe1b4375 100644
+index bd4e72600..bea7ef99c 100644
 --- a/driver/kmd/guard.c
 +++ b/driver/kmd/guard.c
 @@ -142,6 +142,78 @@ static NTSTATUS WriteDword(HANDLE Key, PCWSTR Name, ULONG Value)
@@ -270,7 +270,7 @@ index 67558d71..fe1b4375 100644
      if(NT_SUCCESS(status))return value;
      if(status==STATUS_OBJECT_NAME_NOT_FOUND)return Default;
      if(InterlockedIncrement(&g_SettingReadFailures)<=BC250_SETTING_FAILURE_LINES)
-@@ -974,6 +1079,7 @@ void GuardLog(_In_z_ const char* Format, ...)
+@@ -1001,6 +1106,7 @@ void GuardLog(_In_z_ const char* Format, ...)
  
      KeAcquireSpinLock(&g_LogLock, &irql);
      now = KeQueryInterruptTime();       // inside the lock, so that the times rise with the sequence numbers
@@ -278,7 +278,7 @@ index 67558d71..fe1b4375 100644
      // BD-097: a summary's own lines go beside the ring, for the thread that claimed the diversion and for no
      // other. Their sequence numbers are the summary space's, so a reader can tell them from a ring line. A DPC
      // of that same thread's processor is not that thread's work: its line stays in the ring (see the claim above).
-@@ -2006,7 +2112,11 @@ void GuardRecordStartStarted(void)
+@@ -2033,7 +2139,11 @@ void GuardRecordStartStarted(void)
      GuardStartStep(NULL);
      g_StartStatus = STATUS_SUCCESS;
      g_StartResult = BC250_START_RESULT_STARTED;
@@ -291,7 +291,7 @@ index 67558d71..fe1b4375 100644
  
  // The start record in memory, for DxgkDdiCollectDiagnosticInfo (diag_collect.c). No lock, any IRQL, any thread:
 diff --git a/driver/kmd/hwinfo.c b/driver/kmd/hwinfo.c
-index df568d68..a7def7f6 100644
+index df568d68d..a7def7f62 100644
 --- a/driver/kmd/hwinfo.c
 +++ b/driver/kmd/hwinfo.c
 @@ -83,6 +83,15 @@ void HardwareInfoWrite(BC250_DEVICE* Device, const UCHAR* VbiosBytes, ULONG Vbio
@@ -311,7 +311,7 @@ index df568d68..a7def7f6 100644
          RtlStringCchPrintfW(adapter, RTL_NUMBER_OF(adapter), L"AMD %s", chip);
      else if (deviceId)
 diff --git a/driver/kmd/mmio.c b/driver/kmd/mmio.c
-index daab0c6c..b441e95e 100644
+index daab0c6c9..b441e95ea 100644
 --- a/driver/kmd/mmio.c
 +++ b/driver/kmd/mmio.c
 @@ -148,6 +148,10 @@ NTSTATUS MmioStart(_Inout_ BC250_DEVICE* Device)
@@ -343,7 +343,7 @@ index daab0c6c..b441e95e 100644
  
 diff --git a/driver/kmd/ps5_direct_load.c b/driver/kmd/ps5_direct_load.c
 new file mode 100644
-index 00000000..d31511b8
+index 000000000..d31511b8a
 --- /dev/null
 +++ b/driver/kmd/ps5_direct_load.c
 @@ -0,0 +1,146 @@
@@ -494,7 +494,7 @@ index 00000000..d31511b8
 +}
 +#endif /* BC250_PS5 */
 diff --git a/driver/kmd/ps5_platform.c b/driver/kmd/ps5_platform.c
-index f3e7782a..c3f335c7 100644
+index f3e7782ab..c3f335c71 100644
 --- a/driver/kmd/ps5_platform.c
 +++ b/driver/kmd/ps5_platform.c
 @@ -555,6 +555,10 @@ static const BC250_DISPLAY_BRIDGE_OPS g_Bc250Ps5BridgeOps = {
@@ -516,7 +516,7 @@ index f3e7782a..c3f335c7 100644
  }
 diff --git a/driver/kmd/ps5_post.c b/driver/kmd/ps5_post.c
 new file mode 100644
-index 00000000..5e54b6d8
+index 000000000..5e54b6d80
 --- /dev/null
 +++ b/driver/kmd/ps5_post.c
 @@ -0,0 +1,242 @@
@@ -764,7 +764,7 @@ index 00000000..5e54b6d8
 +#endif
 diff --git a/driver/kmd/ps5lab/gc10-regs.h b/driver/kmd/ps5lab/gc10-regs.h
 new file mode 100644
-index 00000000..47cfbcbc
+index 000000000..47cfbcbc2
 --- /dev/null
 +++ b/driver/kmd/ps5lab/gc10-regs.h
 @@ -0,0 +1,506 @@
@@ -1276,7 +1276,7 @@ index 00000000..47cfbcbc
 +#endif
 diff --git a/driver/kmd/ps5lab/gfx-cp-ucode.c b/driver/kmd/ps5lab/gfx-cp-ucode.c
 new file mode 100644
-index 00000000..a66f4814
+index 000000000..a66f48148
 --- /dev/null
 +++ b/driver/kmd/ps5lab/gfx-cp-ucode.c
 @@ -0,0 +1,98 @@
@@ -1380,7 +1380,7 @@ index 00000000..a66f4814
 +}
 diff --git a/driver/kmd/ps5lab/gfx-cp-ucode.h b/driver/kmd/ps5lab/gfx-cp-ucode.h
 new file mode 100644
-index 00000000..7c485b0d
+index 000000000..7c485b0d3
 --- /dev/null
 +++ b/driver/kmd/ps5lab/gfx-cp-ucode.h
 @@ -0,0 +1,20 @@
@@ -1406,7 +1406,7 @@ index 00000000..7c485b0d
 +#endif
 diff --git a/driver/kmd/ps5lab/gfx10-ucode.c b/driver/kmd/ps5lab/gfx10-ucode.c
 new file mode 100644
-index 00000000..673f7243
+index 000000000..673f7243d
 --- /dev/null
 +++ b/driver/kmd/ps5lab/gfx10-ucode.c
 @@ -0,0 +1,81 @@
@@ -1493,7 +1493,7 @@ index 00000000..673f7243
 +}
 diff --git a/driver/kmd/ps5lab/gfx10-ucode.h b/driver/kmd/ps5lab/gfx10-ucode.h
 new file mode 100644
-index 00000000..130a10a7
+index 000000000..130a10a71
 --- /dev/null
 +++ b/driver/kmd/ps5lab/gfx10-ucode.h
 @@ -0,0 +1,39 @@
@@ -1538,7 +1538,7 @@ index 00000000..130a10a7
 +#endif
 diff --git a/driver/kmd/ps5lab/gfxhub-gart.h b/driver/kmd/ps5lab/gfxhub-gart.h
 new file mode 100644
-index 00000000..35496f7d
+index 000000000..35496f7d2
 --- /dev/null
 +++ b/driver/kmd/ps5lab/gfxhub-gart.h
 @@ -0,0 +1,7 @@
@@ -1551,7 +1551,7 @@ index 00000000..35496f7d
 +#endif
 diff --git a/driver/kmd/ps5lab/ps5lab-glue.c b/driver/kmd/ps5lab/ps5lab-glue.c
 new file mode 100644
-index 00000000..74bc35a8
+index 000000000..74bc35a81
 --- /dev/null
 +++ b/driver/kmd/ps5lab/ps5lab-glue.c
 @@ -0,0 +1,3 @@
@@ -1559,7 +1559,7 @@ index 00000000..74bc35a8
 +#include "gfxhub-gart.h"
 +uint32_t ps5_gc_reg(uint32_t offset, unsigned base_idx) { return (base_idx ? PS5_GC_SEG1 : PS5_GC_SEG0) + offset; }
 diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
-index cc15f05f..eb981681 100644
+index cc15f05f1..eb981681b 100644
 --- a/driver/kmd/psp.c
 +++ b/driver/kmd/psp.c
 @@ -65,6 +65,9 @@ typedef struct _BC250_PSP {
@@ -1898,10 +1898,10 @@ index cc15f05f..eb981681 100644
      ExFreePoolWithTag(psp, BC250_PSP_TAG);
      PspSessionRelease(Device);
 diff --git a/driver/kmd/smu.c b/driver/kmd/smu.c
-index 05a84863..67a969d6 100644
+index 6e0b15707..d48bee661 100644
 --- a/driver/kmd/smu.c
 +++ b/driver/kmd/smu.c
-@@ -336,8 +336,16 @@ NTSTATUS SmuReadFirmwareVersion(BC250_SMU_OWNER* owner,ULONG* version)
+@@ -340,9 +340,17 @@ NTSTATUS SmuReadFirmwareVersion(BC250_SMU_OWNER* owner,ULONG* version)
  }
  NTSTATUS SmuPrepareClock(BC250_SMU_OWNER* owner,struct bc250_clock_report* report)
  {
@@ -1913,13 +1913,14 @@ index 05a84863..67a969d6 100644
 +    return STATUS_SUCCESS;
 +#else
      struct bc250_clock_io io={owner,OwnerBegin,OwnerEnd,Temperature,Message,ClockDelay};
+     InterlockedExchange(&owner->PassiveClock,0);
      return ResultStatus(bc250_clock_prepare(&io,BC250_CLOCK_FLOOR_MHZ,BC250_CLOCK_FLOOR_MV,report));
 +#endif
  }
- NTSTATUS SmuSetPoint(BC250_SMU_OWNER* owner,ULONG mhz,ULONG mv,struct bc250_clock_report* report)
+ NTSTATUS SmuObserveClock(BC250_SMU_OWNER* owner,struct bc250_clock_report* report)
  {
 diff --git a/driver/kmd/state_kernel.c b/driver/kmd/state_kernel.c
-index a1270b52..890d6a94 100644
+index a1270b52c..890d6a945 100644
 --- a/driver/kmd/state_kernel.c
 +++ b/driver/kmd/state_kernel.c
 @@ -333,6 +333,49 @@ static NTSTATUS RefreshCandidate(void)
@@ -2011,7 +2012,7 @@ index a1270b52..890d6a94 100644
      if(!NT_SUCCESS(status))return status;
      status=Native(AmdgpuTransferCheck(captured,bytes,&h),0);if(!NT_SUCCESS(status))goto done;
 diff --git a/driver/kmd/vram.c b/driver/kmd/vram.c
-index 5c46c8c3..c8bb1db9 100644
+index 5c46c8c30..c8bb1db96 100644
 --- a/driver/kmd/vram.c
 +++ b/driver/kmd/vram.c
 @@ -105,6 +105,25 @@ NTSTATUS VramStart(_Inout_ BC250_DEVICE* Device)
@@ -2041,7 +2042,7 @@ index 5c46c8c3..c8bb1db9 100644
      base &= 0x00FFFFFF;
      top &= 0x00FFFFFF;
 diff --git a/driver/shim/bc250_cu_mode.c b/driver/shim/bc250_cu_mode.c
-index 3bbd69e6..7a7b9348 100644
+index 3bbd69e6e..7a7b9348d 100644
 --- a/driver/shim/bc250_cu_mode.c
 +++ b/driver/shim/bc250_cu_mode.c
 @@ -147,10 +147,11 @@ unsigned int bc250_cu_targets_ex(unsigned int mode, unsigned int disable_sa, uns
@@ -2079,7 +2080,7 @@ index 3bbd69e6..7a7b9348 100644
  		if (by_cc != by_spi)
  			hw->consistent = 0;
 diff --git a/driver/shim/bc250_gfx.c b/driver/shim/bc250_gfx.c
-index e1e651d1..ab23127c 100644
+index e1e651d17..ab23127c1 100644
 --- a/driver/shim/bc250_gfx.c
 +++ b/driver/shim/bc250_gfx.c
 @@ -139,17 +139,47 @@ static const struct soc15_reg_golden golden_settings_gc_10_0_cyan_skillfish[] =
@@ -2269,7 +2270,7 @@ index e1e651d1..ab23127c 100644
   * Stage 3: constants
   * ------------------------------------------------------------------------------------------- */
 diff --git a/driver/shim/include/amdgpu.h b/driver/shim/include/amdgpu.h
-index 350bcedf..6618361e 100644
+index 350bcedf3..6618361e4 100644
 --- a/driver/shim/include/amdgpu.h
 +++ b/driver/shim/include/amdgpu.h
 @@ -846,6 +846,7 @@ struct amdgpu_device {
@@ -2280,6 +2281,3 @@ index 350bcedf..6618361e 100644
  
  	void			*backend;          /* the backend's own state, see bc250_shim.h */
  };
--- 
-2.47.3
-

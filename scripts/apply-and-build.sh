@@ -36,13 +36,13 @@ C11="dcn_cnvc_color.c dcn_coeff.c dcn_geometry.c dcn_mpc.c dcn_overlay.c dcn_sur
 S="$R/driver/shim"
 SHIMSRC="$S/shim.c $S/bc250_gmc.c $S/bc250_gart.c $S/bc250_pte.c $S/bc250_psp.c $S/bc250_uma.c $S/bc250_ddc.c $S/bc250_dual_mode.c
  $S/bc250_hdmi_audio.c $S/bc250_atom_image.c $S/bc250_atom_preflight.c $S/bc250_atom.c $S/bc250_atom_firmware.c $S/bc250_hdmi_link.c
- $S/bc250_hpd.c $S/bc250_dp_train.c $S/bc250_dp_phy.c $S/bc250_sink.c $S/bc250_optc.c $S/bc250_link_atom.c $S/bc250_dp_stream.c
+ $S/bc250_hpd.c $S/bc250_dp_train.c $S/bc250_dp_pcon.c $S/bc250_dp_dsc.c $S/bc250_dsc_pps.c $S/bc250_dp_cec.c $S/bc250_dp_phy.c $S/bc250_sink.c $S/bc250_optc.c $S/bc250_link_atom.c $S/bc250_dp_stream.c $S/bc250_hdr_packet.c $S/bc250_vrr_packet.c
  $S/bc250_scaler_buffer.c $S/bc250_scaler_geometry.c $S/bc250_scaler_filter.c $S/bc250_scaler_plan.c $S/bc250_link_regs.c
  $S/bc250_dml201.c $S/bc250_dcn201_pipe.c"
 
 GFXSRC=""
 for f in bc250_ring bc250_gfx bc250_wave bc250_sdma bc250_sdma_copy bc250_sdma_paging bc250_sdma_virtual_ptes bc250_nbio \
-  bc250_irq bc250_ih bc250_dispatch bc250_clock bc250_smu bc250_cu_mode bc250_dpm bc250_hwmon bc250_fan bc250_cpu bc250_smu_metrics bc250_oc; do
+  bc250_irq bc250_ih bc250_dispatch bc250_clock bc250_smu bc250_cu_mode bc250_dpm bc250_dpm_ss bc250_hwmon bc250_fan bc250_cpu bc250_smu_metrics bc250_oc; do
   GFXSRC="$GFXSRC $S/$f.c"
 done
 

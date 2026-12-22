@@ -1,7 +1,7 @@
-From c2a26a6b528a31659835238c6952744640c668d1 Mon Sep 17 00:00:00 2001
+From f9e20ab04c68bad9b23bb456feb832b3154e10f7 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
-Date: Thu, 17 Dec 2026 00:04:16 +0100
-Subject: [PATCH] radv/wddm2: separate VRAM heaps, OS budget reporting, and
+Date: Wed, 16 Dec 2026 23:11:30 +0100
+Subject: [PATCH 1/3] radv/wddm2: separate VRAM heaps, OS budget reporting, and
  carveout cap
 
 ---
@@ -10,16 +10,16 @@ Subject: [PATCH] radv/wddm2: separate VRAM heaps, OS budget reporting, and
  src/amd/vulkan/radv_device_memory.h           |  1 +
  src/amd/vulkan/radv_physical_device.c         | 79 +++++++++++++------
  src/amd/vulkan/radv_physical_device.h         | 14 ++++
- .../vulkan/winsys/wddm2/radv_wddm2_winsys.c   | 59 ++++++++++++++
- .../winsys/wddm2/radv_wddm2_winsys_public.h   |  9 +++
+ .../vulkan/winsys/wddm2/radv_wddm2_winsys.c   | 16 ++++
+ .../winsys/wddm2/radv_wddm2_winsys_public.h   |  3 +
  src/util/u_driconf_file.c                     |  1 +
- 8 files changed, 173 insertions(+), 25 deletions(-)
+ 8 files changed, 124 insertions(+), 25 deletions(-)
 
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index 73f6ecf0..67f598d1 100644
+index 33221768ffb..c267cb1ebf5 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
-@@ -1665,7 +1665,11 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
+@@ -2030,7 +2030,11 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
     VkResult result;
     struct radv_device *device;
  
@@ -31,7 +31,7 @@ index 73f6ecf0..67f598d1 100644
  
     vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
        switch (sType) {
-@@ -1673,6 +1677,8 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
+@@ -2038,6 +2042,8 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
           const VkDeviceMemoryOverallocationCreateInfoAMD *overallocation = ext;
           if (overallocation->overallocationBehavior == VK_MEMORY_OVERALLOCATION_BEHAVIOR_DISALLOWED_AMD)
              overallocation_disallowed = true;
@@ -41,10 +41,10 @@ index 73f6ecf0..67f598d1 100644
        }
        default:
 diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
-index cdc2d2b8..9e399898 100644
+index 9848a159091..4a7d19e5e19 100644
 --- a/src/amd/vulkan/radv_device_memory.c
 +++ b/src/amd/vulkan/radv_device_memory.c
-@@ -18,6 +18,9 @@
+@@ -20,6 +20,9 @@
  
  #include "vk_debug_utils.h"
  #include "vk_log.h"
@@ -54,7 +54,7 @@ index cdc2d2b8..9e399898 100644
  
  void
  radv_free_memory(struct radv_device *device, const VkAllocationCallbacks *pAllocator, struct radv_device_memory *mem)
-@@ -28,7 +31,7 @@ radv_free_memory(struct radv_device *device, const VkAllocationCallbacks *pAlloc
+@@ -30,7 +33,7 @@ radv_free_memory(struct radv_device *device, const VkAllocationCallbacks *pAlloc
     if (mem->bo) {
        radv_va_validation_update_page(device, radv_buffer_get_va(mem->bo), mem->alloc_size, false);
  
@@ -63,7 +63,7 @@ index cdc2d2b8..9e399898 100644
           mtx_lock(&device->overallocation_mutex);
           device->allocated_memory_size[mem->heap_index] -= mem->alloc_size;
           mtx_unlock(&device->overallocation_mutex);
-@@ -220,9 +223,27 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
+@@ -278,9 +281,27 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
           flags |= RADEON_FLAG_GFX12_ALLOW_DCC;
        }
  
@@ -92,7 +92,7 @@ index cdc2d2b8..9e399898 100644
           mtx_lock(&device->overallocation_mutex);
           if (device->allocated_memory_size[heap_index] + alloc_size > total_size) {
              mtx_unlock(&device->overallocation_mutex);
-@@ -230,6 +251,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
+@@ -288,6 +309,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
              goto fail;
           }
           device->allocated_memory_size[heap_index] += alloc_size;
@@ -100,7 +100,7 @@ index cdc2d2b8..9e399898 100644
           mtx_unlock(&device->overallocation_mutex);
        }
  
-@@ -237,9 +259,10 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
+@@ -295,9 +317,10 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
                                          priority, replay_address, is_internal, mem->image, &mem->bo);
  
        if (result != VK_SUCCESS) {
@@ -113,7 +113,7 @@ index cdc2d2b8..9e399898 100644
           }
           goto fail;
 diff --git a/src/amd/vulkan/radv_device_memory.h b/src/amd/vulkan/radv_device_memory.h
-index d1ff127f..66367bfa 100644
+index d1ff127f596..66367bfa228 100644
 --- a/src/amd/vulkan/radv_device_memory.h
 +++ b/src/amd/vulkan/radv_device_memory.h
 @@ -26,6 +26,7 @@ struct radv_device_memory {
@@ -125,10 +125,10 @@ index d1ff127f..66367bfa 100644
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(radv_device_memory, vk.base, VkDeviceMemory, VK_OBJECT_TYPE_DEVICE_MEMORY)
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 0ec40382..44a0fe57 100644
+index 94808be5feb..7cac48ef1a1 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -487,6 +487,10 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+@@ -576,6 +576,10 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
           /* Some applications seem better when the driver exposes only one heap of VRAM on APUs. */
           visible_vram_size = total_size;
           gtt_size = 0;
@@ -139,7 +139,7 @@ index 0ec40382..44a0fe57 100644
        } else {
           /* On APUs, the carveout is usually too small for games that request a minimum VRAM size
            * greater than it. To workaround this, we compute the total available memory size (GTT +
-@@ -555,7 +559,14 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+@@ -644,7 +648,14 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
  
     if (gart_index >= 0) {
        pdev->memory_domains[type_count] = RADEON_DOMAIN_GTT;
@@ -154,7 +154,7 @@ index 0ec40382..44a0fe57 100644
        pdev->memory_properties.memoryTypes[type_count++] = (VkMemoryType){
           .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
           .heapIndex = gart_index,
-@@ -1857,7 +1868,11 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+@@ -1973,7 +1984,11 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
     size_t max_descriptor_set_size = radv_max_descriptor_set_size();
  
     VkPhysicalDeviceType device_type;
@@ -167,7 +167,7 @@ index 0ec40382..44a0fe57 100644
        device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     } else {
        device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-@@ -2687,7 +2702,8 @@ radv_init_dri_options(struct radv_physical_device *pdev)
+@@ -2850,7 +2865,8 @@ radv_init_dri_options(struct radv_physical_device *pdev)
     const struct radv_drirc_defaults defaults = {
        /* Explicit drirc wins; environment options follow the lab/release policy. */
  #ifdef _WIN32
@@ -177,7 +177,7 @@ index 0ec40382..44a0fe57 100644
  #else
        .enable_unified_heap_on_apu = false,
  #endif
-@@ -3480,30 +3496,49 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
+@@ -3748,30 +3764,49 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
           uint64_t vram_vis_internal_usage = heap_info.allocated_vram_vis + heap_info.allocated_vram;
           uint64_t gtt_internal_usage = heap_info.allocated_gtt;
  
@@ -206,7 +206,7 @@ index 0ec40382..44a0fe57 100644
 +#endif
 +         {
 +            /* Compute the total heap size, internal and system usage. */
-+            uint64_t total_heap_size = vram_vis_heap_size + gtt_heap_size;
++            uint64_t total_heap_size = radv_os_budget_cap(pdev, vram_vis_heap_size + gtt_heap_size);
 +            uint64_t total_internal_usage = vram_vis_internal_usage + gtt_internal_usage;
 +            uint64_t total_system_usage = heap_info.vram_vis_usage + heap_info.gtt_usage;
  
@@ -244,15 +244,15 @@ index 0ec40382..44a0fe57 100644
 +            memoryBudget->heapBudget[gtt_heap_idx] = gtt_free_space + gtt_internal_usage;
 +            memoryBudget->heapUsage[gtt_heap_idx] = gtt_internal_usage;
 +         }
-       }
-    } else {
-       if (pdev->info.all_vram_visible && pdev->drirc.debug.hide_rebar_on_dgpu) {
+ #endif
+ 
+          /* RADV_BC250_TRACE_MEM=1: budget snapshot at most every 2 s (see radv_device_memory.c). */
 diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
-index 54f48fec..441c5691 100644
+index 08bce1fb348..de491e62bd1 100644
 --- a/src/amd/vulkan/radv_physical_device.h
 +++ b/src/amd/vulkan/radv_physical_device.h
-@@ -346,4 +346,18 @@ radv_get_combined_image_sampler_offset(const struct radv_physical_device *pdev)
-    return radv_get_combined_image_sampler_desc_size(pdev) - RADV_SAMPLER_DESC_SIZE;
+@@ -416,4 +416,18 @@ radv_use_shader_query_buf(const struct radv_physical_device *pdev)
+    return pdev->info.gfx_level >= GFX11 || (pdev->info.gfx_level >= GFX10 && !pdev->ws->supports_gds);
  }
  
 +#ifdef _WIN32
@@ -271,56 +271,13 @@ index 54f48fec..441c5691 100644
 +
  #endif /* RADV_PHYSICAL_DEVICE_H */
 diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-index 98791181..65c58d3b 100644
+index 8d41ce7c48d..f876182a4be 100644
 --- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
 +++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
-@@ -684,6 +684,65 @@ radv_wddm2_query_allocated(struct radeon_winsys *base, uint64_t *vram,
-    simple_mtx_unlock(&winsys_creation_mutex);
+@@ -765,6 +765,22 @@ radv_wddm2_query_local(struct radeon_winsys *base, uint64_t *budget, uint64_t *u
+    return true;
  }
  
-+/* BD-096: the video memory budget the OS gives this process, local plus non-local segment groups
-+ * (D3DKMT_QUERYVIDEOMEMORYINFO.Budget, d3dkmthk.h). With the default memory overflow policy an allocation
-+ * fails only above the maximum budget, and the current budget is the share the OS asks the process to keep
-+ * to; VK_EXT_memory_budget reports it so that an application can size itself to it. False when either
-+ * query fails; the caller then keeps the heap-size arithmetic. */
-+bool
-+radv_wddm2_query_budget(struct radeon_winsys *base, uint64_t *budget)
-+{
-+   struct radv_wddm2_winsys *ws = radv_wddm2_winsys(base);
-+   static const D3DKMT_MEMORY_SEGMENT_GROUP groups[2] = {
-+      D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-+   };
-+   *budget = 0;
-+   for (unsigned i = 0; i < 2; i++) {
-+      D3DKMT_QUERYVIDEOMEMORYINFO mem_info = {
-+         .hAdapter = ws->adapter_h,
-+         .MemorySegmentGroup = groups[i],
-+      };
-+      if (!NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&mem_info))))
-+         return false;
-+      *budget += mem_info.Budget;
-+   }
-+   return *budget != 0;
-+}
-+
-+/* BD-226: the budget and the current usage of this process in the local segment group, for the placement of
-+ * the command buffers (radv_wddm2_cs_domain). False when the query fails. */
-+bool
-+radv_wddm2_query_local(struct radeon_winsys *base, uint64_t *budget, uint64_t *usage)
-+{
-+   struct radv_wddm2_winsys *ws = radv_wddm2_winsys(base);
-+   D3DKMT_QUERYVIDEOMEMORYINFO mem_info = {
-+      .hAdapter = ws->adapter_h,
-+      .MemorySegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,
-+   };
-+   *budget = *usage = 0;
-+   if (!NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&mem_info))))
-+      return false;
-+   *budget = mem_info.Budget;
-+   *usage = mem_info.CurrentUsage;
-+   return true;
-+}
-+
 +bool
 +radv_wddm2_query_non_local(struct radeon_winsys *base, uint64_t *budget, uint64_t *usage)
 +{
@@ -341,25 +298,19 @@ index 98791181..65c58d3b 100644
  radv_wddm2_winsys_destroy(struct radeon_winsys *_ws)
  {
 diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h
-index 96795908..d37d5121 100644
+index c6bb2def0d4..116d4698f3a 100644
 --- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h
 +++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys_public.h
-@@ -41,4 +41,13 @@ VkResult radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
- void radv_wddm2_query_allocated(struct radeon_winsys *ws, uint64_t *vram,
-                                 uint64_t *vram_vis, uint64_t *gtt);
+@@ -58,4 +58,7 @@ void radv_wddm2_query_memory_info(struct radeon_winsys *ws,
+ /* BD-226: the process's local budget and current local usage (QueryVideoMemoryInfo, LOCAL group). */
+ bool radv_wddm2_query_local(struct radeon_winsys *ws, uint64_t *budget, uint64_t *usage);
  
-+/* BD-096: the process's video memory budget, local plus non-local (QueryVideoMemoryInfo). */
-+bool radv_wddm2_query_budget(struct radeon_winsys *ws, uint64_t *budget);
-+
-+/* BD-226: the process's local budget and current local usage (QueryVideoMemoryInfo, LOCAL group). */
-+bool radv_wddm2_query_local(struct radeon_winsys *ws, uint64_t *budget, uint64_t *usage);
-+
 +/* Process's non-local (GTT / shared) budget and current usage (QueryVideoMemoryInfo, NON_LOCAL group). */
 +bool radv_wddm2_query_non_local(struct radeon_winsys *ws, uint64_t *budget, uint64_t *usage);
 +
  #endif /* RADV_WDDM2_WINSYS_PUBLIC_H */
 diff --git a/src/util/u_driconf_file.c b/src/util/u_driconf_file.c
-index 74bbaa60..3f44f287 100644
+index 74bbaa60d43..3f44f287e90 100644
 --- a/src/util/u_driconf_file.c
 +++ b/src/util/u_driconf_file.c
 @@ -12,6 +12,7 @@
@@ -370,6 +321,3 @@ index 74bbaa60..3f44f287 100644
  #include <windows.h>
  #include <aclapi.h>
  #include <sddl.h>
--- 
-2.47.3
-

@@ -1,4 +1,4 @@
-From 26a7404f93615833771d00aa54ade77716f63804 Mon Sep 17 00:00:00 2001
+From 4560c7f40294d72e38550e5c4b0825177587d751 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sun, 13 Dec 2026 06:04:51 +0100
 Subject: [PATCH 06/21] ps5: allow Viola GC 10.0 golden registers in
@@ -10,7 +10,7 @@ Subject: [PATCH 06/21] ps5: allow Viola GC 10.0 golden registers in
  2 files changed, 21 insertions(+), 2 deletions(-)
 
 diff --git a/driver/kmd/gen_regs.py b/driver/kmd/gen_regs.py
-index 6c3d78ba..345c7a74 100644
+index 63b7c8093..8e1667582 100644
 --- a/driver/kmd/gen_regs.py
 +++ b/driver/kmd/gen_regs.py
 @@ -146,7 +146,17 @@ SEQUENCES = [
@@ -33,10 +33,10 @@ index 6c3d78ba..345c7a74 100644
      # M6: navi10_ih_irq_init() on unit A, 0.252832 to 0.252845 s: the IH ring's registers, the dummy read address and
      # the bus master bit of the interrupt controller, the IH doorbell range. 19 accesses, nothing else in the window.
 diff --git a/driver/kmd/regs.generated.h b/driver/kmd/regs.generated.h
-index 9d45a9c4..f44f9470 100644
+index f5fd5dd31..17b741e52 100644
 --- a/driver/kmd/regs.generated.h
 +++ b/driver/kmd/regs.generated.h
-@@ -1878,7 +1878,7 @@ static const unsigned long g_MmioPspAllow[BC250_MMIO_PSP_ALLOW_COUNT] = {
+@@ -1907,7 +1907,7 @@ static const unsigned long g_MmioPspAllow[BC250_MMIO_PSP_ALLOW_COUNT] = {
  
  // E11: what amdgpu wrote on unit A in this step (E03 trace, 0.0375 to 0.0385 s, 0.2495 to 0.2528 s, 0.5496 to 0.551 s, 1.56 to 1.562 s, names matching
  // ^(GC\.(?!GCVM_|GCMC_)|GC\.GCVM_INVALIDATE_ENG17_(REQ|ACK)$|GC\.GCMC_VM_CACHEABLE_DRAM_ADDRESS_END$|MMHUB\.MMVM_INVALIDATE_ENG17_(REQ|ACK|SEM)$|NBIO\.(RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN|BIF_SDMA[01]_DOORBELL_RANGE|BIF_BX_DEV0_EPF0_VF0_DOORBELL_SELFRING_GPA_APER_(BASE_LOW|BASE_HIGH|CNTL))$)), plus the registers it only polled. For the kernel command alone.
@@ -45,7 +45,7 @@ index 9d45a9c4..f44f9470 100644
  static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
      0x03780ul,   // NBIO.RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN
      0x0384Cul,   // NBIO.BIF_BX_DEV0_EPF0_VF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH
-@@ -1972,11 +1972,17 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+@@ -2001,11 +2001,17 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
      0x08680ul,   // GC.CP_STAT
      0x086D8ul,   // GC.CP_ME_CNTL
      0x088C8ul,   // GC.VGT_ESGS_RING_SIZE
@@ -63,7 +63,7 @@ index 9d45a9c4..f44f9470 100644
      0x08C28ul,   // GC.SH_MEM_BASES
      0x08C30ul,   // GC.SQ_ARB_CONFIG
      0x08C34ul,   // GC.SH_MEM_CONFIG
-@@ -1990,6 +1996,8 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+@@ -2019,6 +2025,8 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
      0x0983Cul,   // GC.DB_DEBUG4
      0x09868ul,   // GC.DB_LAST_OF_BURST_CONFIG
      0x0986Cul,   // GC.DB_RING_CONTROL
@@ -72,7 +72,7 @@ index 9d45a9c4..f44f9470 100644
      0x098F4ul,   // GC.CC_RB_BACKEND_DISABLE
      0x098F8ul,   // GC.GB_ADDR_CONFIG
      0x09A08ul,   // GC.CB_HW_CONTROL_4
-@@ -2156,6 +2164,7 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
+@@ -2185,6 +2193,7 @@ static const unsigned long g_MmioGfxAllow[BC250_MMIO_GFX_ALLOW_COUNT] = {
      0x30800ul,   // GC.GRBM_GFX_INDEX
      0x30900ul,   // GC.VGT_ESGS_RING_SIZE_UMD
      0x30A04ul,   // GC.PA_SC_LINE_STIPPLE_STATE
@@ -80,6 +80,3 @@ index 9d45a9c4..f44f9470 100644
      0x33410ul,   // GC.GL1_DRAM_BURST_CTRL
      0x33440ul,   // GC.GL1_PIPE_STEER
      0x33610ul,   // GC.CH_DRAM_BURST_CTRL
--- 
-2.47.3
-
