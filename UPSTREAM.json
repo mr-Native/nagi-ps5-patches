@@ -2,7 +2,7 @@
   "repository": "https://github.com/D-Ogi/amdgpu-wddm",
   "tag": "v0.7.216.122-tester.39v10",
   "commit": "e5210d3a93f61b0c64e2f0c20817f640b3ab3b44",
-  "kmd_driver_version": "0.7.216.1323",
+  "kmd_driver_version": "0.7.216.1324",
   "umd_package_version": "40.7.216.122",
   "catalog_id": "10a842d7bc8cc70f80a65bbb4583ea2dc60e72395444b997d1eae76e85688e3c",
   "compile_defines": [
@@ -63,5 +63,5 @@
       ]
     }
   },
-  "pswloader_release": "v1.4.1"
+  "pswloader_release": "v1.4.11"
 }

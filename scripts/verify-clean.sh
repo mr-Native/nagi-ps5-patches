@@ -101,7 +101,7 @@ if [ -n "$MESA_REPO" ] && [ -d "$MESA_REPO/.git" ]; then
     if git -C "$MESA_REPO" cat-file -e "$sha^{commit}" 2>/dev/null; then
       git -C "$MESA_REPO" worktree add --detach "$TMP/$name" "$sha" >/dev/null
       git -C "$TMP/$name" -c user.name="PSWloader Build" -c user.email="build@localhost" am \
-        "$HERE"/patches/umd/mesa-amdgpu-wddm/0003-*.patch
+        "$HERE"/patches/umd/mesa-amdgpu-wddm/000[34]-*.patch
       echo "OK: mesa-amdgpu-wddm ($name) Zink patch applied cleanly on $sha."
     fi
   done

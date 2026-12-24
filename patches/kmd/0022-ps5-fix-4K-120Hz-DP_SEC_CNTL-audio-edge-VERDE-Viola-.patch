@@ -1,0 +1,158 @@
+From 1df8463ef13e8713871ebf0035fdf2f9c030b2a0 Mon Sep 17 00:00:00 2001
+From: PSWloader Build <build@localhost>
+Date: Thu, 24 Dec 2026 14:26:01 +0100
+Subject: [PATCH] ps5: fix 4K/120Hz DP_SEC_CNTL audio edge, VERDE/Viola audio,
+ and cold-boot DPG unblank (#145, #150)
+
+---
+ driver/kmd/bc250kmd.h    |  1 +
+ driver/kmd/dpaudio_seq.c | 11 +++++++++++
+ driver/kmd/ps5_hpmode.c  | 23 +++++++++++++++++++----
+ driver/kmd/wddm.c        | 10 ++++++++--
+ 4 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 131d7e623..52126989d 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -840,6 +840,7 @@ NTSTATUS Ps5PwrIoctl(ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen)
+ NTSTATUS Ps5HpModeChange(BC250_DEVICE* Device, ULONG ModeId, ULONG ClockKhz, USHORT H, USHORT V);
+ void Ps5HpAfterFlip(BC250_DEVICE* Device);
+ BOOLEAN Ps5HpBlackPending(void);
++void Ps5HpCheckBlackTimeout(BC250_DEVICE* Device);
+ #define PS5_REAL_MODE_MAX 40
+ #define BC250_PS5_REPLAY_SURFACE 0x46C000000ull
+ #define BC250_PS5_SCANOUT_LIMIT  0x46E000000ull
+diff --git a/driver/kmd/dpaudio_seq.c b/driver/kmd/dpaudio_seq.c
+index c60786062..5219eaecf 100644
+--- a/driver/kmd/dpaudio_seq.c
++++ b/driver/kmd/dpaudio_seq.c
+@@ -272,6 +272,10 @@ unsigned long Bc250DpAudioDecide(const BC250_DPAUDIO_OBSERVATION* Obs, BC250_DPA
+     // 5 988 740 = 24.045 MHz, 0.19 % fast, a pitch and drift error; with the counted clock it is 24.000 MHz.
+     // Module = count (100 kHz) x 100 = kHz, x 10 as get_azalia_clock_info_dp: 6000 -> 6 000 000.
+     refclk = Obs->Regs[BC250_DPAUDIO_OBS_REFCLK_COUNT];
++#if defined(BC250_PS5)
++    // PS5 Pro (Viola, 1002:13DA/13DC): CLK4_CLK2_CURRENT_CNT can be clock-gated and read 0 (Patch 0007).
++    if (refclk == 0ul) refclk = 6000ul;
++#endif
+     Plan->RefClock = refclk;
+     if (refclk < BC250_DPAUDIO_REFCLK_MIN || refclk > BC250_DPAUDIO_REFCLK_MAX)
+         return Plan->Reason = BC250_DPAUDIO_REASON_REFCLK;
+@@ -813,6 +817,13 @@ long Bc250DpAudioStreamEnableEx(BC250_AZ_IO* Io, unsigned long Stream, unsigned
+          DIG0_AFMT_INFOFRAME_CONTROL0__AFMT_AUDIO_INFO_UPDATE_MASK, 0, 0);
+     STEP(CLOCK_ACCURACY, r->Cs0, DIG0_AFMT_60958_0__AFMT_60958_CS_CLOCK_ACCURACY_MASK, 0,
+          DIG0_AFMT_60958_0__AFMT_60958_CS_CLOCK_ACCURACY_MASK, 0);
++    {
++        unsigned long secCur = 0;
++        // Modes > 340 MHz (4K@60, 1440p@120, 3440x1440@100) enable GSP0 + DP_SEC_STREAM_ENABLE in HpVsc()
++        // before DpAudioStart(); force a clean 0 -> 1 edge after ASP/ATP/AIP while keeping GSP0 intact.
++        if (Bc250AzRead(Io, r->SecCntl, &secCur) >= 0 && (secCur & SEC_STREAM) != 0ul)
++            STEP(SEC_STREAM_OFF, r->SecCntl, SEC_STREAM, 0, SEC_STREAM, &Result->SecCntl);
++    }
+     STEP(SEC_ASP_ON, r->SecCntl, SEC_ASP, SEC_ASP, SEC_ASP, &Result->SecCntl);
+     STEP(SEC_ATP_AIP_ON, r->SecCntl, SEC_ATP | SEC_AIP, SEC_ATP | SEC_AIP, SEC_ASP | SEC_ATP | SEC_AIP, &Result->SecCntl);
+     STEP(SEC_STREAM_ON, r->SecCntl, SEC_STREAM, SEC_STREAM, SEC_AUDIO, &Result->SecCntl);
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index 168ea318e..c0b2a789d 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -67,6 +67,7 @@ static volatile LONG g_GenLockInit;
+ static struct ps5_dcn201_generic_mode g_HpTarget, g_HpBack;   // private copies for a mode change and its way back
+ 
+ static volatile LONG g_Ps5HpBlack;          // 1: the black test pattern waits for the first flip at the new size
++static volatile LONG64 g_Ps5HpBlackSetTick;  // KeQueryInterruptTime() when g_Ps5HpBlack was armed
+ 
+ static const struct ps5_dcn201_mode_replay* Ps5HpReplay(ULONG Id)
+ {
+@@ -521,16 +522,18 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     GuardPs5Note(L"HotplugModeStep", step);
+     if (step == 0) {
+         HpSignal(&target.T, &signal);
++        g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
+         InterlockedExchange(&g_Ps5HpBlack, 1);
+         ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
+         DpAudioStart(Device);
+-        if (!HpVerde()) {
++        {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
+             GuardPs5Note(L"HotplugAudioRefreshSt", (ULONG)audSt);
+             GuardPs5Note(L"HotplugAudioRefreshRes", (ULONG)audRes);
+             if (audSt != STATUS_INVALID_DEVICE_REQUEST)
+-                GuardLog("ps5 hpmode: FLAVA3 audio refresh after DpAudioStart 0x%08X result %ld", (ULONG)audSt, audRes);
++                GuardLog("ps5 hpmode: %s audio refresh after DpAudioStart 0x%08X result %ld",
++                         HpVerde() ? "VERDE" : "FLAVA3", (ULONG)audSt, audRes);
+         }
+         if (!HpVerde() && ps5_hdmi_frl_selector(&target.T) != 0) {
+             uint32_t f_optc = 0, f_fmt = 0, f_clamp = 0, f_dp = 0, f_misc = 0;
+@@ -559,17 +562,19 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     if (back) GuardLog("ps5 hpmode: the way back to %s failed at step %lu (%ld) - the display may stay dark", current.Name, back, backDetail);
+     else GuardLog("ps5 hpmode: %s programmed again", current.Name);
+     GuardPs5Note(L"HotplugModeBackStep", back);
++    g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
+     InterlockedExchange(&g_Ps5HpBlack, 1);                       // the replay left the firmware surface: black until a flip
+     ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+     if (!back) {
+         DpAudioStart(Device);
+-        if (!HpVerde()) {
++        {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
+             GuardPs5Note(L"HotplugAudioRefreshSt", (ULONG)audSt);
+             GuardPs5Note(L"HotplugAudioRefreshRes", (ULONG)audRes);
+             if (audSt != STATUS_INVALID_DEVICE_REQUEST)
+-                GuardLog("ps5 hpmode: FLAVA3 rollback audio refresh 0x%08X result %ld", (ULONG)audSt, audRes);
++                GuardLog("ps5 hpmode: %s rollback audio refresh 0x%08X result %ld",
++                         HpVerde() ? "VERDE" : "FLAVA3", (ULONG)audSt, audRes);
+         }
+     }
+     if (!HpVerde() && ps5_hdmi_frl_selector(&target.T) != 0) GuardTrailFlush();
+@@ -604,6 +609,16 @@ void Ps5HpAfterFlip(_Inout_ BC250_DEVICE* Device)
+     WRITE_REGISTER_ULONG((PULONG)&Device->Mmio[0x13450u / 4u], READ_REGISTER_ULONG((PULONG)&Device->Mmio[0x13450u / 4u]) & ~1ul);
+ }
+ BOOLEAN Ps5HpBlackPending(void) { return InterlockedCompareExchange(&g_Ps5HpBlack, 0, 0) != 0; }
++// GitHub #150: cold-boot mode switch (e.g. UEFI 2560x1440 -> Windows 1920x1080) may not trigger a mirrored flip
++// immediately; clear DPG_CONTROL bit 0 after 1500 ms so the display never stays permanently black.
++void Ps5HpCheckBlackTimeout(_Inout_ BC250_DEVICE* Device)
++{
++    if (!Ps5HpBlackPending() || Device == NULL) return;
++    if ((LONG64)KeQueryInterruptTime() - g_Ps5HpBlackSetTick >= 15000000ll) {
++        Ps5HpAfterFlip(Device);
++        GuardLog("ps5 hpmode: safety unblank DPG after 1500 ms without mirrored flip");
++    }
++}
+ 
+ // 0.7.216.1235: the generic table for this EDID - every candidate (ps5_edid_candidates: bridge rules of PS5 Linux, sink TMDS,
+ // pipe limits) that is not a compiled mode and whose replay the DML builds; the slot of a generic mode that still runs is kept.
+diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
+index 9f53ebfb3..9e677913d 100644
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -7090,8 +7090,9 @@ static VOID Ps5HpMain(_In_ PVOID Context)
+                 NTSTATUS w;
+                 if ((misses++ % 60u) == 0u) GuardLog("ps5 hotplug: PswHotplug not there yet (ps5pwr 1.13+), retry every 5 s");
+                 if (Ps5ViolaReportPending()) Ps5ViolaReport(device);   /* 0.7.216.1233: ps5pwr may have come after the start */
+-                retry.QuadPart = -50000000ll;
++                retry.QuadPart = Ps5HpBlackPending() ? -5000000ll : -50000000ll;
+                 w = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, &retry, NULL);
++                Ps5HpCheckBlackTimeout(device);
+                 if (w == STATUS_WAIT_1) { Ps5HpOnRequest(device); GuardTrailFlush(); }
+                 else if (w != STATUS_TIMEOUT) break;
+                 continue;
+@@ -7101,7 +7102,12 @@ static VOID Ps5HpMain(_In_ PVOID Context)
+         }
+         {
+             PVOID objects[3] = { &g_Ps5Hp.Stop, ev, &g_Ps5Hp.ModeRequest };
+-            NTSTATUS w = KeWaitForMultipleObjects(3, objects, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
++            LARGE_INTEGER blackWait;
++            PLARGE_INTEGER timeout = NULL;
++            if (Ps5HpBlackPending()) { blackWait.QuadPart = -5000000ll; timeout = &blackWait; }
++            NTSTATUS w = KeWaitForMultipleObjects(3, objects, WaitAny, Executive, KernelMode, FALSE, timeout, NULL);
++            Ps5HpCheckBlackTimeout(device);
++            if (w == STATUS_TIMEOUT) continue;
+             if (w == STATUS_WAIT_2) { Ps5HpOnRequest(device); GuardTrailFlush(); continue; }
+             if (w != STATUS_WAIT_1) break;          /* stop (or a failed wait): leave */
+         }
+-- 
+2.47.3
+
