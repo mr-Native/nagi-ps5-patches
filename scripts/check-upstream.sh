@@ -77,9 +77,9 @@ if [ -n "$PSW_RELEASE" ]; then
     echo "NAGI RELEASE-LINK GATE FAILED: UPSTREAM.json pswloader_release='$JSON_REL' != '$PSW_RELEASE'!" >&2
     exit 1
   fi
-  HEAD_MSG="$(git -C "$HERE" log -1 --format=%B HEAD)"
-  if ! printf '%s\n' "$HEAD_MSG" | grep -Fq "$PSW_RELEASE"; then
-    echo "NAGI RELEASE-LINK GATE FAILED: HEAD commit ($HEAD_SHA) message in $HERE does not reference '$PSW_RELEASE'!" >&2
+  HEAD_MSG="$(git -C "$HERE" log -1 --format=%B HEAD | sed '/^[[:space:]]*$/d')"
+  if [ "$HEAD_MSG" != "PSWloader ${PSW_RELEASE}" ]; then
+    echo "NAGI RELEASE-LINK GATE FAILED: HEAD commit ($HEAD_SHA) message in $HERE must be exactly 'PSWloader ${PSW_RELEASE}' (got: '$HEAD_MSG')!" >&2
     exit 1
   fi
   TAG_NAME="pswloader-${PSW_RELEASE}"
