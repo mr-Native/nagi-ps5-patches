@@ -1,0 +1,80 @@
+diff --git a/driver/kmd/ps5_usbc_dp.c b/driver/kmd/ps5_usbc_dp.c
+index d578a63..f052fd6 100644
+--- a/driver/kmd/ps5_usbc_dp.c
++++ b/driver/kmd/ps5_usbc_dp.c
+@@ -519,6 +519,7 @@ typedef struct _PS5_USBC_CTX {
+     volatile LONG Active;
+     volatile LONG NativeHpd;
+     volatile LONG AuxConnected;
++    volatile LONG LtFailed;
+     volatile LONG Generation;
+     volatile LONG LastError;
+     ULONG AuxFailures;
+@@ -825,6 +826,7 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+ 
+     if (!Device->Started || !Device->Mmio || Ctx->Stopping) return;
+ 
++    LONG prevNativeHpd = InterlockedCompareExchange(&Ctx->NativeHpd, 0, 0);
+     UsbcQueryPs5Pwr(Ctx);
+     UsbcMakeDispIo(Device, &io, 200000ul);
+     (void)Bc250HpdSenseIdx(&io, 1u, &nativeHpd);
+@@ -940,9 +942,26 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+     }
+ 
+     if (nowConn != wasConn) {
++        if (nowConn && !nativeHpd && !Ctx->Stopping) {
++            /* Cold-boot / attach grace: when PDCON reports DP Alt-Mode (alt=2) slightly
++             * before DCN HPD rises, wait up to 1.5 s so Windows commits on an HPD-ready sink
++             * instead of racing DP LT with ignoreHpd=1 and hitting transient EQ failures. */
++            ULONG hpdWait;
++            for (hpdWait = 0ul; hpdWait < 15ul && !Ctx->Stopping; hpdWait++) {
++                int h = 0;
++                UsbcSleepMs(100ul);
++                if (Bc250HpdSenseIdx(&io, 1u, &h) >= 0 && h != 0) {
++                    nativeHpd = h;
++                    InterlockedExchange(&Ctx->NativeHpd, 1);
++                    InterlockedExchange(&Ctx->AuxConnected, 0);
++                    break;
++                }
++            }
++        }
+         if (!nowConn) {
+             Ps5UsbcDisableOutput(Device);
+             InterlockedExchange(&Ctx->AuxConnected, 0);
++            InterlockedExchange(&Ctx->LtFailed, 0);
+             Ctx->LinkLossCount = 0ul;
+             KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+             Ctx->EdidLength = 0ul;
+@@ -966,6 +985,16 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+         if (forceWake && !Ctx->Stopping) {
+             KeSetEvent(&Ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
+         }
++    } else if (nowConn && nativeHpd && !prevNativeHpd &&
++               !Ps5UsbcIsActive(Device) && InterlockedExchange(&Ctx->LtFailed, 0) != 0) {
++        /* Previous DP LT failed while NativeHpd was 0; HPD just rose to 1 -> auto re-announce
++         * so Windows re-commits the mode cleanly with zero manual DisplaySwitch intervention. */
++        GuardLog("usbc: NativeHpd rose 0->1 after LT fail -> re-announcing monitor");
++        UsbcRecordFmt(Device, "hpd-rise-retrain hpd=%lu alt=%lu edid=%lu modes=%lu",
++                      (ULONG)nativeHpd, Ctx->PwrDpAlt, Ctx->EdidLength, Ctx->ModeCount);
++        UsbcReportHotplug(Device, FALSE);
++        UsbcSleepMs(250ul);
++        UsbcReportHotplug(Device, TRUE);
+     }
+ }
+ 
+@@ -1884,6 +1913,7 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+         status = STATUS_DEVICE_HARDWARE_ERROR;
+         KeReleaseMutex(&ctx->Lock, FALSE);
+         InterlockedExchange(&ctx->LastError, (LONG)status);
++        InterlockedExchange(&ctx->LtFailed, 1);
+         UsbcRecordFmt(Device, "LT-FAIL st=%lu ph=%lu r=%lu l=%lu",
+                       (ULONG)tres.Status, (ULONG)tres.Phase, (ULONG)tres.Rate, (ULONG)tres.Lanes);
+         Ps5UsbcDisableOutput(Device);
+@@ -1996,6 +2026,7 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+                  mpccCtl, mpccSt, readLine, inuseHi, inuseLo, odmGlob, otgBlank);
+     }
+     KeReleaseMutex(&ctx->Lock, FALSE);
++    InterlockedExchange(&ctx->LtFailed, 0);
+     UsbcRecordFmt(Device, "modeset-OK %lux%lu@%luHz r=%lu",
+                   Timing->HActive, Timing->VActive,
+                   ctx->ActiveRefreshMhz / 1000ul, (ULONG)tres.Rate);
