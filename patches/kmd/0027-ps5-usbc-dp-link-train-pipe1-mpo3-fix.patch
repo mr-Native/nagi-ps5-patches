@@ -1,19 +1,22 @@
-From 8622f536486c34966100a812c62f0f12ac2fa685 Mon Sep 17 00:00:00 2001
+From c9b92b91e9c2dddf6f9cfe437fa48b54fb697561 Mon Sep 17 00:00:00 2001
 From: PSWloader <dev@pswloader.local>
 Date: Sat, 26 Dec 2026 11:45:02 +0100
 Subject: [PATCH] ps5: fix USB-C DP link training, Pipe 1 hardware bring-up,
  DISPCLK raise, and MPO3 Source 1
 
 ---
- driver/kmd/display.c        |   7 +-
- driver/kmd/gen_regs.py      |   1 +
- driver/kmd/modeset.c        |   8 +-
- driver/kmd/ps5_usbc_dp.c    | 417 +++++++++++++++++++++++++++++++-----
- driver/kmd/ps5_usbc_dp.h    |   3 +-
- driver/kmd/regs.generated.h | 119 +++++-----
- driver/kmd/set_timings.c    |   3 +
- driver/kmd/wddm.c           | 334 +++++++++++++++++++++++++----
- 8 files changed, 732 insertions(+), 160 deletions(-)
+ driver/kmd/display.c               |   7 +-
+ driver/kmd/gen_regs.py             |   1 +
+ driver/kmd/modeset.c               |   8 +-
+ driver/kmd/ps5_usbc_dp.c           | 608 +++++++++++++++++++++++++----
+ driver/kmd/ps5_usbc_dp.h           |   5 +-
+ driver/kmd/regs.generated.h        | 172 ++++----
+ driver/kmd/set_timings.c           |   3 +
+ driver/kmd/test/ps5_usbc_dp_test.c |  43 ++
+ driver/kmd/wddm.c                  | 346 +++++++++++++---
+ driver/shim/bc250_dcn201_pipe.c    |  11 +
+ driver/shim/bc250_dcn201_pipe.h    |   2 +
+ 11 files changed, 1001 insertions(+), 205 deletions(-)
 
 diff --git a/driver/kmd/display.c b/driver/kmd/display.c
 index 0888269d..f4a7ce97 100644
@@ -79,7 +82,7 @@ index 5eea6b84..d3ab9b6f 100644
      ModesetLockRelease(m);
      if (Adopt) {
 diff --git a/driver/kmd/ps5_usbc_dp.c b/driver/kmd/ps5_usbc_dp.c
-index ea333688..39b6e238 100644
+index ea333688..1a0d7fee 100644
 --- a/driver/kmd/ps5_usbc_dp.c
 +++ b/driver/kmd/ps5_usbc_dp.c
 @@ -1,7 +1,7 @@
@@ -99,7 +102,25 @@ index ea333688..39b6e238 100644
  #endif
  #include "regs.generated.h"
  #include "dcn_2_0_1_sh_mask.h"
-@@ -409,8 +410,11 @@ long Ps5UsbcHwFlipPipe1(BC250_DISP_IO* Io, unsigned long long PhysAddr, unsigned
+@@ -37,6 +38,17 @@ int Ps5UsbcReceiverPresent(const unsigned char* Dpcd, unsigned long Length)
+     return (lanes == 1u || lanes == 2u || lanes == 4u) ? 1 : 0;
+ }
+ 
++int Ps5UsbcLinkStatusHealthy(const unsigned char* LaneStatus, unsigned long Lanes)
++{
++    unsigned long i;
++    if (!LaneStatus || (Lanes != 1ul && Lanes != 2ul && Lanes != 4ul)) return 0;
++    for (i = 0ul; i < Lanes; i++) {
++        unsigned char nibble = (unsigned char)((LaneStatus[i / 2ul] >> ((i & 1ul) ? 4u : 0u)) & 0x0Fu);
++        if ((nibble & 0x07u) != 0x07u) return 0; /* CR + EQ + Symbol Lock required */
++    }
++    return (LaneStatus[2] & 0x01u) ? 1 : 0; /* INTERLANE_ALIGN_DONE */
++}
++
+ unsigned long Ps5UsbcLinkBandwidthKhz(unsigned long RateCode, unsigned long Lanes)
+ {
+     /* 8b/10b RGB 24bpp effective max pixel clock in kHz:
+@@ -409,8 +421,11 @@ long Ps5UsbcHwFlipPipe1(BC250_DISP_IO* Io, unsigned long long PhysAddr, unsigned
          if (Io->Stall) (void)Bc250DispStall(Io, 1ul);
      }
  
@@ -112,7 +133,7 @@ index ea333688..39b6e238 100644
      if (st >= 0)
          st = Bc250DispWrite(Io, BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_PITCH,
                              (Pitch > 0ul) ? (Pitch - 1ul) : 0ul);
-@@ -431,7 +435,13 @@ long Ps5UsbcHwSetVisibilityPipe1(BC250_DISP_IO* Io, int Visible)
+@@ -431,7 +446,13 @@ long Ps5UsbcHwSetVisibilityPipe1(BC250_DISP_IO* Io, int Visible)
      long st;
      unsigned long blankMask = HUBP0_DCHUBP_CNTL__HUBP_BLANK_EN_MASK;
      if (!Io || !Io->Read || !Io->Write) return BC250_DISP_STATUS_INVALID;
@@ -127,7 +148,7 @@ index ea333688..39b6e238 100644
      if (st < 0) return st;
      return Bc250DispUpdate(Io, BC250_REG_DMU_OTG1_OTG_BLANK_CONTROL,
                             OTG0_OTG_BLANK_CONTROL__OTG_BLANK_DATA_EN_MASK,
-@@ -468,7 +478,7 @@ long Ps5UsbcHwReadFrameCountOtg1(BC250_DISP_IO* Io, unsigned long* FrameCount)
+@@ -468,7 +489,7 @@ long Ps5UsbcHwReadFrameCountOtg1(BC250_DISP_IO* Io, unsigned long* FrameCount)
  }
  
  /* ---- Kernel WDK Runtime & Worker Implementation ---- */
@@ -136,7 +157,15 @@ index ea333688..39b6e238 100644
  
  #define PS5_USBC_TAG 'cU5P'
  #define IOCTL_PS5PWR_USBC_STATUS_KMD 0x80026458ul
-@@ -516,6 +526,7 @@ typedef struct _PS5_USBC_CTX {
+@@ -500,6 +521,7 @@ typedef struct _PS5_USBC_CTX {
+     volatile LONG Generation;
+     volatile LONG LastError;
+     ULONG AuxFailures;
++    ULONG LinkLossCount;
+     UCHAR Dpcd[BC250_PS5_USBC_DPCD_SIZE];
+     ULONG MaxRateCode;
+     ULONG MaxLanesSink;
+@@ -516,6 +538,7 @@ typedef struct _PS5_USBC_CTX {
      ULONG ActivePitch;
      volatile LONG ActiveWidth;
      volatile LONG ActiveHeight;
@@ -144,24 +173,43 @@ index ea333688..39b6e238 100644
      ULONG ActiveRefreshMhz;
      ULONG PwrPdconMode;
      ULONG PwrTableCount;
-@@ -700,8 +711,11 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+@@ -677,6 +700,7 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+     int nativeHpd = 0;
+     BOOLEAN wasConn = FALSE, nowConn = FALSE;
+     BOOLEAN tryAux = FALSE;
++    BOOLEAN forceWake = FALSE;
+ 
+     if (!Device->Started || !Device->Mmio || Ctx->Stopping) return;
+ 
+@@ -699,51 +723,85 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+             long rdSt = Bc250AuxDpcdRead(&aux, 0x0000ul, dpcd, sizeof(dpcd));
              if (rdSt >= 0 && Ps5UsbcReceiverPresent(dpcd, sizeof(dpcd))) {
                  UCHAR edid[BC250_PS5_USBC_EDID_MAX];
++                UCHAR lkSt[3] = { 0, 0, 0 };
++                long lkRc = -1;
                  unsigned long edidLen = 0ul;
 -                RtlZeroMemory(edid, sizeof(edid));
 -                (void)Bc250AuxReadEdid(&aux, edid, sizeof(edid), &edidLen);
 +                BOOLEAN needEdid = (!wasConn || Ctx->EdidLength < BC250_EDID_BLOCK);
++                BOOLEAN checkLink = (wasConn && Ps5UsbcIsActive(Device) && Ctx->TrainedLanes != 0ul);
 +                if (needEdid) {
 +                    RtlZeroMemory(edid, sizeof(edid));
 +                    (void)Bc250AuxReadEdid(&aux, edid, sizeof(edid), &edidLen);
 +                }
++                if (checkLink) {
++                    lkRc = Bc250AuxDpcdRead(&aux, 0x0202ul, lkSt, sizeof(lkSt));
++                }
                  (void)Bc250AuxClose(&aux);
  
                  nowConn = TRUE;
-@@ -713,15 +727,17 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
-                 Ctx->MaxRateCode = dpcd[1];
-                 Ctx->MaxLanesSink = dpcd[2] & 0x1Fu;
-                 if (Ctx->MaxLanesSink > Ctx->MaxLanes) Ctx->MaxLanesSink = Ctx->MaxLanes;
+                 Ctx->AuxFailures = 0ul;
+                 InterlockedExchange(&Ctx->AuxConnected, nativeHpd ? 0 : 1);
+ 
+-                KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+-                RtlCopyMemory(Ctx->Dpcd, dpcd, sizeof(dpcd));
+-                Ctx->MaxRateCode = dpcd[1];
+-                Ctx->MaxLanesSink = dpcd[2] & 0x1Fu;
+-                if (Ctx->MaxLanesSink > Ctx->MaxLanes) Ctx->MaxLanesSink = Ctx->MaxLanes;
 -                if (edidLen >= BC250_EDID_BLOCK) {
 -                    RtlCopyMemory(Ctx->Edid, edid, edidLen);
 -                    Ctx->EdidLength = (ULONG)edidLen;
@@ -169,22 +217,122 @@ index ea333688..39b6e238 100644
 -                } else if (!wasConn) {
 -                    Ctx->EdidLength = 0ul;
 -                    RtlZeroMemory(&Ctx->EdidInfo, sizeof(Ctx->EdidInfo));
-+                if (needEdid) {
-+                    if (edidLen >= BC250_EDID_BLOCK) {
-+                        RtlCopyMemory(Ctx->Edid, edid, edidLen);
-+                        Ctx->EdidLength = (ULONG)edidLen;
-+                        (void)Bc250EdidParse(Ctx->Edid, Ctx->EdidLength, &Ctx->EdidInfo);
-+                    } else if (!wasConn) {
-+                        Ctx->EdidLength = 0ul;
-+                        RtlZeroMemory(&Ctx->EdidInfo, sizeof(Ctx->EdidInfo));
++                if (checkLink && lkRc >= 0 && !Ps5UsbcLinkStatusHealthy(lkSt, Ctx->TrainedLanes)) {
++                    if (++Ctx->LinkLossCount >= 2ul) {
++                        Ctx->LinkLossCount = 0ul;
++                        nowConn = FALSE;
++                        forceWake = TRUE;
++                        GuardLog("usbc: link lost st=%02X%02X%02X -> forcing reconnect",
++                                 lkSt[0], lkSt[1], lkSt[2]);
 +                    }
-+                    UsbcBuildModeList(Ctx, Ctx->MaxRateCode, Ctx->MaxLanesSink);
++                } else {
++                    Ctx->LinkLossCount = 0ul;
++                }
++
++                if (nowConn) {
++                    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
++                    RtlCopyMemory(Ctx->Dpcd, dpcd, sizeof(dpcd));
++                    Ctx->MaxRateCode = dpcd[1];
++                    Ctx->MaxLanesSink = dpcd[2] & 0x1Fu;
++                    if (Ctx->MaxLanesSink > Ctx->MaxLanes) Ctx->MaxLanesSink = Ctx->MaxLanes;
++                    if (needEdid) {
++                        if (edidLen >= BC250_EDID_BLOCK) {
++                            RtlCopyMemory(Ctx->Edid, edid, edidLen);
++                            Ctx->EdidLength = (ULONG)edidLen;
++                            (void)Bc250EdidParse(Ctx->Edid, Ctx->EdidLength, &Ctx->EdidInfo);
++                        } else if (!wasConn) {
++                            Ctx->EdidLength = 0ul;
++                            RtlZeroMemory(&Ctx->EdidInfo, sizeof(Ctx->EdidInfo));
++                        }
++                        UsbcBuildModeList(Ctx, Ctx->MaxRateCode, Ctx->MaxLanesSink);
++                    }
++                    if (!wasConn) InterlockedIncrement(&Ctx->Generation);
++                    InterlockedExchange(&Ctx->LastError, 0);
++                    KeReleaseMutex(&Ctx->Lock, FALSE);
                  }
 -                UsbcBuildModeList(Ctx, Ctx->MaxRateCode, Ctx->MaxLanesSink);
-                 if (!wasConn) InterlockedIncrement(&Ctx->Generation);
-                 InterlockedExchange(&Ctx->LastError, 0);
-                 KeReleaseMutex(&Ctx->Lock, FALSE);
-@@ -927,6 +943,15 @@ BOOLEAN Ps5UsbcGetActiveSize(_In_ const BC250_DEVICE* Device, _Out_ ULONG* Width
+-                if (!wasConn) InterlockedIncrement(&Ctx->Generation);
+-                InterlockedExchange(&Ctx->LastError, 0);
+-                KeReleaseMutex(&Ctx->Lock, FALSE);
+             } else {
+                 (void)Bc250AuxClose(&aux);
+                 InterlockedExchange(&Ctx->LastError, (LONG)rdSt);
++                Ctx->LinkLossCount = 0ul;
+                 if (wasConn) {
+-                    if (++Ctx->AuxFailures < BC250_PS5_USBC_DISCONN_TRIES) nowConn = TRUE;
++                    if (Ctx->PwrDpAlt == 2ul || nativeHpd) {
++                        if (++Ctx->AuxFailures < BC250_PS5_USBC_DISCONN_TRIES) nowConn = TRUE;
++                    }
+                 }
+             }
+         } else {
+             InterlockedExchange(&Ctx->LastError, (LONG)openSt);
+-            if (wasConn && ++Ctx->AuxFailures < BC250_PS5_USBC_DISCONN_TRIES) nowConn = TRUE;
++            Ctx->LinkLossCount = 0ul;
++            if (wasConn && (Ctx->PwrDpAlt == 2ul || nativeHpd) &&
++                ++Ctx->AuxFailures < BC250_PS5_USBC_DISCONN_TRIES) {
++                nowConn = TRUE;
++            }
+         }
+     } else if (wasConn) {
+-        if (++Ctx->AuxFailures < BC250_PS5_USBC_DISCONN_TRIES) nowConn = TRUE;
++        Ctx->LinkLossCount = 0ul;
++        /* DP Alt-Mode dropped and native HPD is low -> disconnect immediately for clean replug. */
+     }
+ 
+     if (nowConn != wasConn) {
+         if (!nowConn) {
+             Ps5UsbcDisableOutput(Device);
+             InterlockedExchange(&Ctx->AuxConnected, 0);
++            Ctx->LinkLossCount = 0ul;
+             KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+             Ctx->EdidLength = 0ul;
+             Ctx->ModeCount = 0ul;
+@@ -757,6 +815,9 @@ static void UsbcDetectStep(_Inout_ BC250_DEVICE* Device, _Inout_ PS5_USBC_CTX* C
+                  nowConn ? "CONNECTED" : "DISCONNECTED", nativeHpd, Ctx->PwrDpAlt,
+                  Ctx->PwrPdconMode, Ctx->PwrTableCount, Ctx->ModeCount);
+         UsbcReportHotplug(Device, nowConn);
++        if (forceWake && !Ctx->Stopping) {
++            KeSetEvent(&Ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
++        }
+     }
+ }
+ 
+@@ -768,6 +829,7 @@ static VOID Ps5UsbcWorker(_In_ PVOID Context)
+     PKEVENT pwrEvent = NULL;
+     UNICODE_STRING evName = RTL_CONSTANT_STRING(L"\\BaseNamedObjects\\Ps5PwrUsbcEvent");
+     OBJECT_ATTRIBUTES oa;
++    ULONG eventRetryTick = 0ul;
+ 
+     if (!ctx) { PsTerminateSystemThread(STATUS_SUCCESS); return; }
+     InitializeObjectAttributes(&oa, &evName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+@@ -775,6 +837,8 @@ static VOID Ps5UsbcWorker(_In_ PVOID Context)
+         if (!NT_SUCCESS(ObReferenceObjectByHandle(pwrEventHandle, SYNCHRONIZE, *ExEventObjectType,
+                                                   KernelMode, (PVOID*)&pwrEvent, NULL))) {
+             pwrEvent = NULL;
++            ZwClose(pwrEventHandle);
++            pwrEventHandle = NULL;
+         }
+     }
+ 
+@@ -796,6 +860,16 @@ static VOID Ps5UsbcWorker(_In_ PVOID Context)
+         LARGE_INTEGER timeout;
+         PVOID objs[3];
+         ULONG nObjs = 2ul;
++        if (!pwrEvent && (++eventRetryTick % 5ul) == 0ul) {
++            if (NT_SUCCESS(ZwOpenEvent(&pwrEventHandle, SYNCHRONIZE, &oa))) {
++                if (!NT_SUCCESS(ObReferenceObjectByHandle(pwrEventHandle, SYNCHRONIZE, *ExEventObjectType,
++                                                          KernelMode, (PVOID*)&pwrEvent, NULL))) {
++                    pwrEvent = NULL;
++                    ZwClose(pwrEventHandle);
++                    pwrEventHandle = NULL;
++                }
++            }
++        }
+         timeout.QuadPart = -10LL * 1000 * 1000; /* 1 s periodic HPD1/AUX1 check */
+         objs[0] = &ctx->StopEvent;
+         objs[1] = &ctx->WakeEvent;
+@@ -927,6 +1001,15 @@ BOOLEAN Ps5UsbcGetActiveSize(_In_ const BC250_DEVICE* Device, _Out_ ULONG* Width
      return TRUE;
  }
  
@@ -200,7 +348,7 @@ index ea333688..39b6e238 100644
  /* ---- Link 1 DP training callbacks via Ps5AtomRunTable + DP_AUX1 + DP1 ---- */
  
  #define PS5_ATOM_CMD_DIGX_ENC   4ul
-@@ -937,11 +962,44 @@ typedef struct _USBC_TRAIN_CTX {
+@@ -937,11 +1020,44 @@ typedef struct _USBC_TRAIN_CTX {
      BC250_DEVICE* Device;
      BC250_DISP_IO* Io;
      BC250_AUX_SESSION* Aux;
@@ -245,7 +393,7 @@ index ea333688..39b6e238 100644
  static int TrainCurrent(void* c) { UNREFERENCED_PARAMETER(c); return 1; }
  static int TrainRead(void* c, uint32_t addr, uint8_t* data, unsigned len)
  {
-@@ -960,7 +1018,23 @@ static int TrainWrite(void* c, uint32_t addr, const uint8_t* data, unsigned len)
+@@ -960,7 +1076,23 @@ static int TrainWrite(void* c, uint32_t addr, const uint8_t* data, unsigned len)
  static int TrainEnable(void* c, unsigned rate, unsigned lanes, int enhanced)
  {
      USBC_TRAIN_CTX* t = (USBC_TRAIN_CTX*)c;
@@ -269,22 +417,25 @@ index ea333688..39b6e238 100644
      RtlZeroMemory(&tx, sizeof(tx));
      tx.param.phyid = 1u; /* UNIPHY_B */
      tx.param.action = ATOM_TRANSMITTER_ACTION_ENABLE;
-@@ -971,7 +1045,14 @@ static int TrainEnable(void* c, unsigned rate, unsigned lanes, int enhanced)
+@@ -971,7 +1103,17 @@ static int TrainEnable(void* c, unsigned rate, unsigned lanes, int enhanced)
      tx.param.digfe_sel = 2u; /* DIG1 FE */
      tx.param.connobj_id = CONNECTOR_ID_DISPLAY_PORT;
      if (!NT_SUCCESS(Ps5AtomRunTable(t->Device, PS5_ATOM_CMD_DIG1_TX, &tx, sizeof(tx)))) return -1;
 +
 +    (void)Bc250DispWrite(t->Io, BC250_REG_DMU_DIG1_DIG_FE_CNTL, 1ul); /* DIG_SOURCE_SELECT=OTG1 */
-+    (void)Bc250DispWrite(t->Io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
-+                         (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
-+                         (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT)); /* FE=DIGB, DP, HPD2 */
++    (void)Bc250DispUpdate(t->Io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
++                          DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT_MASK |
++                          DIG1_DIG_BE_CNTL__DIG_MODE_MASK |
++                          DIG1_DIG_BE_CNTL__DIG_HPD_SELECT_MASK,
++                          (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
++                          (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT)); /* FE=DIGB, DP, HPD2 */
 +    (void)Bc250DispWrite(t->Io, BC250_REG_DMU_DIG1_DIG_BE_EN_CNTL, DIG1_DIG_BE_EN_CNTL__DIG_ENABLE_MASK);
      if (Bc250DpPhyConfigureEx(t->Io, 1u, lanes, enhanced) < 0) return -1;
 +
      t->Lanes = lanes;
      t->Rate = rate;
      t->Enhanced = enhanced;
-@@ -1024,6 +1105,38 @@ static int TrainDelayUs(void* c, unsigned us)
+@@ -1024,6 +1166,38 @@ static int TrainDelayUs(void* c, unsigned us)
      return 0;
  }
  
@@ -323,7 +474,7 @@ index ea333688..39b6e238 100644
  static void UsbcProgramOtg1Timing(_In_ BC250_DISP_IO* Io, _In_ const BC250_TARGET_TIMING* T)
  {
      ULONG hTotal = T->HActive + T->HBlank;
-@@ -1035,8 +1148,11 @@ static void UsbcProgramOtg1Timing(_In_ BC250_DISP_IO* Io, _In_ const BC250_TARGE
+@@ -1035,8 +1209,14 @@ static void UsbcProgramOtg1Timing(_In_ BC250_DISP_IO* Io, _In_ const BC250_TARGE
      ULONG hPol = (T->Flags & 0x02u) ? 0ul : 1ul;
      ULONG vPol = (T->Flags & 0x04u) ? 0ul : 1ul;
  
@@ -331,12 +482,15 @@ index ea333688..39b6e238 100644
      (void)Bc250DispWrite(Io, BC250_REG_DMU_VTG1_CONTROL, 0ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_CONTROL, 0ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_INTERLACE_CONTROL, 0ul);
++    /* Route OTG1_OTG_MASTER_UPDATE_LOCK to lock group 1 (matching MPCC1_MPCC_UPDATE_LOCK_SEL=1). */
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_GLOBAL_CONTROL0,
++                         1ul << OTG0_OTG_GLOBAL_CONTROL0__OTG_MASTER_UPDATE_LOCK_SEL__SHIFT);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_CONTROL,
 +                         OTG0_OTG_CONTROL__OTG_START_POINT_CNTL_MASK);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_H_TOTAL, hTotal - 1ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_H_BLANK_START_END, (hBlankEnd << 16) | hBlankStart);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_H_SYNC_A, T->HSyncWidth << 16);
-@@ -1056,7 +1172,7 @@ static void UsbcProgramOtg1Timing(_In_ BC250_DISP_IO* Io, _In_ const BC250_TARGE
+@@ -1056,7 +1236,7 @@ static void UsbcProgramOtg1Timing(_In_ BC250_DISP_IO* Io, _In_ const BC250_TARGE
  
  static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DISP_IO* Io,
                                         _In_ const BC250_TARGET_TIMING* T,
@@ -345,7 +499,7 @@ index ea333688..39b6e238 100644
                                         ULONGLONG PhysAddr, ULONG Pitch,
                                         _Out_ int* OutDmlRes, _Out_ long* OutReqSt)
  {
-@@ -1064,22 +1180,31 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1064,22 +1244,44 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
      ULONG vTotal = T->VActive + T->VBlank;
      ULONG hStart = T->HBlank - T->HSyncOffset;
      ULONG vStart = T->VBlank - T->VSyncOffset;
@@ -360,13 +514,26 @@ index ea333688..39b6e238 100644
      ULONG fmtCfg = SurfCfg ? SurfCfg : 0x8ul;
 +    ULONG addrCfg = 0x123Cul;
 +    ULONG lb = UsbcLbPartitions(T->HActive);
++    const ULONG hubpBlank = HUBP0_DCHUBP_CNTL__HUBP_BLANK_EN_MASK |
++                            HUBP0_DCHUBP_CNTL__HUBP_TTU_DISABLE_MASK |
++                            (1ul << HUBP0_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) |
++                            HUBP0_DCHUBP_CNTL__HUBP_VREADY_AT_OR_AFTER_VSYNC_MASK;
 +    ULONG i, val = 0ul;
      int dmlRes = -999;
      long reqSt = -999;
++    long wmSt = -999;
++    UNREFERENCED_PARAMETER(lb);
  
 -    /* 1. Power up & clock Pipe 1 (HUBP1, DPP1, OTG1) from cold state. */
-+    /* 1. Enable Pipe 1 clocks (HUBP1, DPP1, OPP1, OPTC1/ODM1, OTG1) from cold state. */
++    /* 1. Enable Pipe 1 clocks (HUBP1, DPP1, OPP1, OPTC1/ODM1, OTG1) from cold state and keep HUBP1 blanked. */
      (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBP1_HUBP_CLK_CNTL, 0x00F00001ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL, hubpBlank);
++    for (i = 0ul; i < 1000ul; i++) {
++        if (Bc250DispRead(Io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL, &val) >= 0 &&
++            (val & HUBP0_DCHUBP_CNTL__HUBP_NO_OUTSTANDING_REQ_MASK) != 0ul)
++            break;
++        UsbcMmioStall(NULL, 1ul);
++    }
      (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBPREQ1_HUBPREQ_MEM_PWR_CTRL, 0ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBPRET1_HUBPRET_MEM_PWR_CTRL, 0x20ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DPP_TOP1_DPP_CONTROL, 0xF0000010ul);
@@ -380,7 +547,7 @@ index ea333688..39b6e238 100644
      if (Device != NULL) {
          size_t wsBytes = Bc250Dml201WorkspaceSize();
          void* ws = (wsBytes > 0) ? ExAllocatePool2(POOL_FLAG_NON_PAGED, wsBytes, PS5_USBC_TAG) : NULL;
-@@ -1107,10 +1232,22 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1107,10 +1309,26 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
              }
              ExFreePoolWithTag(ws, PS5_USBC_TAG);
              if (dmlRes == BC250_DML201_OK && plan.Valid == 1u) {
@@ -398,6 +565,10 @@ index ea333688..39b6e238 100644
                  reqSt = Bc250Dcn201RequestorPipeLocked(Io, 1u, &plan, 50000u, &save);
 -                /* Match OTG1 prefetch timing to the DML plan used for HUBP1. */
 -                if (plan.VStartup > 0u)
++                wmSt = Bc250Dcn201RaiseWatermarks(Io, &plan, 50000u);
++                /* programRequestor calls hubp1_vtg_sel(0): re-assert HUBP1 blank + VTG_SEL=1 while programming. */
++                (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL, hubpBlank);
++                GuardLog("usbc: wm raise st=%08lX req=%08lX", (ULONG)wmSt, (ULONG)reqSt);
 +                if (plan.VStartup > 0u) {
 +                    vStartup = plan.VStartup;
                      (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_VSTARTUP_PARAM, plan.VStartup);
@@ -405,7 +576,7 @@ index ea333688..39b6e238 100644
                  if (plan.VUpdateWidth > 0u || plan.VUpdateOffset > 0u)
                      (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_VUPDATE_PARAM,
                                           ((ULONG)plan.VUpdateWidth << 16) | (ULONG)plan.VUpdateOffset);
-@@ -1122,14 +1259,26 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1122,14 +1340,26 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
      if (OutDmlRes) *OutDmlRes = dmlRes;
      if (OutReqSt) *OutReqSt = reqSt;
  
@@ -436,7 +607,7 @@ index ea333688..39b6e238 100644
      if (pitchPx > 0ul)
          (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_PITCH, pitchPx - 1ul);
      if (PhysAddr != 0ull) {
-@@ -1137,7 +1286,7 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1137,7 +1367,7 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
          (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBPREQ1_DCSURF_PRIMARY_SURFACE_ADDRESS, (ULONG)(PhysAddr & 0xFFFFFFFFull));
      }
  
@@ -445,7 +616,7 @@ index ea333688..39b6e238 100644
      (void)Bc250DispWrite(Io, BC250_REG_DMU_CNVC_CFG1_CNVC_SURFACE_PIXEL_FORMAT, fmtCfg);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_CNVC_CFG1_FORMAT_CONTROL, 0x02000101ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_CNVC_CFG1_FCNV_FP_SCALE_R, 0x0001F000ul);
-@@ -1147,43 +1296,84 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1147,43 +1377,83 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_DSCL_MEM_PWR_CTRL, 0ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_OBUF_MEM_PWR_CTRL, 0ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_SCL_MODE, 0ul);
@@ -467,7 +638,8 @@ index ea333688..39b6e238 100644
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_RECOUT_SIZE, vpDim);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_MPC_SIZE, vpDim);
 -    (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_LB_MEMORY_CTRL, 0x03033F01ul);
-+    (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_LB_MEMORY_CTRL, (lb << 24) | (lb << 16) | (0x3Ful << 8) | 1ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_LB_DATA_FORMAT, 0ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_LB_MEMORY_CTRL, (0x3Ful << 8) | 1ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DSCL1_OBUF_CONTROL, 0xE0000000ul);
  
      (void)Bc250DispWrite(Io, BC250_REG_DMU_CM1_CM_MEM_PWR_CTRL, 0x4ul);
@@ -482,6 +654,10 @@ index ea333688..39b6e238 100644
      (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_BOT_SEL, 0xFul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_OPP_ID, 1ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_UPDATE_LOCK_SEL, 1ul);
+-    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_CONTROL, 0xFFFF0423ul);
+-
+-    /* 5. Program OPP_PIPE1, FMT1 (8 bpc full-range RGB), ensure DPG1 test pattern is OFF. */
+-    (void)Bc250DispWrite(Io, BC250_REG_DMU_OPP_PIPE1_OPP_PIPE_CONTROL, 1ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_SM_CONTROL, 0ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_TOP_GAIN, 0x0001F000ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_BOT_GAIN_INSIDE, 0x0001F000ul);
@@ -489,10 +665,9 @@ index ea333688..39b6e238 100644
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_BG_R_CR, 0ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_BG_G_Y, 0ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_BG_B_CB, 0ul);
-     (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_CONTROL, 0xFFFF0423ul);
- 
--    /* 5. Program OPP_PIPE1, FMT1 (8 bpc full-range RGB), ensure DPG1 test pattern is OFF. */
--    (void)Bc250DispWrite(Io, BC250_REG_DMU_OPP_PIPE1_OPP_PIPE_CONTROL, 1ul);
++    /* BOT_SEL=0xF (no bottom layer) requires MPCC_MODE=2 (TOP_LAYER_ONLY = 0xFFFF0422), never 3 (TOP_BOT_BLENDING). */
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPCC1_MPCC_CONTROL, 0xFFFF0422ul);
++
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPC_OUT1_MUX,
 +                         ((T->HBlank & 0xFFFul) << 20) | (0x4ul << 16) | 1ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPC_OUT1_DENORM_CONTROL, 0x00FFF000ul);
@@ -500,11 +675,12 @@ index ea333688..39b6e238 100644
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPC_OUT1_DENORM_CLAMP_B_CB, 0x00FFF000ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_MPC_OUT1_CSC_MODE, 0ul);
 +
-+    /* 5. Program OPP_PIPE1, FMT1 (8 bpc full-range RGB), ODM1/OPTC1 (source = OPP1), DPG1 OFF, HUBP1 -> VTG1. */
++    /* 5. Program OPP_PIPE1, FMT1 (8 bpc full-range RGB), ODM1/OPTC1 (source = OPP1), DPG1 OFF (keep HUBP1 blanked until OTG1/DP1 run). */
      (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_DYNAMIC_EXP_CNTL, 0x11ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_CONTROL, 0ul);
-     (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_BIT_DEPTH_CONTROL, 0x0060C900ul);
+-    (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_BIT_DEPTH_CONTROL, 0x0060C900ul);
 -    (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_CLAMP_CNTL, 0ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_BIT_DEPTH_CONTROL, 0x00000011ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_FMT1_FMT_CLAMP_CNTL, 1ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DPG1_DPG_CONTROL, 0ul);
 -    (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL, 0ul);
@@ -512,9 +688,6 @@ index ea333688..39b6e238 100644
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_ODM1_OPTC_DATA_FORMAT_CONTROL, 0ul);
 +    (void)Bc250DispWrite(Io, BC250_REG_DMU_ODM1_OPTC_DATA_SOURCE_SELECT,
 +                         1ul << ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG0_SRC_SEL__SHIFT);
-+    (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL,
-+                         (1ul << HUBP0_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) |
-+                         HUBP0_DCHUBP_CNTL__HUBP_VREADY_AT_OR_AFTER_VSYNC_MASK);
  
      /* 6. Program DP1 SST stream MSA while stream is disabled (H in [31:16], V in [15:0]). */
      {
@@ -536,7 +709,7 @@ index ea333688..39b6e238 100644
          (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_MSA_TIMING_PARAM1, (hTotal << 16) | vTotal);
          (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_MSA_TIMING_PARAM2, (hStart << 16) | vStart);
          (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_MSA_TIMING_PARAM3,
-@@ -1192,17 +1382,38 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1192,17 +1462,46 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
          (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_MSA_TIMING_PARAM4, (T->HActive << 16) | T->VActive);
      }
  
@@ -553,9 +726,15 @@ index ea333688..39b6e238 100644
 +                         OTG0_OTG_CONTROL__OTG_DISABLE_POINT_CNTL_MASK |
 +                         OTG0_OTG_CONTROL__OTG_MASTER_EN_MASK);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DIG1_DIG_FE_CNTL, 1ul); /* DIG_SOURCE_SELECT=OTG1 */
-     (void)Bc250DispWrite(Io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
-                          (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
-                          (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT));
+-    (void)Bc250DispWrite(Io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
+-                         (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
+-                         (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT));
++    (void)Bc250DispUpdate(Io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
++                          DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT_MASK |
++                          DIG1_DIG_BE_CNTL__DIG_MODE_MASK |
++                          DIG1_DIG_BE_CNTL__DIG_HPD_SELECT_MASK,
++                          (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
++                          (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT));
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DIG1_DIG_BE_EN_CNTL, DIG1_DIG_BE_EN_CNTL__DIG_ENABLE_MASK);
  
 -    /* 8. Unblank DP1 stream (matching enc1_stream_encoder_dp_unblank & dcn201-stream.c). */
@@ -566,7 +745,12 @@ index ea333688..39b6e238 100644
 +        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_SEC_CNTL, 0x1ul, 0x1ul);
 +        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_LINK_FRAMING_CNTL, 0x1103FFFFul,
 +                              (Enhanced ? 0x10000000ul : 0ul) | 0x2000ul);
-+        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_DPHY_SCRAM_CNTL, 0x0003FF01ul, 0x0001FF01ul);
++        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_DPHY_SCRAM_CNTL,
++                              DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_DIS_MASK |
++                              DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_ADVANCE_MASK |
++                              DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_BS_COUNT_MASK,
++                              DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_ADVANCE_MASK |
++                              (0x1FFul << DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_BS_COUNT__SHIFT));
 +        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_LINK_CNTL, 0x10ul, 0x10ul);
 +        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_DPHY_CNTL, 0x10000ul, 0ul);
 +        (void)Bc250DispUpdate(Io, BC250_REG_DMU_DP1_DP_DPHY_PRBS_CNTL, 0x1ul, 0ul);
@@ -579,7 +763,7 @@ index ea333688..39b6e238 100644
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_VID_TIMING, 0ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_VID_N, vidN);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_VID_M, vidM);
-@@ -1216,8 +1427,17 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
+@@ -1216,8 +1515,35 @@ static void UsbcProgramPipe1AndStream1(_In_ BC250_DEVICE* Device, _In_ BC250_DIS
      UsbcMmioStall(NULL, 10ul);
      (void)Bc250DispWrite(Io, BC250_REG_DMU_DP1_DP_STEER_FIFO, 0ul);
      UsbcMmioStall(NULL, 100ul);
@@ -594,10 +778,28 @@ index ea333688..39b6e238 100644
 +        }
 +        UsbcSleepMs(1ul);
 +    }
++
++    /* 9. Latch MPCC1/HUBP1 under OTG1 master update lock, unblank HUBP1, clear stale underflows, and trigger update. */
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_MASTER_UPDATE_LOCK, 1ul);
++    for (i = 0ul; i < 64ul; i++) {
++        if (Bc250DispRead(Io, BC250_REG_DMU_OTG1_OTG_MASTER_UPDATE_LOCK, &val) >= 0 &&
++            (val & OTG0_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS_MASK) != 0ul) {
++            break;
++        }
++        UsbcMmioStall(NULL, 1ul);
++    }
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL,
++                         (1ul << HUBP0_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) |
++                         HUBP0_DCHUBP_CNTL__HUBP_VREADY_AT_OR_AFTER_VSYNC_MASK |
++                         HUBP0_DCHUBP_CNTL__HUBP_UNDERFLOW_CLEAR_MASK);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_ODM1_OPTC_INPUT_GLOBAL_CONTROL, 0x1000ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_ODM1_OPTC_INPUT_GLOBAL_CONTROL, 0ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_MASTER_UPDATE_LOCK, 0ul);
++    (void)Bc250DispWrite(Io, BC250_REG_DMU_OTG1_OTG_TRIGA_MANUAL_TRIG, 1ul);
  }
  
  void Ps5UsbcDisableOutput(_Inout_ BC250_DEVICE* Device)
-@@ -1251,9 +1471,13 @@ void Ps5UsbcDisableOutput(_Inout_ BC250_DEVICE* Device)
+@@ -1251,9 +1577,13 @@ void Ps5UsbcDisableOutput(_Inout_ BC250_DEVICE* Device)
          ctx->ActivePitch = 0ul;
          InterlockedExchange(&ctx->ActiveWidth, 0);
          InterlockedExchange(&ctx->ActiveHeight, 0);
@@ -611,7 +813,7 @@ index ea333688..39b6e238 100644
  }
  
  NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
-@@ -1268,7 +1492,6 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1268,7 +1598,6 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
      BC250_DP_TRAIN_IO tio;
      BC250_DP_TRAIN_RESULT tres;
      struct set_pixel_clock_parameter_v1_7 clk;
@@ -619,7 +821,7 @@ index ea333688..39b6e238 100644
      ULONG maxRate, maxLanes;
      int nativeHpd;
      NTSTATUS status = STATUS_SUCCESS;
-@@ -1281,13 +1504,14 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1281,13 +1610,14 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
      if (!Ps5UsbcIsConnected(Device)) return STATUS_DEVICE_NOT_CONNECTED;
  
      KeWaitForSingleObject(&ctx->Lock, Executive, KernelMode, FALSE, NULL);
@@ -638,7 +840,7 @@ index ea333688..39b6e238 100644
          KeReleaseMutex(&ctx->Lock, FALSE);
          return STATUS_SUCCESS;
      }
-@@ -1310,13 +1534,33 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1310,13 +1640,36 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
      clk.crtc_id = 1u; /* OTG1 */
      status = Ps5AtomRunTable(Device, PS5_ATOM_CMD_SET_PIXCLK, &clk, sizeof(clk));
      if (!NT_SUCCESS(status)) goto fail;
@@ -667,14 +869,20 @@ index ea333688..39b6e238 100644
 +        }
 +    }
      (void)Bc250DispWrite(&io, BC250_REG_DMU_DIG1_DIG_FE_CNTL, 1ul); /* DIG_SOURCE_SELECT=OTG1 */
-     (void)Bc250DispWrite(&io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
-                          (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
-                          (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT)); /* DIG_MODE=0 (DP), HPD2 */
+-    (void)Bc250DispWrite(&io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
+-                         (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
+-                         (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT)); /* DIG_MODE=0 (DP), HPD2 */
 -    (void)Bc250DispWrite(&io, BC250_REG_DMU_DIG1_DIG_BE_EN_CNTL, DIG1_DIG_BE_EN_CNTL__DIG_ENABLE_MASK);
++    (void)Bc250DispUpdate(&io, BC250_REG_DMU_DIG1_DIG_BE_CNTL,
++                          DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT_MASK |
++                          DIG1_DIG_BE_CNTL__DIG_MODE_MASK |
++                          DIG1_DIG_BE_CNTL__DIG_HPD_SELECT_MASK,
++                          (2ul << DIG1_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT) |
++                          (1ul << DIG1_DIG_BE_CNTL__DIG_HPD_SELECT__SHIFT)); /* DIG_MODE=0 (DP), HPD2 */
      (void)Bc250DispWrite(&io, BC250_REG_DMU_DP1_DP_PIXEL_FORMAT,
                           1ul << DP1_DP_PIXEL_FORMAT__DP_COMPONENT_DEPTH__SHIFT); /* RGB444 8 bpc */
  
-@@ -1330,6 +1574,7 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1330,6 +1683,7 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
      tctx.Device = Device;
      tctx.Io = &io;
      tctx.Aux = &aux;
@@ -682,7 +890,7 @@ index ea333688..39b6e238 100644
      RtlZeroMemory(&tio, sizeof(tio));
      tio.Context = &tctx;
      tio.Current = TrainCurrent;
-@@ -1343,6 +1588,18 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1343,6 +1697,18 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
      tio.DelayUs = TrainDelayUs;
      RtlZeroMemory(&tres, sizeof(tres));
      (void)Bc250DpTrain(&tio, ctx->Dpcd, Timing->PixelClockKhz, &tres);
@@ -701,7 +909,7 @@ index ea333688..39b6e238 100644
      (void)Bc250AuxClose(&aux);
      if (tres.Status != BC250_DP_TRAIN_OK) {
          GuardLog("usbc: DP LT fail st=%d ph=%u first=%u rate=%u lanes=%u eqP=%u cr=%u eq=%u vs=%u pe=%u amd=%u last=%02X%02X%02X%02X%02X%02X",
-@@ -1354,24 +1611,32 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1354,24 +1720,36 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
          goto fail;
      }
  
@@ -736,9 +944,13 @@ index ea333688..39b6e238 100644
          long reqSt = -999;
 +        unsigned long feVal = 0ul, vsVal = 0ul, fc1 = 0ul, fc2 = 0ul, vtgVal = 0ul, muxVal = 0ul, odmVal = 0ul;
 +        unsigned long dtoCtl = 0ul, dtoPh = 0ul, dtoMod = 0ul, symB = 0ul;
-+        unsigned long linkCtl = 0ul, framCtl = 0ul, tpat = 0ul, dpCfg = 0ul, secCtl = 0ul, laneEn = 0ul, hubpCtl = 0ul;
-+        UCHAR dpcdSt[3] = { 0, 0, 0 };
-+        long dpcdStRc = -999;
++        unsigned long linkCtl = 0ul, framCtl = 0ul, scramCtl = 0ul, steerFifo = 0ul;
++        unsigned long tpat = 0ul, dpCfg = 0ul, secCtl = 0ul, laneEn = 0ul, hubpCtl = 0ul, beCtl = 0ul;
++        unsigned long mpccCtl = 0ul, mpccSt = 0ul, readLine = 0ul, inuseLo = 0ul, inuseHi = 0ul, odmGlob = 0ul, otgBlank = 0ul;
++        UCHAR dpcdSt[4] = { 0, 0, 0, 0 };
++        UCHAR dpcdCap80[4] = { 0, 0, 0, 0 };
++        UCHAR dpcdOui500[6] = { 0, 0, 0, 0, 0, 0 };
++        long dpcdStRc = -999, dpcdCap80Rc = -999, dpcdOui500Rc = -999;
 +
          UsbcProgramOtg1Timing(&io, Timing);
 -        UsbcProgramPipe1AndStream1(Device, &io, Timing, tres.Rate, tres.Lanes, 0x8ul, PhysAddr, Pitch, &dmlRes, &reqSt);
@@ -746,7 +958,7 @@ index ea333688..39b6e238 100644
  
          ctx->TrainedRateCode = tres.Rate;
          ctx->TrainedLanes = tres.Lanes;
-@@ -1381,16 +1646,52 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+@@ -1381,16 +1759,71 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
          ctx->ActivePitch = Pitch;
          InterlockedExchange(&ctx->ActiveWidth, (LONG)Timing->HActive);
          InterlockedExchange(&ctx->ActiveHeight, (LONG)Timing->VActive);
@@ -780,14 +992,26 @@ index ea333688..39b6e238 100644
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_SYMCLKB_CLOCK_ENABLE, &symB);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_LINK_CNTL, &linkCtl);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_LINK_FRAMING_CNTL, &framCtl);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_DPHY_SCRAM_CNTL, &scramCtl);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_STEER_FIFO, &steerFifo);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_DPHY_TRAINING_PATTERN_SEL, &tpat);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_CONFIG, &dpCfg);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_DP1_DP_SEC_CNTL, &secCtl);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_DIG1_DIG_LANE_ENABLE, &laneEn);
 +        (void)Bc250DispRead(&io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL, &hubpCtl);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_DIG1_DIG_BE_CNTL, &beCtl);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_MPCC1_MPCC_CONTROL, &mpccCtl);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_MPCC1_MPCC_STATUS, &mpccSt);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_HUBPRET1_HUBPRET_READ_LINE_STATUS, &readLine);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE_HIGH, &inuseHi);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE, &inuseLo);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_ODM1_OPTC_INPUT_GLOBAL_CONTROL, &odmGlob);
++        (void)Bc250DispRead(&io, BC250_REG_DMU_OTG1_OTG_BLANK_CONTROL, &otgBlank);
 +        RtlZeroMemory(&aux, sizeof(aux));
 +        if (Bc250AuxOpenEx(&aux, &io, 1ul, 1, nativeHpd ? 0 : 1) >= 0) {
 +            dpcdStRc = Bc250AuxDpcdRead(&aux, 0x0202ul, dpcdSt, sizeof(dpcdSt));
++            dpcdCap80Rc = Bc250AuxDpcdRead(&aux, 0x0080ul, dpcdCap80, sizeof(dpcdCap80));
++            dpcdOui500Rc = Bc250AuxDpcdRead(&aux, 0x0500ul, dpcdOui500, sizeof(dpcdOui500));
 +            (void)Bc250AuxClose(&aux);
 +        }
 +        GuardLog("usbc: modeset OK %lux%lu@%lu.%03luHz r=%u l=%u enh=%d dml=%d req=%08lX fe=%08lX vs=%08lX fc=%lu->%lu vtg=%08lX mux=%08lX odm=%08lX",
@@ -796,17 +1020,56 @@ index ea333688..39b6e238 100644
 -                 tres.FirstRate, tres.Attempts, tres.Rate, tres.Lanes, dmlRes, (ULONG)reqSt, feVal, vsVal);
 +                 tres.Rate, tres.Lanes, tctx.Enhanced, dmlRes, (ULONG)reqSt, feVal, vsVal,
 +                 fc1 & 0xFFFFFFul, fc2 & 0xFFFFFFul, vtgVal, muxVal, odmVal);
-+        GuardLog("usbc: diag dto=%08lX %lu/%lu symB=%08lX lk=%08lX fr=%08lX tp=%08lX cfg=%08lX sec=%08lX le=%08lX hp=%08lX dpcd(%ld)=%02X%02X%02X",
-+                 dtoCtl, dtoPh, dtoMod, symB, linkCtl, framCtl, tpat, dpCfg, secCtl, laneEn, hubpCtl,
-+                 dpcdStRc, dpcdSt[0], dpcdSt[1], dpcdSt[2]);
++        GuardLog("usbc: diag dto=%08lX %lu/%lu symB=%08lX lk=%08lX fr=%08lX sc=%08lX sf=%08lX tp=%08lX cfg=%08lX sec=%08lX le=%08lX",
++                 dtoCtl, dtoPh, dtoMod, symB, linkCtl, framCtl, scramCtl, steerFifo, tpat, dpCfg, secCtl, laneEn);
++        GuardLog("usbc: sink hp=%08lX be=%08lX st(%ld)=%02X%02X%02X%02X cap80(%ld)=%02X%02X%02X%02X oui500(%ld)=%02X%02X%02X%02X%02X%02X",
++                 hubpCtl, beCtl,
++                 dpcdStRc, dpcdSt[0], dpcdSt[1], dpcdSt[2], dpcdSt[3],
++                 dpcdCap80Rc, dpcdCap80[0], dpcdCap80[1], dpcdCap80[2], dpcdCap80[3],
++                 dpcdOui500Rc, dpcdOui500[0], dpcdOui500[1], dpcdOui500[2],
++                 dpcdOui500[3], dpcdOui500[4], dpcdOui500[5]);
++        GuardLog("usbc: pipe1 mc=%08lX ms=%08lX rl=%08lX inuse=%08lX%08lX odmg=%08lX otgb=%08lX",
++                 mpccCtl, mpccSt, readLine, inuseHi, inuseLo, odmGlob, otgBlank);
      }
      KeReleaseMutex(&ctx->Lock, FALSE);
      return STATUS_SUCCESS;
+@@ -1491,4 +1924,23 @@ void Ps5UsbcFillEscapeStatus(_In_ const BC250_DEVICE* Device, _Out_ BC250_ESCAPE
+     RtlCopyMemory(Out->Dpcd, ctx->Dpcd, sizeof(Out->Dpcd));
+ }
+ 
++void Ps5UsbcLogLivePipe1(_In_ BC250_DEVICE* Device)
++{
++    BC250_DISP_IO io;
++    unsigned long hp = 0ul, rl = 0ul, inuseHi = 0ul, inuseLo = 0ul;
++    unsigned long mc = 0ul, ms = 0ul, odmg = 0ul, otgb = 0ul;
++    if (!Device || !Device->Mmio || !Ps5UsbcIsActive(Device)) return;
++    UsbcMakeDispIo(Device, &io, 0ul);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_HUBP1_DCHUBP_CNTL, &hp);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_HUBPRET1_HUBPRET_READ_LINE_STATUS, &rl);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE_HIGH, &inuseHi);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE, &inuseLo);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_MPCC1_MPCC_CONTROL, &mc);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_MPCC1_MPCC_STATUS, &ms);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_ODM1_OPTC_INPUT_GLOBAL_CONTROL, &odmg);
++    (void)Bc250DispRead(&io, BC250_REG_DMU_OTG1_OTG_BLANK_CONTROL, &otgb);
++    GuardLog("usbc: live pipe1 hp=%08lX rl=%08lX inuse=%08lX%08lX mc=%08lX ms=%08lX odmg=%08lX otgb=%08lX",
++             hp, rl, inuseHi, inuseLo, mc, ms, odmg, otgb);
++}
++
+ #endif /* _KERNEL_MODE */
 diff --git a/driver/kmd/ps5_usbc_dp.h b/driver/kmd/ps5_usbc_dp.h
-index 8997479b..17c2f318 100644
+index 8997479b..8cecfbc1 100644
 --- a/driver/kmd/ps5_usbc_dp.h
 +++ b/driver/kmd/ps5_usbc_dp.h
-@@ -48,7 +48,7 @@ long Ps5UsbcHwSetVisibilityPipe1(BC250_DISP_IO* Io, int Visible);
+@@ -21,6 +21,7 @@
+ 
+ /* Pure-C helpers (host-testable without WDK). */
+ int Ps5UsbcReceiverPresent(const unsigned char* Dpcd, unsigned long Length);
++int Ps5UsbcLinkStatusHealthy(const unsigned char* LaneStatus, unsigned long Lanes);
+ unsigned long Ps5UsbcLinkBandwidthKhz(unsigned long RateCode, unsigned long Lanes);
+ int Ps5UsbcModeAllowed(const BC250_TARGET_TIMING* Timing, unsigned long MaxRateCode, unsigned long MaxLanes);
+ void Ps5UsbcResolveBindings(unsigned long Target0Src, unsigned long Target1Src,
+@@ -48,7 +49,7 @@ long Ps5UsbcHwSetVisibilityPipe1(BC250_DISP_IO* Io, int Visible);
  long Ps5UsbcHwReadScanLineOtg1(BC250_DISP_IO* Io, int* InVerticalBlank, unsigned long* ScanLine);
  long Ps5UsbcHwReadFrameCountOtg1(BC250_DISP_IO* Io, unsigned long* FrameCount);
  
@@ -815,7 +1078,7 @@ index 8997479b..17c2f318 100644
  struct _BC250_DEVICE;
  struct _BC250_ESCAPE_PS5_USBC;
  
-@@ -66,6 +66,7 @@ ULONG Ps5UsbcGetModes(_In_ const struct _BC250_DEVICE* Device,
+@@ -66,6 +67,7 @@ ULONG Ps5UsbcGetModes(_In_ const struct _BC250_DEVICE* Device,
                        _Out_writes_(Capacity) BC250_TARGET_TIMING* Out, ULONG Capacity);
  BOOLEAN Ps5UsbcGetActiveTiming(_In_ const struct _BC250_DEVICE* Device, _Out_ BC250_TARGET_TIMING* Out);
  BOOLEAN Ps5UsbcGetActiveSize(_In_ const struct _BC250_DEVICE* Device, _Out_ ULONG* Width, _Out_ ULONG* Height);
@@ -823,11 +1086,17 @@ index 8997479b..17c2f318 100644
  
  NTSTATUS Ps5UsbcCommitMode(_Inout_ struct _BC250_DEVICE* Device,
                             _In_ const BC250_TARGET_TIMING* Timing,
+@@ -83,4 +85,5 @@ NTSTATUS DcnReadFrameCountUsbc(_In_ const struct _BC250_DEVICE* Device, _Out_ UL
+ 
+ void Ps5UsbcFillEscapeStatus(_In_ const struct _BC250_DEVICE* Device,
+                              _Out_ struct _BC250_ESCAPE_PS5_USBC* Out);
++void Ps5UsbcLogLivePipe1(_In_ struct _BC250_DEVICE* Device);
+ #endif
 diff --git a/driver/kmd/regs.generated.h b/driver/kmd/regs.generated.h
-index b26162a3..450d5354 100644
+index b26162a3..de199f2f 100644
 --- a/driver/kmd/regs.generated.h
 +++ b/driver/kmd/regs.generated.h
-@@ -2530,9 +2530,22 @@ static const unsigned long g_AzIxWriteAllow[BC250_AZ_IX_WRITE_ALLOW_COUNT] = {
+@@ -2530,9 +2530,27 @@ static const unsigned long g_AzIxWriteAllow[BC250_AZ_IX_WRITE_ALLOW_COUNT] = {
  #define BC250_REG_DMU_FMT1_FMT_BIT_DEPTH_CONTROL 0x1356Cul
  #define BC250_REG_DMU_FMT1_FMT_CLAMP_CNTL 0x1357Cul
  #define BC250_REG_DMU_DPG1_DPG_CONTROL 0x135B8ul
@@ -844,17 +1113,35 @@ index b26162a3..450d5354 100644
 +#define BC250_REG_DMU_DIG1_DIG_FIFO_STATUS 0x158B8ul
 +#define BC250_REG_DMU_DP1_DP_DSC_CNTL 0x15C48ul
 +#define BC250_REG_DMU_DP1_DP_DSC_BYTES_PER_PIXEL 0x15C70ul
++#define BC250_REG_DMU_OTG1_OTG_GLOBAL_CONTROL0 0x14340ul
++#define BC250_REG_DMU_MPCC1_MPCC_STATUS 0x11D68ul
++#define BC250_REG_DMU_HUBPRET1_HUBPRET_READ_LINE_STATUS 0x0F03Cul
++#define BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE 0x0EF04ul
++#define BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE_HIGH 0x0EF08ul
  // and the OTG0 lock. Sorted, unique. Not a general or diagnostic write permission.
  #ifdef BC250_REGS_WITH_DISPLAY_TABLES
 -#define BC250_MMIO_DISPLAY_ALLOW_COUNT 490
-+#define BC250_MMIO_DISPLAY_ALLOW_COUNT 505
++#define BC250_MMIO_DISPLAY_ALLOW_COUNT 510
  static const unsigned long g_MmioDisplayAllow[BC250_MMIO_DISPLAY_ALLOW_COUNT] = {
      0x00400, 0x00424, 0x00490, 0x004C4, 0x004EC, 0x00500, 0x00510, 0x00514, 0x00518, 0x00584,
      0x0E714, 0x0E718, 0x0E720, 0x0E724, 0x0E728, 0x0E734, 0x0E738, 0x0E73C, 0x0E748, 0x0E74C,
-@@ -2557,17 +2570,18 @@ static const unsigned long g_MmioDisplayAllow[BC250_MMIO_DISPLAY_ALLOW_COUNT] =
-     0x10BFC, 0x10C00, 0x10C04, 0x10C2C, 0x10C30, 0x10C34, 0x10C38, 0x10C54, 0x10C58, 0x10C5C,
-     0x10C60, 0x10C64, 0x10C68, 0x10C70, 0x10C74, 0x10C78, 0x10C7C, 0x10C80, 0x10C84, 0x10C88,
-     0x10C8C, 0x10C90, 0x10C94, 0x10C98, 0x10CA0, 0x10CB4, 0x10CB8, 0x10CBC, 0x10CC0, 0x10CC4,
+@@ -2544,47 +2562,49 @@ static const unsigned long g_MmioDisplayAllow[BC250_MMIO_DISPLAY_ALLOW_COUNT] =
+     0x0EC3C, 0x0EC40, 0x0EC44, 0x0EC4C, 0x0EC60, 0x0EC64, 0x0EC68, 0x0EC6C, 0x0EC70, 0x0EC74,
+     0x0EC7C, 0x0ECA8, 0x0ECCC, 0x0EE04, 0x0EE08, 0x0EE0C, 0x0EE14, 0x0EE18, 0x0EE1C, 0x0EE20,
+     0x0EE24, 0x0EE28, 0x0EE2C, 0x0EE30, 0x0EE34, 0x0EE38, 0x0EE3C, 0x0EE40, 0x0EE48, 0x0EE8C,
+-    0x0EE90, 0x0EE98, 0x0EE9C, 0x0EED8, 0x0EEDC, 0x0EEE0, 0x0EF20, 0x0EF24, 0x0EF28, 0x0EF2C,
+-    0x0EF30, 0x0EF34, 0x0EF38, 0x0EF3C, 0x0EF40, 0x0EF88, 0x0EF8C, 0x0EF90, 0x0EF94, 0x0EF98,
+-    0x0EF9C, 0x0EFA0, 0x0EFA4, 0x0EFA8, 0x0EFAC, 0x0EFB0, 0x0EFB4, 0x0EFBC, 0x0EFD0, 0x0EFD4,
+-    0x0EFD8, 0x0EFDC, 0x0EFE0, 0x0EFE4, 0x0EFE8, 0x0EFEC, 0x0EFF4, 0x0F018, 0x0F01C, 0x0F050,
+-    0x0F054, 0x0F058, 0x0F05C, 0x0F060, 0x0F064, 0x0F06C, 0x0F4F4, 0x0F4F8, 0x0F4FC, 0x0F500,
+-    0x0F504, 0x0F508, 0x0F50C, 0x0F510, 0x0F51C, 0x0F71C, 0x106A8, 0x106AC, 0x106B0, 0x106B4,
+-    0x106B8, 0x106BC, 0x106C0, 0x106C4, 0x106C8, 0x106CC, 0x106D0, 0x106D4, 0x106D8, 0x106DC,
+-    0x106E0, 0x106E4, 0x106E8, 0x106EC, 0x106F0, 0x106F4, 0x106F8, 0x106FC, 0x10700, 0x10704,
+-    0x10708, 0x1070C, 0x10710, 0x10714, 0x10718, 0x1071C, 0x10720, 0x10724, 0x10728, 0x1072C,
+-    0x10768, 0x1076C, 0x107A0, 0x107DC, 0x1088C, 0x1099C, 0x10A80, 0x10BC0, 0x10BE8, 0x10BEC,
+-    0x10BFC, 0x10C00, 0x10C04, 0x10C2C, 0x10C30, 0x10C34, 0x10C38, 0x10C54, 0x10C58, 0x10C5C,
+-    0x10C60, 0x10C64, 0x10C68, 0x10C70, 0x10C74, 0x10C78, 0x10C7C, 0x10C80, 0x10C84, 0x10C88,
+-    0x10C8C, 0x10C90, 0x10C94, 0x10C98, 0x10CA0, 0x10CB4, 0x10CB8, 0x10CBC, 0x10CC0, 0x10CC4,
 -    0x10CCC, 0x10CD0, 0x10CD4, 0x10CD8, 0x10D14, 0x10D18, 0x10D4C, 0x10D88, 0x10E38, 0x10F34,
 -    0x10F48, 0x11024, 0x1102C, 0x117AC, 0x117B0, 0x117B4, 0x117B8, 0x117BC, 0x117C0, 0x117C4,
 -    0x117C8, 0x117CC, 0x117D0, 0x117D4, 0x117D8, 0x117DC, 0x117E0, 0x117E4, 0x117E8, 0x117EC,
@@ -864,41 +1151,70 @@ index b26162a3..450d5354 100644
 -    0x11D30, 0x11D34, 0x11D38, 0x11D3C, 0x11D40, 0x11D44, 0x11D48, 0x11D4C, 0x11D50, 0x11D54,
 -    0x11D58, 0x11D5C, 0x11D60, 0x11E08, 0x11E0C, 0x11E10, 0x11E14, 0x11E40, 0x12114, 0x121B8,
 -    0x122BC, 0x133FC, 0x13400, 0x13404, 0x13408, 0x1340C, 0x13410, 0x13414, 0x1341C, 0x13424,
--    0x13450, 0x13454, 0x13458, 0x1345C, 0x13460, 0x13464, 0x13468, 0x1346C, 0x13530, 0x13564,
++    0x0EE90, 0x0EE98, 0x0EE9C, 0x0EED8, 0x0EEDC, 0x0EEE0, 0x0EF04, 0x0EF08, 0x0EF20, 0x0EF24,
++    0x0EF28, 0x0EF2C, 0x0EF30, 0x0EF34, 0x0EF38, 0x0EF3C, 0x0EF40, 0x0EF88, 0x0EF8C, 0x0EF90,
++    0x0EF94, 0x0EF98, 0x0EF9C, 0x0EFA0, 0x0EFA4, 0x0EFA8, 0x0EFAC, 0x0EFB0, 0x0EFB4, 0x0EFBC,
++    0x0EFD0, 0x0EFD4, 0x0EFD8, 0x0EFDC, 0x0EFE0, 0x0EFE4, 0x0EFE8, 0x0EFEC, 0x0EFF4, 0x0F018,
++    0x0F01C, 0x0F03C, 0x0F050, 0x0F054, 0x0F058, 0x0F05C, 0x0F060, 0x0F064, 0x0F06C, 0x0F4F4,
++    0x0F4F8, 0x0F4FC, 0x0F500, 0x0F504, 0x0F508, 0x0F50C, 0x0F510, 0x0F51C, 0x0F71C, 0x106A8,
++    0x106AC, 0x106B0, 0x106B4, 0x106B8, 0x106BC, 0x106C0, 0x106C4, 0x106C8, 0x106CC, 0x106D0,
++    0x106D4, 0x106D8, 0x106DC, 0x106E0, 0x106E4, 0x106E8, 0x106EC, 0x106F0, 0x106F4, 0x106F8,
++    0x106FC, 0x10700, 0x10704, 0x10708, 0x1070C, 0x10710, 0x10714, 0x10718, 0x1071C, 0x10720,
++    0x10724, 0x10728, 0x1072C, 0x10768, 0x1076C, 0x107A0, 0x107DC, 0x1088C, 0x1099C, 0x10A80,
++    0x10BC0, 0x10BE8, 0x10BEC, 0x10BFC, 0x10C00, 0x10C04, 0x10C2C, 0x10C30, 0x10C34, 0x10C38,
++    0x10C54, 0x10C58, 0x10C5C, 0x10C60, 0x10C64, 0x10C68, 0x10C70, 0x10C74, 0x10C78, 0x10C7C,
++    0x10C80, 0x10C84, 0x10C88, 0x10C8C, 0x10C90, 0x10C94, 0x10C98, 0x10CA0, 0x10CB4, 0x10CB8,
++    0x10CBC, 0x10CC0, 0x10CC4, 0x10CCC, 0x10CD0, 0x10CD4, 0x10CD8, 0x10D14, 0x10D18, 0x10D4C,
++    0x10D88, 0x10E38, 0x10F30, 0x10F34, 0x10F48, 0x11024, 0x1102C, 0x117AC, 0x117B0, 0x117B4,
++    0x117B8, 0x117BC, 0x117C0, 0x117C4, 0x117C8, 0x117CC, 0x117D0, 0x117D4, 0x117D8, 0x117DC,
++    0x117E0, 0x117E4, 0x117E8, 0x117EC, 0x117F0, 0x117F4, 0x117F8, 0x117FC, 0x11800, 0x11804,
++    0x11808, 0x1180C, 0x11810, 0x11814, 0x11818, 0x1181C, 0x11820, 0x11824, 0x11828, 0x1182C,
++    0x11830, 0x11CC4, 0x11CC8, 0x11CCC, 0x11CD0, 0x11CD4, 0x11CD8, 0x11CDC, 0x11CE0, 0x11CE4,
++    0x11CE8, 0x11CEC, 0x11CF0, 0x11CFC, 0x11D30, 0x11D34, 0x11D38, 0x11D3C, 0x11D40, 0x11D44,
++    0x11D48, 0x11D4C, 0x11D50, 0x11D54, 0x11D58, 0x11D5C, 0x11D60, 0x11D68, 0x11E08, 0x11E0C,
++    0x11E10, 0x11E14, 0x11E40, 0x12114, 0x12124, 0x12128, 0x1212C, 0x12130, 0x121B8, 0x122BC,
++    0x12A10, 0x133FC, 0x13400, 0x13404, 0x13408, 0x1340C, 0x13410, 0x13414, 0x1341C, 0x13424,
+     0x13450, 0x13454, 0x13458, 0x1345C, 0x13460, 0x13464, 0x13468, 0x1346C, 0x13530, 0x13564,
 -    0x13568, 0x1356C, 0x1357C, 0x135B8, 0x13698, 0x13E28, 0x13E2C, 0x13E30, 0x13FA8, 0x13FAC,
-+    0x10CCC, 0x10CD0, 0x10CD4, 0x10CD8, 0x10D14, 0x10D18, 0x10D4C, 0x10D88, 0x10E38, 0x10F30,
-+    0x10F34, 0x10F48, 0x11024, 0x1102C, 0x117AC, 0x117B0, 0x117B4, 0x117B8, 0x117BC, 0x117C0,
-+    0x117C4, 0x117C8, 0x117CC, 0x117D0, 0x117D4, 0x117D8, 0x117DC, 0x117E0, 0x117E4, 0x117E8,
-+    0x117EC, 0x117F0, 0x117F4, 0x117F8, 0x117FC, 0x11800, 0x11804, 0x11808, 0x1180C, 0x11810,
-+    0x11814, 0x11818, 0x1181C, 0x11820, 0x11824, 0x11828, 0x1182C, 0x11830, 0x11CC4, 0x11CC8,
-+    0x11CCC, 0x11CD0, 0x11CD4, 0x11CD8, 0x11CDC, 0x11CE0, 0x11CE4, 0x11CE8, 0x11CEC, 0x11CF0,
-+    0x11CFC, 0x11D30, 0x11D34, 0x11D38, 0x11D3C, 0x11D40, 0x11D44, 0x11D48, 0x11D4C, 0x11D50,
-+    0x11D54, 0x11D58, 0x11D5C, 0x11D60, 0x11E08, 0x11E0C, 0x11E10, 0x11E14, 0x11E40, 0x12114,
-+    0x12124, 0x12128, 0x1212C, 0x12130, 0x121B8, 0x122BC, 0x12A10, 0x133FC, 0x13400, 0x13404,
-+    0x13408, 0x1340C, 0x13410, 0x13414, 0x1341C, 0x13424, 0x13450, 0x13454, 0x13458, 0x1345C,
-+    0x13460, 0x13464, 0x13468, 0x1346C, 0x13530, 0x13564, 0x13568, 0x1356C, 0x1357C, 0x135B8,
-+    0x13698, 0x13E28, 0x13E2C, 0x13E30, 0x13E68, 0x13E6C, 0x13E70, 0x13E7C, 0x13FA8, 0x13FAC,
-     0x13FB0, 0x13FB4, 0x13FB8, 0x13FBC, 0x13FC0, 0x13FC4, 0x13FCC, 0x13FD8, 0x13FDC, 0x13FE0,
-     0x13FE4, 0x13FE8, 0x14004, 0x14008, 0x14010, 0x14024, 0x14028, 0x14030, 0x14050, 0x14108,
-     0x14118, 0x1411C, 0x14120, 0x14124, 0x1412C, 0x14140, 0x1415C, 0x141A8, 0x141AC, 0x141B0,
-@@ -2580,11 +2594,12 @@ static const unsigned long g_MmioDisplayAllow[BC250_MMIO_DISPLAY_ALLOW_COUNT] =
-     0x15534, 0x15538, 0x1553C, 0x15540, 0x15544, 0x15548, 0x1554C, 0x15550, 0x155AC, 0x155BC,
-     0x15698, 0x1569C, 0x15720, 0x15724, 0x15728, 0x1572C, 0x15730, 0x15734, 0x15738, 0x15740,
-     0x15744, 0x15748, 0x1574C, 0x1575C, 0x15760, 0x15774, 0x15778, 0x157AC, 0x15830, 0x15834,
+-    0x13FB0, 0x13FB4, 0x13FB8, 0x13FBC, 0x13FC0, 0x13FC4, 0x13FCC, 0x13FD8, 0x13FDC, 0x13FE0,
+-    0x13FE4, 0x13FE8, 0x14004, 0x14008, 0x14010, 0x14024, 0x14028, 0x14030, 0x14050, 0x14108,
+-    0x14118, 0x1411C, 0x14120, 0x14124, 0x1412C, 0x14140, 0x1415C, 0x141A8, 0x141AC, 0x141B0,
+-    0x141B4, 0x141BC, 0x141C0, 0x141C4, 0x141D8, 0x141DC, 0x141E0, 0x141E4, 0x141E8, 0x141F4,
+-    0x14204, 0x14208, 0x14210, 0x14228, 0x14230, 0x1423C, 0x14248, 0x14268, 0x1426C, 0x14314,
+-    0x14318, 0x1431C, 0x14320, 0x14324, 0x14328, 0x1432C, 0x14330, 0x14D60, 0x14D64, 0x14D6C,
+-    0x14D70, 0x14D88, 0x14D8C, 0x14DB8, 0x14DBC, 0x14DC0, 0x14DC4, 0x14DC8, 0x14E78, 0x14F50,
+-    0x14F54, 0x14F58, 0x14F70, 0x14F74, 0x14F78, 0x15040, 0x15044, 0x15048, 0x1504C, 0x15050,
+-    0x15058, 0x150B0, 0x150B4, 0x150B8, 0x150BC, 0x150C0, 0x150C8, 0x154A0, 0x154B8, 0x15530,
+-    0x15534, 0x15538, 0x1553C, 0x15540, 0x15544, 0x15548, 0x1554C, 0x15550, 0x155AC, 0x155BC,
+-    0x15698, 0x1569C, 0x15720, 0x15724, 0x15728, 0x1572C, 0x15730, 0x15734, 0x15738, 0x15740,
+-    0x15744, 0x15748, 0x1574C, 0x1575C, 0x15760, 0x15774, 0x15778, 0x157AC, 0x15830, 0x15834,
 -    0x15838, 0x1583C, 0x158A0, 0x159BC, 0x159C0, 0x15A84, 0x15B20, 0x15B24, 0x15B28, 0x15B2C,
 -    0x15B30, 0x15B34, 0x15B38, 0x15B40, 0x15B44, 0x15B48, 0x15B4C, 0x15B5C, 0x15B60, 0x15B74,
 -    0x15B78, 0x15C30, 0x15C34, 0x15C38, 0x15C3C, 0x17640, 0x17650, 0x17774, 0x6C838, 0x6C9FC,
-+    0x15838, 0x1583C, 0x158A0, 0x158B8, 0x159BC, 0x159C0, 0x15A84, 0x15B20, 0x15B24, 0x15B28,
-+    0x15B2C, 0x15B30, 0x15B34, 0x15B38, 0x15B40, 0x15B44, 0x15B48, 0x15B4C, 0x15B5C, 0x15B60,
-+    0x15B74, 0x15B78, 0x15BAC, 0x15C30, 0x15C34, 0x15C38, 0x15C3C, 0x15C48, 0x15C70, 0x17640, 0x17650,
-+    0x17774, 0x6C838, 0x6C9F8, 0x6C9FC,
++    0x13568, 0x1356C, 0x1357C, 0x135B8, 0x13698, 0x13E28, 0x13E2C, 0x13E30, 0x13E68, 0x13E6C,
++    0x13E70, 0x13E7C, 0x13FA8, 0x13FAC, 0x13FB0, 0x13FB4, 0x13FB8, 0x13FBC, 0x13FC0, 0x13FC4,
++    0x13FCC, 0x13FD8, 0x13FDC, 0x13FE0, 0x13FE4, 0x13FE8, 0x14004, 0x14008, 0x14010, 0x14024,
++    0x14028, 0x14030, 0x14050, 0x14108, 0x14118, 0x1411C, 0x14120, 0x14124, 0x1412C, 0x14140,
++    0x1415C, 0x141A8, 0x141AC, 0x141B0, 0x141B4, 0x141BC, 0x141C0, 0x141C4, 0x141D8, 0x141DC,
++    0x141E0, 0x141E4, 0x141E8, 0x141F4, 0x14204, 0x14208, 0x14210, 0x14228, 0x14230, 0x1423C,
++    0x14248, 0x14268, 0x1426C, 0x14314, 0x14318, 0x1431C, 0x14320, 0x14324, 0x14328, 0x1432C,
++    0x14330, 0x14340, 0x14D60, 0x14D64, 0x14D6C, 0x14D70, 0x14D88, 0x14D8C, 0x14DB8, 0x14DBC,
++    0x14DC0, 0x14DC4, 0x14DC8, 0x14E78, 0x14F50, 0x14F54, 0x14F58, 0x14F70, 0x14F74, 0x14F78,
++    0x15040, 0x15044, 0x15048, 0x1504C, 0x15050, 0x15058, 0x150B0, 0x150B4, 0x150B8, 0x150BC,
++    0x150C0, 0x150C8, 0x154A0, 0x154B8, 0x15530, 0x15534, 0x15538, 0x1553C, 0x15540, 0x15544,
++    0x15548, 0x1554C, 0x15550, 0x155AC, 0x155BC, 0x15698, 0x1569C, 0x15720, 0x15724, 0x15728,
++    0x1572C, 0x15730, 0x15734, 0x15738, 0x15740, 0x15744, 0x15748, 0x1574C, 0x1575C, 0x15760,
++    0x15774, 0x15778, 0x157AC, 0x15830, 0x15834, 0x15838, 0x1583C, 0x158A0, 0x158B8, 0x159BC,
++    0x159C0, 0x15A84, 0x15B20, 0x15B24, 0x15B28, 0x15B2C, 0x15B30, 0x15B34, 0x15B38, 0x15B40,
++    0x15B44, 0x15B48, 0x15B4C, 0x15B5C, 0x15B60, 0x15B74, 0x15B78, 0x15BAC, 0x15C30, 0x15C34,
++    0x15C38, 0x15C3C, 0x15C48, 0x15C70, 0x17640, 0x17650, 0x17774, 0x6C838, 0x6C9F8, 0x6C9FC,
  };
 -#define BC250_MMIO_DISPLAY_WRITE_ALLOW_COUNT 437
-+#define BC250_MMIO_DISPLAY_WRITE_ALLOW_COUNT 452
++#define BC250_MMIO_DISPLAY_WRITE_ALLOW_COUNT 453
  static const unsigned long g_MmioDisplayWriteAllow[BC250_MMIO_DISPLAY_WRITE_ALLOW_COUNT] = {
      0x00400, 0x00490, 0x004C4, 0x00500, 0x00510, 0x00514, 0x00518, 0x00584, 0x0E714, 0x0E718,
      0x0E720, 0x0E724, 0x0E728, 0x0E734, 0x0E738, 0x0E73C, 0x0E748, 0x0E74C, 0x0E750, 0x0E75C,
-@@ -2595,40 +2610,42 @@ static const unsigned long g_MmioDisplayWriteAllow[BC250_MMIO_DISPLAY_WRITE_ALLO
+@@ -2595,40 +2615,42 @@ static const unsigned long g_MmioDisplayWriteAllow[BC250_MMIO_DISPLAY_WRITE_ALLO
      0x0EC2C, 0x0EC30, 0x0EC34, 0x0EC38, 0x0EC3C, 0x0EC40, 0x0EC44, 0x0EC4C, 0x0EC60, 0x0EC64,
      0x0EC68, 0x0EC6C, 0x0EC70, 0x0EC74, 0x0EC7C, 0x0ECA8, 0x0EE04, 0x0EE08, 0x0EE0C, 0x0EE14,
      0x0EE18, 0x0EE1C, 0x0EE20, 0x0EE24, 0x0EE28, 0x0EE2C, 0x0EE30, 0x0EE34, 0x0EE38, 0x0EE3C,
@@ -964,16 +1280,16 @@ index b26162a3..450d5354 100644
 +    0x14124, 0x1412C, 0x14140, 0x141A8, 0x141AC, 0x141B0, 0x141B4, 0x141BC, 0x141C0, 0x141C4,
 +    0x141D8, 0x141DC, 0x141E0, 0x141E4, 0x141E8, 0x141F4, 0x14204, 0x14208, 0x14210, 0x14228,
 +    0x14230, 0x1423C, 0x14248, 0x14268, 0x1426C, 0x14314, 0x14318, 0x1431C, 0x14320, 0x14324,
-+    0x14328, 0x1432C, 0x14330, 0x14D60, 0x14D64, 0x14D88, 0x14D8C, 0x14DB8, 0x14DBC, 0x14DC0,
-+    0x14DC4, 0x14DC8, 0x14E78, 0x14F54, 0x14F58, 0x14F74, 0x14F78, 0x15040, 0x15044, 0x15048,
-+    0x1504C, 0x15058, 0x150B0, 0x150B4, 0x150B8, 0x150BC, 0x150C0, 0x150C8, 0x154A0, 0x15530,
-+    0x15534, 0x15538, 0x1553C, 0x15540, 0x15544, 0x15548, 0x1554C, 0x15550, 0x155AC, 0x155BC,
-+    0x15698, 0x1569C, 0x15720, 0x15724, 0x15728, 0x1572C, 0x15730, 0x15734, 0x15738, 0x15740,
-+    0x15744, 0x15748, 0x1574C, 0x1575C, 0x15760, 0x15774, 0x15778, 0x157AC, 0x15830, 0x15834,
-+    0x15838, 0x1583C, 0x158A0, 0x158B8, 0x159BC, 0x159C0, 0x15A84, 0x15B20, 0x15B24, 0x15B28,
-+    0x15B2C, 0x15B30, 0x15B34, 0x15B38, 0x15B40, 0x15B44, 0x15B48, 0x15B4C, 0x15B5C, 0x15B60,
-+    0x15B74, 0x15B78, 0x15BAC, 0x15C30, 0x15C34, 0x15C38, 0x15C3C, 0x15C48, 0x15C70, 0x17640, 0x17650,
-+    0x17774,
++    0x14328, 0x1432C, 0x14330, 0x14340, 0x14D60, 0x14D64, 0x14D88, 0x14D8C, 0x14DB8, 0x14DBC,
++    0x14DC0, 0x14DC4, 0x14DC8, 0x14E78, 0x14F54, 0x14F58, 0x14F74, 0x14F78, 0x15040, 0x15044,
++    0x15048, 0x1504C, 0x15058, 0x150B0, 0x150B4, 0x150B8, 0x150BC, 0x150C0, 0x150C8, 0x154A0,
++    0x15530, 0x15534, 0x15538, 0x1553C, 0x15540, 0x15544, 0x15548, 0x1554C, 0x15550, 0x155AC,
++    0x155BC, 0x15698, 0x1569C, 0x15720, 0x15724, 0x15728, 0x1572C, 0x15730, 0x15734, 0x15738,
++    0x15740, 0x15744, 0x15748, 0x1574C, 0x1575C, 0x15760, 0x15774, 0x15778, 0x157AC, 0x15830,
++    0x15834, 0x15838, 0x1583C, 0x158A0, 0x158B8, 0x159BC, 0x159C0, 0x15A84, 0x15B20, 0x15B24,
++    0x15B28, 0x15B2C, 0x15B30, 0x15B34, 0x15B38, 0x15B40, 0x15B44, 0x15B48, 0x15B4C, 0x15B5C,
++    0x15B60, 0x15B74, 0x15B78, 0x15BAC, 0x15C30, 0x15C34, 0x15C38, 0x15C3C, 0x15C48, 0x15C70,
++    0x17640, 0x17650, 0x17774,
  };
  #endif
 diff --git a/driver/kmd/set_timings.c b/driver/kmd/set_timings.c
@@ -1004,8 +1320,69 @@ index 08f98ebc..b8ca132e 100644
                          pathRes.Outcome = BC250_PATH_TIMING;
                      } else {
                          pathRes.Outcome = BC250_PATH_REFUSED;
+diff --git a/driver/kmd/test/ps5_usbc_dp_test.c b/driver/kmd/test/ps5_usbc_dp_test.c
+index c2031661..6fbda86a 100644
+--- a/driver/kmd/test/ps5_usbc_dp_test.c
++++ b/driver/kmd/test/ps5_usbc_dp_test.c
+@@ -410,6 +410,48 @@ static void test_allowlists(void)
+     for (i = 0; i < sizeof(ro_regs) / sizeof(ro_regs[0]); i++) {
+         assert(Bc250DispReadAllowed(ro_regs[i]) == 1);
+     }
++    /* Regression check: DP1_DP_DPHY_SCRAM_CNTL bit 0 is DPHY_SCRAMBLER_DIS, bit 4 is ADVANCE.
++     * Programmed value must keep DIS=0, ADVANCE=1, BS_COUNT=0x1FF (0x0001FF10), never 0x0001FF01. */
++    assert(DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_DIS_MASK == 0x1ul);
++    assert(DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_ADVANCE_MASK == 0x10ul);
++    assert(Bc250DispReadAllowed(BC250_REG_DMU_DP1_DP_DPHY_SCRAM_CNTL) == 1);
++    assert(Bc250DispWriteAllowed(BC250_REG_DMU_DP1_DP_DPHY_SCRAM_CNTL) == 1);
++    {
++        unsigned long scramVal = DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_ADVANCE_MASK |
++            (0x1FFul << DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_BS_COUNT__SHIFT);
++        assert((scramVal & DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_DIS_MASK) == 0ul);
++        assert((scramVal & DP1_DP_DPHY_SCRAM_CNTL__DPHY_SCRAMBLER_ADVANCE_MASK) != 0ul);
++        assert(scramVal == 0x0001FF10ul);
++    }
++    /* Regression check: Pipe 1 OTG_GLOBAL_CONTROL0 lock select + status read-only allowlists
++     * and MPCC_MODE=2 (TOP_LAYER_ONLY = 0xFFFF0422) when MPCC1_MPCC_BOT_SEL=0xF. */
++    assert(Bc250DispReadAllowed(BC250_REG_DMU_OTG1_OTG_GLOBAL_CONTROL0) == 1);
++    assert(Bc250DispWriteAllowed(BC250_REG_DMU_OTG1_OTG_GLOBAL_CONTROL0) == 1);
++    assert((1ul << OTG0_OTG_GLOBAL_CONTROL0__OTG_MASTER_UPDATE_LOCK_SEL__SHIFT) == 0x02000000ul);
++    assert(Bc250DispReadAllowed(BC250_REG_DMU_MPCC1_MPCC_STATUS) == 1);
++    assert(Bc250DispReadAllowed(BC250_REG_DMU_HUBPRET1_HUBPRET_READ_LINE_STATUS) == 1);
++    assert(Bc250DispReadAllowed(BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE) == 1);
++    assert(Bc250DispReadAllowed(BC250_REG_DMU_HUBPREQ1_DCSURF_SURFACE_EARLIEST_INUSE_HIGH) == 1);
++    assert((0xFFFF0422ul & MPCC0_MPCC_CONTROL__MPCC_MODE_MASK) == 2ul);
++}
++
++static void test_link_status_health(void)
++{
++    static const unsigned char ok4[3] = { 0x77u, 0x77u, 0x01u };
++    static const unsigned char ok2[3] = { 0x77u, 0x00u, 0x01u };
++    static const unsigned char ok1[3] = { 0x07u, 0x00u, 0x01u };
++    static const unsigned char drop_lane3[3] = { 0x77u, 0x67u, 0x01u };
++    static const unsigned char no_align[3] = { 0x77u, 0x77u, 0x00u };
++    static const unsigned char zero[3] = { 0x00u, 0x00u, 0x00u };
++    assert(Ps5UsbcLinkStatusHealthy(ok4, 4ul) == 1);
++    assert(Ps5UsbcLinkStatusHealthy(ok2, 2ul) == 1);
++    assert(Ps5UsbcLinkStatusHealthy(ok1, 1ul) == 1);
++    assert(Ps5UsbcLinkStatusHealthy(drop_lane3, 4ul) == 0);
++    assert(Ps5UsbcLinkStatusHealthy(drop_lane3, 2ul) == 1);
++    assert(Ps5UsbcLinkStatusHealthy(no_align, 4ul) == 0);
++    assert(Ps5UsbcLinkStatusHealthy(zero, 4ul) == 0);
++    assert(Ps5UsbcLinkStatusHealthy(ok4, 3ul) == 0);
++    assert(Ps5UsbcLinkStatusHealthy(NULL, 4ul) == 0);
+ }
+ 
+ int main(void)
+@@ -419,6 +461,7 @@ int main(void)
+     test_topologies();
+     test_pipe1_and_aux1();
+     test_allowlists();
++    test_link_status_health();
+     printf("ps5_usbc_dp_test: ALL PASSED (target0_writes=0, aux1_ignore_hpd toggled+restored, allowlists OK)\n");
+     return 0;
+ }
 diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
-index 30ea4599..b5e0f46f 100644
+index 30ea4599..9be4c057 100644
 --- a/driver/kmd/wddm.c
 +++ b/driver/kmd/wddm.c
 @@ -406,6 +406,10 @@ typedef struct _BC250_WDDM_OBJECT {
@@ -1057,7 +1434,7 @@ index 30ea4599..b5e0f46f 100644
      if (p < BC250_WDDM_VSYNC_MIN_100NS) p = BC250_WDDM_VSYNC_MIN_100NS;
      if (p > BC250_WDDM_VSYNC_MAX_100NS) p = BC250_WDDM_VSYNC_MAX_100NS;
      return p;
-@@ -3895,6 +3907,18 @@ static void WddmSource1VSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_
+@@ -3895,6 +3907,19 @@ static void WddmSource1VSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_
      UNREFERENCED_PARAMETER(Arg2);
      if (device == NULL || (wddm = (BC250_WDDM*)device->Wddm) == NULL) return;
      if (WddmStopping(wddm) || !Ps5UsbcIsActive(device)) return;
@@ -1066,6 +1443,7 @@ index 30ea4599..b5e0f46f 100644
 +        GuardLog("usbc: FIRST LIVE FLIP! flips=%ld card=0x%llX phys=0x%llX pitch=%lu",
 +                 InterlockedCompareExchange(&wddm->Source1Flips, 0, 0),
 +                 wddm->Source1LastCard, wddm->Source1LastPhys, wddm->Source1LastPitch);
++        Ps5UsbcLogLivePipe1(device);
 +    }
 +    if (InterlockedCompareExchange(&wddm->Source1FlipFails, 0, 0) > 0 &&
 +        InterlockedCompareExchange(&wddm->Source1FailLogged, 1, 0) == 0) {
@@ -1076,7 +1454,7 @@ index 30ea4599..b5e0f46f 100644
      wddm->Source1VSyncLast = KeQueryPerformanceCounter(&wddm->Source1VSyncFrequency);
      if (!InterlockedCompareExchange(&wddm->Source1VSyncEnabled, 0, 0) &&
          !InterlockedCompareExchange(&wddm->Source1FlipPending, 0, 0)) return;
-@@ -3983,6 +4007,8 @@ static void WddmSource1VSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
+@@ -3983,13 +4008,24 @@ static void WddmSource1VSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
          } else {
              WddmSource1VSyncCancel(wddm);
          }
@@ -1085,7 +1463,24 @@ index 30ea4599..b5e0f46f 100644
      }
      KeReleaseSpinLock(&wddm->Lock, irql);
  }
-@@ -7174,7 +7200,10 @@ static void Ps5HpCheckTaken(BC250_DEVICE* Device, ULONG NewId)
+ 
+ void WddmSource1Visibility(_Inout_ BC250_DEVICE* Device, BOOLEAN Visible)
+ {
+-    if (Visible) WddmSource1VSyncArm(Device, TRUE);
++    if (Visible) {
++        WddmSource1VSyncArm(Device, TRUE);
++    } else if (Device != NULL && Device->Wddm != NULL) {
++        BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
++        /* Never clear Source1FlipPending here: an owed flip/MPO3 present must still
++         * retire via software VSync (otherwise dxgkrnl stalls 20 s and triggers TDR). */
++        InterlockedExchange(&wddm->Source1FlipLogged, 0);
++        InterlockedExchange(&wddm->Source1FailLogged, 0);
++        InterlockedExchange(&wddm->Source1Flips, 0);
++    }
+ }
+ #endif
+ 
+@@ -7174,7 +7210,10 @@ static void Ps5HpCheckTaken(BC250_DEVICE* Device, ULONG NewId)
      USHORT h, v;
      NTSTATUS st, off, on;
      if (from == ~0ul || from == NewId || !Ps5HpVerdict(&a)) return;
@@ -1097,7 +1492,7 @@ index 30ea4599..b5e0f46f 100644
      if (KeWaitForSingleObject(&g_Ps5Hp.Stop, Executive, KernelMode, FALSE, &wait) != STATUS_TIMEOUT) return;
      if (!Ps5HpVerdict(&b) || b.ProgSeq != a.ProgSeq) return;   /* another program came in between: not ours to judge */
      GuardPs5Note(L"VerdictEchoes", b.ProgEchoes);
-@@ -7260,9 +7289,13 @@ static void Ps5HpOnRequest(BC250_DEVICE* Device)
+@@ -7260,9 +7299,13 @@ static void Ps5HpOnRequest(BC250_DEVICE* Device)
      GuardPs5Note(L"RealModeStatus", (ULONG)status);
      if (NT_SUCCESS(status)) {
          /* Windows committed this mode itself (Settings): no replug - after one dxgkrnl restores the mode saved for the monitor
@@ -1114,7 +1509,7 @@ index 30ea4599..b5e0f46f 100644
          if (status == STATUS_SUCCESS) Ps5HpCheckTaken(Device, (ULONG)id);   /* 0.7.216.1239 */
          return;
      }
-@@ -8010,6 +8043,15 @@ static NTSTATUS Bc250WddmGetStandardAllocationDriverData(_In_ const HANDLE hAdap
+@@ -8010,6 +8053,15 @@ static NTSTATUS Bc250WddmGetStandardAllocationDriverData(_In_ const HANDLE hAdap
              request.Width = pData->pCreateSharedPrimarySurfaceData->Width;
              request.Height = pData->pCreateSharedPrimarySurfaceData->Height;
              request.Format = (ULONG)pData->pCreateSharedPrimarySurfaceData->Format;
@@ -1130,7 +1525,7 @@ index 30ea4599..b5e0f46f 100644
          }
          break;
      case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
-@@ -8383,6 +8425,28 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
+@@ -8383,6 +8435,28 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
      // display pipeline, which is what moves it out of the shared aperture below.
      object->ScanoutRequested = (BOOLEAN)(!gdiType && call->Scanout);
      object->CrossAdapter = (BOOLEAN)(WddmGdiCrossAdapterType(gdiType) || (!gdiType && call->CrossAdapter));
@@ -1159,7 +1554,7 @@ index 30ea4599..b5e0f46f 100644
      // WDK26100: standard texture/staging/lookup surfaces are GPU-only;
      // CPU staging and cross-adapter surfaces use coherent aperture. Legacy type0 keeps its policy.
      info->hAllocation = object;
-@@ -8429,6 +8493,41 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
+@@ -8429,6 +8503,41 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
      // hAllocation behind. The values are the ones Bc250Lb7aAdmit computed above for a type-0 blob, and
      // the gdi-admission gate asserts that equality for every record shape.
      if (!gdiType) policy = call->RecordPolicy;
@@ -1201,7 +1596,7 @@ index 30ea4599..b5e0f46f 100644
      // BD-296 part (b): with the CPU compositor reported for this start (WddmDesktopCompositorEscape), a standard
      // texture gets the type 2 placement, the aperture with a cached CPU view, so that the CPU UMD can map the window
      // contents that GDI draws into it. Only the placement changes: the object keeps type 1 and its LB7A blob, and the
-@@ -8695,6 +8794,48 @@ static NTSTATUS Bc250WddmDescribeAllocation(_In_ const HANDLE hAdapter,
+@@ -8695,6 +8804,48 @@ static NTSTATUS Bc250WddmDescribeAllocation(_In_ const HANDLE hAdapter,
      if (object == NULL) return STATUS_INVALID_PARAMETER;
      // A cross-adapter buffer has no display signal behind it; every other allocation gets the answer of the primary.
      if (WddmDescribeCrossAdapter(hAdapter, object, pDescribeAllocation, &status)) return status;
@@ -1250,7 +1645,7 @@ index 30ea4599..b5e0f46f 100644
      if (ConnectorIsEnabled(device)) {
          status=ConnectorLinkCurrentSignal(device,&signal);
          if (!NT_SUCCESS(status)) return status;
-@@ -14464,19 +14605,35 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
+@@ -14464,19 +14615,35 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
      if (EffectiveImmediate != NULL) *EffectiveImmediate = FALSE;
  #if defined(BC250_PS5)
      if (pSetVidPnSourceAddress->VidPnSourceId == 1) {
@@ -1293,7 +1688,7 @@ index 30ea4599..b5e0f46f 100644
          if (pSetVidPnSourceAddress->hAllocation != NULL) {
              BC250_SCANOUT_CANDIDATE cand;
              if (WddmScanoutDescribe(pSetVidPnSourceAddress->hAllocation, &cand)) {
-@@ -14486,20 +14643,37 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
+@@ -14486,20 +14653,37 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
              }
          }
          if (pitch == 0) {
@@ -1335,7 +1730,7 @@ index 30ea4599..b5e0f46f 100644
          }
          return st1;
      }
-@@ -14519,6 +14693,24 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
+@@ -14519,6 +14703,24 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
          InterlockedIncrement(&wddm->FlipsAboveDispatch);
          (void)WddmFlipLocked(&flip);
          if (EffectiveImmediate != NULL) *EffectiveImmediate = flip.EffectiveImmediate;
@@ -1360,7 +1755,7 @@ index 30ea4599..b5e0f46f 100644
          return flip.Result;
      }
      {
-@@ -14574,10 +14766,13 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
+@@ -14574,10 +14776,13 @@ static NTSTATUS WddmFlipEntryEx(_In_ const HANDLE hAdapter,
          int pipe0 = 0, pipe1 = 0;
          Ps5UsbcResolveBindings(device->Target0SourceId, device->Target1SourceId, 0u, &pipe0, &pipe1);
          if (pipe1) {
@@ -1377,7 +1772,7 @@ index 30ea4599..b5e0f46f 100644
                  wddm->Source1PrimaryAddress = wddm->PrimaryAddress;
                  InterlockedExchange(&wddm->Source1FlipPending, 1);
                  WddmSource1VSyncArm(device, TRUE);
-@@ -14732,6 +14927,15 @@ static void WddmMpo3PlaneOf(_In_ BC250_DEVICE* Device, UINT PlaneCount, UINT Sou
+@@ -14732,6 +14937,15 @@ static void WddmMpo3PlaneOf(_In_ BC250_DEVICE* Device, UINT PlaneCount, UINT Sou
      }
      P->ModeWidth = DisplaySourceWidth(Device);
      P->ModeHeight = DisplaySourceHeight(Device);
@@ -1393,7 +1788,7 @@ index 30ea4599..b5e0f46f 100644
      P->AllowHdr10 = (Bc250DcnCapsHdr10(Bc250DcnCapsForPciId(Device->PciId)) &&
                       InterlockedCompareExchange(&Device->CommittedHdr10, 0, 0) != 0) ? 1u : 0u;
  }
-@@ -14810,10 +15014,14 @@ static NTSTATUS Bc250WddmGetMultiplaneOverlayCaps(_In_ const HANDLE hAdapter,
+@@ -14810,10 +15024,14 @@ static NTSTATUS Bc250WddmGetMultiplaneOverlayCaps(_In_ const HANDLE hAdapter,
      // request this adapter cannot answer, and the set-address flip of the same family refuses it the same way.
  #if defined(BC250_PS5)
      if (pCaps->VidPnSourceId == 1 && Ps5UsbcEnabled(device)) {
@@ -1408,7 +1803,7 @@ index 30ea4599..b5e0f46f 100644
          WddmMpoCapsFactor(&pCaps->MaxStretchFactor, BC250_WDDM_MPO_ONE_BITS);
          WddmMpoCapsFactor(&pCaps->MaxShrinkFactor, BC250_WDDM_MPO_ONE_BITS);
          return STATUS_SUCCESS;
-@@ -15137,27 +15345,59 @@ static NTSTATUS Bc250WddmCheckMultiPlaneOverlaySupport3(_In_ const HANDLE hAdapt
+@@ -15137,27 +15355,59 @@ static NTSTATUS Bc250WddmCheckMultiPlaneOverlaySupport3(_In_ const HANDLE hAdapt
  #endif
      if (pCheck->PlaneCount != 0 && pCheck->ppPlanes != NULL && pCheck->ppPlanes[0] != NULL) {
          p = pCheck->ppPlanes[0];
@@ -1489,6 +1884,41 @@ index 30ea4599..b5e0f46f 100644
      }
      InterlockedIncrement(&wddm->Mpo3Checks[verdict]);
      pCheck->Supported = verdict == BC250_MPO3_OK ? TRUE : FALSE;
+diff --git a/driver/shim/bc250_dcn201_pipe.c b/driver/shim/bc250_dcn201_pipe.c
+index e794618f..07580ac8 100644
+--- a/driver/shim/bc250_dcn201_pipe.c
++++ b/driver/shim/bc250_dcn201_pipe.c
+@@ -515,6 +515,17 @@ long Bc250Dcn201RequestorPipeLocked(BC250_DISP_IO* io,unsigned hubp,const BC250_
+     return a.status;
+ }
+ 
++long Bc250Dcn201RaiseWatermarks(BC250_DISP_IO* io,const BC250_DML201_PLAN* p,unsigned int refKhz)
++{
++    struct access a;BC250_DCN201_CLOCKS clocks;
++    if(!initialize(&a,io) || !p)return BC250_DISP_STATUS_INVALID;
++    memset(&clocks,0,sizeof(clocks));clocks.DchubRefClockKhz=refKhz;
++    a.status=validatePlane(&a,p,&clocks);if(a.status<0)return a.status;
++    a.hubp=0;
++    programWatermarks(&a,p,&clocks,1);
++    return a.status;
++}
++
+ static int sameOutput(const display_pipe_dest_params_st* x,const display_pipe_dest_params_st* y)
+ {
+     display_pipe_dest_params_st a=*x,b=*y;
+diff --git a/driver/shim/bc250_dcn201_pipe.h b/driver/shim/bc250_dcn201_pipe.h
+index aae0ff71..4fadde0d 100644
+--- a/driver/shim/bc250_dcn201_pipe.h
++++ b/driver/shim/bc250_dcn201_pipe.h
+@@ -63,6 +63,8 @@ long Bc250Dcn201RequestorPipeCompare(BC250_DISP_IO* Io, unsigned int Hubp, const
+     unsigned int DchubRefClockKhz, BC250_DCN201_REQUESTOR_DIFF* Out);
+ long Bc250Dcn201RequestorPipeLocked(BC250_DISP_IO* Io, unsigned int Hubp, const BC250_DML201_PLAN* Plan,
+     unsigned int DchubRefClockKhz, BC250_DCN201_REQUESTOR_SAVE* Save);
++// Raise-only DCHUBBUB watermark update for Pipe 1 bringup (never lowers Pipe 0 watermarks).
++long Bc250Dcn201RaiseWatermarks(BC250_DISP_IO* Io, const BC250_DML201_PLAN* Plan, unsigned int DchubRefClockKhz);
+ // Writes the fields of Save back in their order, under the same lock. A field of a register that the setter wrote
+ // whole is written whole; any other field is read, modified and written. The watermarks stay.
+ long Bc250Dcn201RequestorRestoreLocked(BC250_DISP_IO* Io, const BC250_DCN201_REQUESTOR_SAVE* Save);
 -- 
 2.47.3
 
