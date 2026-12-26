@@ -1,0 +1,41 @@
+From: PSWloader <pswloader@users.noreply.github.com>
+Subject: [PATCH] ps5: fix 4K120/4K100 FRL hardware cursor and DLG prepare (GitHub #132)
+
+Bc250OptcReadTiming caps pixelKhz at BC250_DP_MAX_PIXEL_KHZ (1080000 kHz),
+so Ps5DlgPrepare and ModesetPs5CursorReady both failed with
+BC250_DISP_STATUS_INVALID on 3840x2160@120Hz / @100Hz (1188000 kHz) modes,
+leaving the hardware cursor disabled and invisible after mode switch.
+
+Pass BC250_DP_MAX_PIXEL_KHZ for the read-only OPTC timing query when
+1080000 < pixelKhz <= 1200000 and restore the true pixelKhz immediately
+before calling Bc250Dml201PlanSplit (which accepts up to 1200000 kHz)
+and DcnCursorPipeReady.
+---
+diff --git a/driver/kmd/modeset.c b/driver/kmd/modeset.c
+index d0421c8ae..5eea6b842 100644
+--- a/driver/kmd/modeset.c
++++ b/driver/kmd/modeset.c
+@@ -242,8 +242,10 @@ static void Ps5DlgPrepare(_Inout_ BC250_DEVICE* Device)
+     d->Mode = mode; d->Ready = d->ScaledValid = FALSE;
+     RtlZeroMemory(diff, sizeof(diff));
+     if (mode == 1) { ModesetLockRelease(m); GuardLog("ps5 dlg: off (Ps5DlgMode 1): scaler only"); return; }
++    const ULONG readKhz = (pixelKhz > BC250_DP_MAX_PIXEL_KHZ && pixelKhz <= 1200000ul) ? BC250_DP_MAX_PIXEL_KHZ : pixelKhz;
+     IoOpen(Device, &io, 0);
+-    status = pixelKhz ? Bc250OptcReadTiming(&io, pixelKhz, &t) : BC250_DISP_STATUS_INVALID;
++    status = pixelKhz ? Bc250OptcReadTiming(&io, readKhz, &t) : BC250_DISP_STATUS_INVALID;
++    if (status >= 0) t.PixelClockKhz = pixelKhz;
+     if (status >= 0) status = Bc250DispRead(&io, 0x0EB1Cul, &pitch);
+     if (status >= 0) {
+         BC250_DML201_INPUT* in = &d->Timing;
+@@ -311,8 +313,10 @@ static void ModesetPs5CursorReady(_Inout_ BC250_DEVICE* Device)
+     RtlZeroMemory(plan, sizeof(plan));
+     work = ExAllocatePool2(POOL_FLAG_NON_PAGED, Bc250Dml201WorkspaceSize(), PS5_DLG_TAG);
+     if (work == NULL) { GuardLog("cursor: ps5 ready skipped (no DML workspace)"); return; }
++    const ULONG readKhz = (pixelKhz > BC250_DP_MAX_PIXEL_KHZ && pixelKhz <= 1200000ul) ? BC250_DP_MAX_PIXEL_KHZ : pixelKhz;
+     IoOpen(Device, &io, 0);
+-    status = Bc250OptcReadTiming(&io, pixelKhz, &t);
++    status = Bc250OptcReadTiming(&io, readKhz, &t);
++    if (status >= 0) t.PixelClockKhz = pixelKhz;
+     if (status >= 0) status = Bc250DispRead(&io, 0x0EB1Cul, &pitch);
+     if (status >= 0) {
+         RtlZeroMemory(&in, sizeof(in));

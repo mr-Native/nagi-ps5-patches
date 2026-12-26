@@ -1,0 +1,1040 @@
+From 7bfe7820e41802547e52326ae00522b4f59de612 Mon Sep 17 00:00:00 2001
+From: PSWloader Build <build@localhost>
+Date: Fri, 25 Dec 2026 19:29:51 +0100
+Subject: [PATCH] mft-h264: multi-slice parallel CAVLC, 64-bit BitWriter, and
+ zero-copy readback
+
+- Replace 8-bit BitWriter accumulator with 64-bit word-flushing writer and
+  intrinsic _BitScanReverse/__builtin_clz UE coding, plus pre-reserved EmitNal.
+- Support horizontal multi-slice encoding (first_mb_in_slice, SliceWriter::BeginSlice)
+  with reusable neighbor buffers and zero-block fast paths.
+- Skip unused release GPU timestamp queries and add zero-copy mapped staging
+  readback (CollectMappedBegin/CollectMappedEnd) for non-lab builds.
+- Add a persistent KERNEL32 worker pool in Encoder (up to 8 slices on P frames
+  with deblocking disabled) and disable serial deblocking in low-latency mode.
+---
+ driver/umd/mft-h264/src/bitwriter.h      |  95 ++++++----
+ driver/umd/mft-h264/src/encoder.cpp      | 210 +++++++++++++++++++++--
+ driver/umd/mft-h264/src/encoder.h        |  42 +++++
+ driver/umd/mft-h264/src/gpu_pipeline.cpp |  79 +++++++++
+ driver/umd/mft-h264/src/gpu_pipeline.h   |   9 +
+ driver/umd/mft-h264/src/h264_cavlc.cpp   | 133 ++++++++------
+ driver/umd/mft-h264/src/h264_cavlc.h     |  19 +-
+ driver/umd/mft-h264/src/h264_syntax.cpp  |   2 +-
+ driver/umd/mft-h264/src/h264_syntax.h    |   1 +
+ 9 files changed, 485 insertions(+), 105 deletions(-)
+
+diff --git a/driver/umd/mft-h264/src/bitwriter.h b/driver/umd/mft-h264/src/bitwriter.h
+index a4da6ea30..3d9ff599c 100644
+--- a/driver/umd/mft-h264/src/bitwriter.h
++++ b/driver/umd/mft-h264/src/bitwriter.h
+@@ -6,6 +6,9 @@
+ #pragma once
+ #include <stdint.h>
+ #include <vector>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
+ 
+ namespace bc250h264 {
+ 
+@@ -14,47 +17,66 @@ public:
+     void Clear()
+     {
+         m_bytes.clear();
+-        m_acc = 0;
+-        m_accBits = 0;
++        m_buf = 0;
++        m_bits = 0;
++    }
++
++    void Reserve(size_t bytes)
++    {
++        m_bytes.reserve(bytes);
+     }
+ 
+     // Writes the low n bits of value, most significant first. n <= 32.
+     void U(uint32_t n, uint32_t value)
+     {
+-        while (n > 0) {
+-            uint32_t take = n < (8u - m_accBits) ? n : (8u - m_accBits);
+-            uint32_t shift = n - take;
+-            uint32_t bits = (value >> shift) & ((1u << take) - 1u);
+-            m_acc = static_cast<uint8_t>((m_acc << take) | bits);
+-            m_accBits += take;
+-            n -= take;
+-            if (m_accBits == 8) {
+-                m_bytes.push_back(m_acc);
+-                m_acc = 0;
+-                m_accBits = 0;
+-            }
++        if (n == 0u) {
++            return;
++        }
++        const uint64_t v = (n == 32u)
++            ? static_cast<uint64_t>(value)
++            : (static_cast<uint64_t>(value) & ((1ULL << n) - 1ULL));
++        m_buf = (m_buf << n) | v;
++        m_bits += n;
++        if (m_bits >= 32u) {
++            m_bits -= 32u;
++            const uint32_t w = static_cast<uint32_t>(m_buf >> m_bits);
++            const size_t sz = m_bytes.size();
++            m_bytes.resize(sz + 4u);
++            uint8_t* p = m_bytes.data() + sz;
++            p[0] = static_cast<uint8_t>(w >> 24);
++            p[1] = static_cast<uint8_t>(w >> 16);
++            p[2] = static_cast<uint8_t>(w >> 8);
++            p[3] = static_cast<uint8_t>(w);
+         }
+     }
+ 
+-    void Flag(bool v) { U(1, v ? 1u : 0u); }
++    void Flag(bool v) { U(1u, v ? 1u : 0u); }
+ 
+     // ue(v), clause 9.1. codeNum must be < 2^31 - 1.
+     void UE(uint32_t codeNum)
+     {
+-        uint32_t v = codeNum + 1;
+-        uint32_t len = 0;
+-        while ((v >> len) > 1u) {
+-            ++len;
++        const uint32_t v = codeNum + 1u;
++        uint32_t len = 0u;
++#if defined(_MSC_VER)
++        unsigned long idx = 0;
++        _BitScanReverse(&idx, v);
++        len = static_cast<uint32_t>(idx);
++#else
++        len = 31u - static_cast<uint32_t>(__builtin_clz(v));
++#endif
++        if (len < 16u) {
++            U(2u * len + 1u, v);
++        } else {
++            U(len, 0u);
++            U(len + 1u, v);
+         }
+-        U(len, 0);
+-        U(len + 1, v);
+     }
+ 
+     // se(v), clause 9.1.1.
+     void SE(int32_t value)
+     {
+-        uint32_t codeNum = value > 0 ? static_cast<uint32_t>(2 * value - 1)
+-                                     : static_cast<uint32_t>(-2 * value);
++        const uint32_t codeNum = value > 0 ? static_cast<uint32_t>(2 * value - 1)
++                                           : static_cast<uint32_t>(-2 * value);
+         UE(codeNum);
+     }
+ 
+@@ -63,38 +85,47 @@ public:
+     // rbsp_trailing_bits, clause 7.3.2.11.
+     void RbspTrailingBits()
+     {
+-        U(1, 1);
+-        while (m_accBits != 0) {
+-            U(1, 0);
++        U(1u, 1u);
++        const uint32_t rem = m_bits & 7u;
++        if (rem != 0u) {
++            U(8u - rem, 0u);
++        }
++        while (m_bits >= 8u) {
++            m_bits -= 8u;
++            m_bytes.push_back(static_cast<uint8_t>(m_buf >> m_bits));
+         }
+     }
+ 
+-    size_t BitCount() const { return m_bytes.size() * 8 + m_accBits; }
++    size_t BitCount() const { return m_bytes.size() * 8u + m_bits; }
+     const std::vector<uint8_t>& Rbsp() const { return m_bytes; }
+ 
+ private:
+     std::vector<uint8_t> m_bytes;
+-    uint8_t m_acc = 0;
+-    uint32_t m_accBits = 0;
++    uint64_t m_buf = 0;
++    uint32_t m_bits = 0;
+ };
+ 
+ // Appends start code (4 bytes), nal header and escaped RBSP. The RBSP must already be byte aligned.
+ inline void EmitNal(std::vector<uint8_t>& out, uint32_t nalRefIdc, uint32_t nalUnitType,
+                     const std::vector<uint8_t>& rbsp)
+ {
++    const size_t n = rbsp.size();
++    out.reserve(out.size() + 5u + n + (n / 64u) + 16u);
+     out.push_back(0);
+     out.push_back(0);
+     out.push_back(0);
+     out.push_back(1);
+     out.push_back(static_cast<uint8_t>(((nalRefIdc & 3u) << 5) | (nalUnitType & 31u)));
++    const uint8_t* src = rbsp.data();
+     uint32_t zeros = 0;
+-    for (uint8_t b : rbsp) {
+-        if (zeros >= 2 && b <= 3) {
++    for (size_t i = 0; i < n; ++i) {
++        const uint8_t b = src[i];
++        if (zeros >= 2u && b <= 3u) {
+             out.push_back(0x03);
+             zeros = 0;
+         }
+         out.push_back(b);
+-        zeros = (b == 0) ? zeros + 1 : 0;
++        zeros = (b == 0u) ? (zeros + 1u) : 0u;
+     }
+ }
+ 
+diff --git a/driver/umd/mft-h264/src/encoder.cpp b/driver/umd/mft-h264/src/encoder.cpp
+index 063b1271b..378d74eaa 100644
+--- a/driver/umd/mft-h264/src/encoder.cpp
++++ b/driver/umd/mft-h264/src/encoder.cpp
+@@ -3,6 +3,7 @@
+ #include "h264_tables.h"
+ #include <windows.h>
+ #include <math.h>
++#include <string.h>
+ 
+ namespace bc250h264 {
+ 
+@@ -113,6 +114,128 @@ void MakeSequenceParams(const EncoderConfig& cfg, SequenceParams* sps, PicturePa
+     pps->deblockingFilterControlPresent = true;
+ }
+ 
++Encoder::~Encoder()
++{
++    StopWorkers();
++}
++
++void Encoder::StartWorkers()
++{
++    if (m_workerCount > 0u) {
++        return;
++    }
++    SYSTEM_INFO si = {};
++    GetSystemInfo(&si);
++    uint32_t total = si.dwNumberOfProcessors / 2u;
++    if (total < 1u) { total = 1u; }
++    if (total > kMaxSlices) { total = kMaxSlices; }
++    const uint32_t wantWorkers = total - 1u;
++    m_workerStop = false;
++    m_jobRemaining = 0u;
++    for (uint32_t i = 0u; i < wantWorkers; ++i) {
++        m_workerCtx[i].owner = this;
++        m_workerCtx[i].sliceIdx = i + 1u;
++        HANDLE h = CreateThread(nullptr, 0, WorkerProc, &m_workerCtx[i], 0, nullptr);
++        if (h == nullptr) {
++            break;
++        }
++        m_workers[m_workerCount++] = h;
++    }
++}
++
++void Encoder::StopWorkers()
++{
++    if (m_workerCount == 0u) {
++        return;
++    }
++    AcquireSRWLockExclusive(&m_workerLock);
++    m_workerStop = true;
++    ++m_jobGen;
++    WakeAllConditionVariable(&m_cvWork);
++    ReleaseSRWLockExclusive(&m_workerLock);
++    for (uint32_t i = 0u; i < m_workerCount; ++i) {
++        if (m_workers[i] != nullptr) {
++            WaitForSingleObject(m_workers[i], INFINITE);
++            CloseHandle(m_workers[i]);
++            m_workers[i] = nullptr;
++        }
++    }
++    m_workerCount = 0u;
++    m_workerStop = false;
++    m_jobRemaining = 0u;
++}
++
++void Encoder::EncodeSliceRange(uint32_t sliceIdx, uint32_t numSlices, uint32_t wmb, uint32_t hmb,
++                               bool idr, const SliceParams& sliceBase, const uint32_t* levels,
++                               const MbInfo* info)
++{
++    SliceSlot& slot = m_sliceSlots[sliceIdx];
++    const uint32_t row0 = (sliceIdx * hmb) / numSlices;
++    const uint32_t row1 = ((sliceIdx + 1u) * hmb) / numSlices;
++
++    SliceParams sp = sliceBase;
++    sp.firstMbInSlice = row0 * wmb;
++
++    slot.bw.Clear();
++    if (slot.bw.Rbsp().capacity() == 0u) {
++        const size_t est = static_cast<size_t>(row1 - row0) * wmb * 16u + 64u;
++        slot.bw.Reserve(est);
++    }
++    WriteSliceHeader(slot.bw, m_sps, m_pps, sp);
++    slot.sw.BeginSlice(&slot.bw, wmb, row0, row1, sp.pSlice);
++    for (uint32_t mby = row0; mby < row1; ++mby) {
++        const size_t rowBase = static_cast<size_t>(mby) * wmb;
++        for (uint32_t mbx = 0u; mbx < wmb; ++mbx) {
++            const size_t idx = rowBase + mbx;
++            slot.sw.WriteMb(mbx, mby, info[idx], &levels[idx * kLevelsWordsPerMb]);
++        }
++    }
++    slot.sw.End();
++    slot.bw.RbspTrailingBits();
++    slot.skippedMbs = slot.sw.SkippedMbs();
++
++    slot.nal.clear();
++    EmitNal(slot.nal, idr ? 3u : 2u, idr ? kNalSliceIdr : kNalSliceNonIdr, slot.bw.Rbsp());
++}
++
++DWORD WINAPI Encoder::WorkerProc(void* param)
++{
++    const WorkerCtx* ctx = static_cast<const WorkerCtx*>(param);
++    Encoder* self = ctx->owner;
++    const uint32_t myIdx = ctx->sliceIdx;
++    uint64_t seenGen = 0u;
++
++    for (;;) {
++        AcquireSRWLockExclusive(&self->m_workerLock);
++        while (!self->m_workerStop && self->m_jobGen == seenGen) {
++            SleepConditionVariableSRW(&self->m_cvWork, &self->m_workerLock, INFINITE, 0);
++        }
++        if (self->m_workerStop) {
++            ReleaseSRWLockExclusive(&self->m_workerLock);
++            return 0u;
++        }
++        seenGen = self->m_jobGen;
++        const bool active = (myIdx < self->m_jobSlices);
++        const uint32_t numSlices = self->m_jobSlices;
++        const uint32_t wmb = self->m_jobWmb;
++        const uint32_t hmb = self->m_jobHmb;
++        const bool idr = self->m_jobIdr;
++        const SliceParams sp = self->m_jobSliceBase;
++        const uint32_t* levels = self->m_jobLevels;
++        const MbInfo* info = self->m_jobInfo;
++        ReleaseSRWLockExclusive(&self->m_workerLock);
++
++        if (active) {
++            self->EncodeSliceRange(myIdx, numSlices, wmb, hmb, idr, sp, levels, info);
++            AcquireSRWLockExclusive(&self->m_workerLock);
++            if (--self->m_jobRemaining == 0u) {
++                WakeConditionVariable(&self->m_cvDone);
++            }
++            ReleaseSRWLockExclusive(&self->m_workerLock);
++        }
++    }
++}
++
+ HRESULT Encoder::Initialize(ID3D11Device* device, const EncoderConfig& cfg)
+ {
+     InitDerivedTables();
+@@ -147,6 +270,7 @@ HRESULT Encoder::Initialize(ID3D11Device* device, const EncoderConfig& cfg)
+     m_idrPicId = 0;
+     m_virtualBuffer = 0;
+     m_complexity = 0.0;
++    StartWorkers();
+     m_initialized = true;
+     return S_OK;
+ }
+@@ -167,6 +291,7 @@ void Encoder::DiscardPending()
+ 
+ void Encoder::Shutdown()
+ {
++    StopWorkers();
+     if (m_initialized) {
+         DiscardPending();
+     }
+@@ -177,6 +302,7 @@ void Encoder::Shutdown()
+ 
+ void Encoder::Abandon()
+ {
++    StopWorkers();
+     // No DiscardPending: that collects, and collecting maps a staging buffer on the client's device.
+     m_pending.clear();
+     m_gpu.Shutdown();
+@@ -286,7 +412,9 @@ HRESULT Encoder::SubmitFrame(const GpuFrameInput& in, bool forceKeyFrame)
+     // Slack for snapping a vector to zero, in SAD over 256 samples. Scaled with the quantiser because
+     // at a coarse quantiser a near-match costs nothing extra in residual bits.
+     gp.skipBias = (32u + qp * 12u) * m_cfg.skipBiasScale / 100u;
+-    gp.deblockIdc = m_cfg.deblocking ? 0u : 1u;
++    // In low-latency mode (e.g. wireless PCVR), disable the serial deblocking wavefront pass
++    // even if a caller requested deblocking.
++    gp.deblockIdc = (m_cfg.deblocking && !m_cfg.lowLatency) ? 0u : 1u;
+ 
+     const double t0 = NowMs();
+     HRESULT hr = m_gpu.Submit(in, gp);
+@@ -331,13 +459,29 @@ HRESULT Encoder::RetireFrame(std::vector<uint8_t>& out, FrameStats* stats)
+     const uint32_t qp = s.qp;
+ 
+     const double t0 = NowMs();
++    const uint32_t* levelsPtr = nullptr;
++    const MbInfo* infoPtr = nullptr;
++#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+     HRESULT hr = m_gpu.Collect(m_levels, m_info);
+     if (FAILED(hr)) {
+         return hr;
+     }
++    levelsPtr = m_levels.data();
++    infoPtr = m_info.data();
++#else
++    HRESULT hr = m_gpu.CollectMappedBegin(&levelsPtr, &infoPtr);
++    if (FAILED(hr)) {
++        return hr;
++    }
++    struct UnmapGuard {
++        GpuEncoder* gpu;
++        ~UnmapGuard() { gpu->CollectMappedEnd(); }
++    } unmapGuard{ &m_gpu };
++#endif
+     const double tGpu = NowMs();
+ 
+     SliceParams slice;
++    slice.firstMbInSlice = 0u;
+     slice.idr = idr;
+     slice.pSlice = !idr;
+     slice.frameNum = s.frameNum;
+@@ -345,35 +489,71 @@ HRESULT Encoder::RetireFrame(std::vector<uint8_t>& out, FrameStats* stats)
+     slice.sliceQp = static_cast<int32_t>(qp);
+     slice.disableDeblockingFilterIdc = s.deblockIdc;
+ 
+-    BitWriter bw;
+-    bw.Clear();
+-    WriteSliceHeader(bw, m_sps, m_pps, slice);
+-
+-    SliceWriter sw;
+-    sw.Begin(&bw, m_gpu.WidthMb(), m_gpu.HeightMb(), slice.pSlice);
+     const uint32_t wmb = m_gpu.WidthMb();
+-    for (uint32_t mby = 0; mby < m_gpu.HeightMb(); ++mby) {
+-        for (uint32_t mbx = 0; mbx < wmb; ++mbx) {
+-            const uint32_t idx = mby * wmb + mbx;
+-            sw.WriteMb(mbx, mby, m_info[idx], &m_levels[static_cast<size_t>(idx) * kLevelsWordsPerMb]);
++    const uint32_t hmb = m_gpu.HeightMb();
++    // IDR frames (intra) and deblocked frames stay single-slice so reconstruction stays identical;
++    // non-deblocked P slices partition into horizontal Constrained Baseline slices coded in parallel.
++    const bool canMultiSlice = (!idr && s.deblockIdc == 1u && hmb >= 16u && m_workerCount > 0u);
++    uint32_t numSlices = 1u;
++    if (canMultiSlice) {
++        const uint32_t avail = m_workerCount + 1u;
++        const uint32_t maxByRows = hmb / 8u;
++        numSlices = (avail < maxByRows) ? avail : maxByRows;
++        if (numSlices < 1u) { numSlices = 1u; }
++    }
++
++    if (numSlices > 1u) {
++        AcquireSRWLockExclusive(&m_workerLock);
++        m_jobSlices = numSlices;
++        m_jobRemaining = numSlices - 1u;
++        m_jobLevels = levelsPtr;
++        m_jobInfo = infoPtr;
++        m_jobSliceBase = slice;
++        m_jobWmb = wmb;
++        m_jobHmb = hmb;
++        m_jobIdr = idr;
++        ++m_jobGen;
++        WakeAllConditionVariable(&m_cvWork);
++        ReleaseSRWLockExclusive(&m_workerLock);
++
++        EncodeSliceRange(0u, numSlices, wmb, hmb, idr, slice, levelsPtr, infoPtr);
++
++        AcquireSRWLockExclusive(&m_workerLock);
++        while (m_jobRemaining > 0u) {
++            SleepConditionVariableSRW(&m_cvDone, &m_workerLock, INFINITE, 0);
+         }
++        ReleaseSRWLockExclusive(&m_workerLock);
++    } else {
++        EncodeSliceRange(0u, 1u, wmb, hmb, idr, slice, levelsPtr, infoPtr);
+     }
+-    sw.End();
+-    bw.RbspTrailingBits();
+     const double tCavlc = NowMs();
+ 
++    size_t totalBytes = idr ? m_parameterSets.size() : 0u;
++    uint32_t skippedTotal = 0u;
++    for (uint32_t k = 0u; k < numSlices; ++k) {
++        totalBytes += m_sliceSlots[k].nal.size();
++        skippedTotal += m_sliceSlots[k].skippedMbs;
++    }
+     out.clear();
++    out.reserve(totalBytes);
+     if (idr) {
+         out.insert(out.end(), m_parameterSets.begin(), m_parameterSets.end());
+     }
+-    EmitNal(out, idr ? 3u : 2u, idr ? kNalSliceIdr : kNalSliceNonIdr, bw.Rbsp());
++    for (uint32_t k = 0u; k < numSlices; ++k) {
++        const std::vector<uint8_t>& n = m_sliceSlots[k].nal;
++        if (!n.empty()) {
++            const size_t pos = out.size();
++            out.resize(pos + n.size());
++            memcpy(out.data() + pos, n.data(), n.size());
++        }
++    }
+     const double tNal = NowMs();
+ 
+     if (stats != nullptr) {
+         stats->keyFrame = idr;
+         stats->qp = qp;
+         stats->bytes = static_cast<uint32_t>(out.size());
+-        stats->skippedMbs = sw.SkippedMbs();
++        stats->skippedMbs = skippedTotal;
+         stats->gpuMs = m_gpu.LastGpuMilliseconds();
+         stats->gpuTimingValid = m_gpu.LastGpuTimingValid();
+         // Both halves of the GPU stage of this picture: the recording, which happened in SubmitFrame
+diff --git a/driver/umd/mft-h264/src/encoder.h b/driver/umd/mft-h264/src/encoder.h
+index 0fa45f696..99f70eeb9 100644
+--- a/driver/umd/mft-h264/src/encoder.h
++++ b/driver/umd/mft-h264/src/encoder.h
+@@ -145,6 +145,11 @@ void MakeSequenceParams(const EncoderConfig& cfg, SequenceParams* sps, PicturePa
+ 
+ class Encoder {
+ public:
++    Encoder() = default;
++    ~Encoder();
++    Encoder(const Encoder&) = delete;
++    Encoder& operator=(const Encoder&) = delete;
++
+     HRESULT Initialize(ID3D11Device* device, const EncoderConfig& cfg);
+     void Shutdown();
+ 
+@@ -224,11 +229,31 @@ private:
+         double submitMs = 0.0;   // wall clock SubmitFrame spent recording it
+     };
+ 
++    enum : uint32_t { kMaxSlices = 8 };
++
++    struct SliceSlot {
++        BitWriter bw;
++        SliceWriter sw;
++        std::vector<uint8_t> nal;
++        uint32_t skippedMbs = 0;
++    };
++
++    struct WorkerCtx {
++        Encoder* owner = nullptr;
++        uint32_t sliceIdx = 0;
++    };
++
+     uint32_t ClampQp(int32_t qp) const;
+     // Called once per retired picture with what that picture cost, the quantiser it was coded at and
+     // whether it was a key frame, because at a pipeline depth above one the picture being accounted for
+     // is not the one whose quantiser m_qp now holds.
+     void UpdateRateControl(uint32_t frameBytes, uint32_t frameQp, bool idr);
++    void StartWorkers();
++    void StopWorkers();
++    void EncodeSliceRange(uint32_t sliceIdx, uint32_t numSlices, uint32_t wmb, uint32_t hmb,
++                          bool idr, const SliceParams& sliceBase, const uint32_t* levels,
++                          const MbInfo* info);
++    static unsigned long __stdcall WorkerProc(void* param);
+ 
+     EncoderConfig m_cfg;
+     GpuEncoder m_gpu;
+@@ -240,6 +265,23 @@ private:
+     // Submitted and not yet retired, oldest first. At most kMaxPipelineDepth entries, so the front
+     // erase of a vector costs nothing worth a deque.
+     std::vector<Submitted> m_pending;
++    SliceSlot m_sliceSlots[kMaxSlices];
++    WorkerCtx m_workerCtx[kMaxSlices - 1];
++    HANDLE m_workers[kMaxSlices - 1] = {};
++    uint32_t m_workerCount = 0;
++    SRWLOCK m_workerLock = SRWLOCK_INIT;
++    CONDITION_VARIABLE m_cvWork = CONDITION_VARIABLE_INIT;
++    CONDITION_VARIABLE m_cvDone = CONDITION_VARIABLE_INIT;
++    uint64_t m_jobGen = 0;
++    bool m_workerStop = false;
++    uint32_t m_jobSlices = 0;
++    uint32_t m_jobRemaining = 0;
++    const uint32_t* m_jobLevels = nullptr;
++    const MbInfo* m_jobInfo = nullptr;
++    SliceParams m_jobSliceBase;
++    uint32_t m_jobWmb = 0;
++    uint32_t m_jobHmb = 0;
++    bool m_jobIdr = false;
+     uint64_t m_frameIndex = 0;
+     uint32_t m_framesSinceIdr = 0;
+     uint32_t m_frameNum = 0;
+diff --git a/driver/umd/mft-h264/src/gpu_pipeline.cpp b/driver/umd/mft-h264/src/gpu_pipeline.cpp
+index 09f3ddc33..f98dee94f 100644
+--- a/driver/umd/mft-h264/src/gpu_pipeline.cpp
++++ b/driver/umd/mft-h264/src/gpu_pipeline.cpp
+@@ -495,6 +495,7 @@ HRESULT GpuEncoder::CreateSlot(Slot* out)
+     if (FAILED(hr)) { return hr; }
+     hr = CreateStaging(m_mbinfo.bytes, &out->mbinfoStaging);
+     if (FAILED(hr)) { return hr; }
++#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+     D3D11_QUERY_DESC qd = {};
+     qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+     hr = m_device->CreateQuery(&qd, &out->tsDisjoint);
+@@ -504,6 +505,9 @@ HRESULT GpuEncoder::CreateSlot(Slot* out)
+     if (FAILED(hr)) { return hr; }
+     hr = m_device->CreateQuery(&qd, &out->tsEnd);
+     return hr;
++#else
++    return S_OK;
++#endif
+ }
+ 
+ HRESULT GpuEncoder::SetPipelineDepth(uint32_t depth)
+@@ -553,6 +557,9 @@ HRESULT GpuEncoder::SetPipelineDepth(uint32_t depth)
+ 
+ void GpuEncoder::Shutdown()
+ {
++    if (m_mappedSlot != nullptr) {
++        CollectMappedEnd();
++    }
+     m_csImportNV12.Reset();
+     m_csImportNV12Sys.Reset();
+     m_csImportBGRA.Reset();
+@@ -742,8 +749,10 @@ HRESULT GpuEncoder::Submit(const GpuFrameInput& in, const GpuFrameParams& p)
+     ID3D11ShaderResourceView* nullSrvs[13] = {};
+ 
+     const double record0 = NowMs();
++#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+     m_ctx->Begin(slot.tsDisjoint.Get());
+     m_ctx->End(slot.tsBegin.Get());
++#endif
+     BeginStageTiming();
+     slot.written = m_cur;
+ 
+@@ -765,8 +774,12 @@ HRESULT GpuEncoder::Submit(const GpuFrameInput& in, const GpuFrameParams& p)
+             ID3D11ShaderResourceView* noSrv[13] = {};
+             self->m_ctx->CSSetUnorderedAccessViews(0, 6, none, nullptr);
+             self->m_ctx->CSSetShaderResources(0, 13, noSrv);
++#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+             self->m_ctx->End(slot->tsEnd.Get());
+             self->m_ctx->End(slot->tsDisjoint.Get());
++#else
++            (void)slot;
++#endif
+         }
+     } abandon{ this, &slot };
+ 
+@@ -940,8 +953,10 @@ HRESULT GpuEncoder::Submit(const GpuFrameInput& in, const GpuFrameParams& p)
+         m_ctx->CSSetShaderResources(0, 13, nullSrvs);
+     }
+ 
++#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+     m_ctx->End(slot.tsEnd.Get());
+     m_ctx->End(slot.tsDisjoint.Get());
++#endif
+     abandon.armed = false;
+ 
+     // ---- capture the result ----------------------------------------------------------------------
+@@ -1040,6 +1055,7 @@ HRESULT GpuEncoder::Collect(std::vector<uint32_t>& levels, std::vector<MbInfo>&
+     // same reason: the clock changed inside it, so the difference means nothing.
+     m_lastGpuMs = 0.0;
+     m_lastGpuMsValid = false;
++#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+     const double query0 = NowMs();
+     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+     UINT64 gpu0 = 0, gpu1 = 0;
+@@ -1055,6 +1071,9 @@ HRESULT GpuEncoder::Collect(std::vector<uint32_t>& levels, std::vector<MbInfo>&
+         CollectStageTiming(dj);
+     }
+     m_lastQueryWaitMs = NowMs() - query0;
++#else
++    m_lastQueryWaitMs = 0.0;
++#endif
+     // One less than m_inFlight: the slot is given back by releaseSlot when this function returns.
+     MftTrace("gpu picture: record %.3f ms, readback %.3f ms (map wait %.3f), query wait %.3f ms, "
+              "gpu %.3f ms (valid %d), %u still in flight\n", m_lastRecordMs, m_lastReadbackMs,
+@@ -1063,6 +1082,66 @@ HRESULT GpuEncoder::Collect(std::vector<uint32_t>& levels, std::vector<MbInfo>&
+     return S_OK;
+ }
+ 
++HRESULT GpuEncoder::CollectMappedBegin(const uint32_t** outLevels, const MbInfo** outInfo)
++{
++    if (m_inFlight == 0 || m_mappedSlot != nullptr) {
++        return E_NOT_VALID_STATE;
++    }
++    Slot& slot = m_slots[m_slotRead];
++    m_lastWritten = slot.written;
++    m_lastRecordMs = slot.recordMs;
++
++    const double readback0 = NowMs();
++    D3D11_MAPPED_SUBRESOURCE ml = {};
++    const double map0 = NowMs();
++    HRESULT hr = m_ctx->Map(slot.levelsStaging.Get(), 0, D3D11_MAP_READ, 0, &ml);
++    m_lastMapWaitMs = NowMs() - map0;
++    if (FAILED(hr)) {
++        m_slotRead = (m_slotRead + 1u) % m_depth;
++        --m_inFlight;
++        return hr;
++    }
++    D3D11_MAPPED_SUBRESOURCE mi = {};
++    hr = m_ctx->Map(slot.mbinfoStaging.Get(), 0, D3D11_MAP_READ, 0, &mi);
++    if (FAILED(hr)) {
++        m_ctx->Unmap(slot.levelsStaging.Get(), 0);
++        m_slotRead = (m_slotRead + 1u) % m_depth;
++        --m_inFlight;
++        return hr;
++    }
++    m_lastReadbackMs = NowMs() - readback0;
++    m_lastGpuMs = 0.0;
++    m_lastGpuMsValid = false;
++    m_lastQueryWaitMs = 0.0;
++
++    m_mappedSlot = &slot;
++    m_mappedLevels = true;
++    m_mappedInfo = true;
++    *outLevels = static_cast<const uint32_t*>(ml.pData);
++    *outInfo = static_cast<const MbInfo*>(mi.pData);
++    return S_OK;
++}
++
++void GpuEncoder::CollectMappedEnd()
++{
++    if (m_mappedSlot == nullptr) {
++        return;
++    }
++    if (m_ctx) {
++        if (m_mappedInfo && m_mappedSlot->mbinfoStaging) {
++            m_ctx->Unmap(m_mappedSlot->mbinfoStaging.Get(), 0);
++        }
++        if (m_mappedLevels && m_mappedSlot->levelsStaging) {
++            m_ctx->Unmap(m_mappedSlot->levelsStaging.Get(), 0);
++        }
++    }
++    m_mappedSlot = nullptr;
++    m_mappedLevels = false;
++    m_mappedInfo = false;
++    m_slotRead = (m_slotRead + 1u) % m_depth;
++    --m_inFlight;
++}
++
+ HRESULT GpuEncoder::EncodeFrame(const GpuFrameInput& in, const GpuFrameParams& p,
+                                 std::vector<uint32_t>& levels, std::vector<MbInfo>& info)
+ {
+diff --git a/driver/umd/mft-h264/src/gpu_pipeline.h b/driver/umd/mft-h264/src/gpu_pipeline.h
+index 2cd4eb20d..aa3601df1 100644
+--- a/driver/umd/mft-h264/src/gpu_pipeline.h
++++ b/driver/umd/mft-h264/src/gpu_pipeline.h
+@@ -252,6 +252,12 @@ public:
+     // reconstruction.
+     HRESULT Collect(std::vector<uint32_t>& levels, std::vector<MbInfo>& info);
+ 
++    // Zero-copy readback: maps the oldest in-flight slot's staging buffers directly and returns
++    // raw pointers valid until CollectMappedEnd() is called. Must always be paired with
++    // CollectMappedEnd() when this returns S_OK.
++    HRESULT CollectMappedBegin(const uint32_t** outLevels, const MbInfo** outInfo);
++    void CollectMappedEnd();
++
+     // Submit followed by Collect: one picture through the GPU, with the thread waiting for it. The
+     // serial shape, and what every caller that does not pipeline uses.
+     HRESULT EncodeFrame(const GpuFrameInput& in, const GpuFrameParams& p,
+@@ -389,6 +395,9 @@ private:
+     uint32_t m_slotWrite = 0;
+     uint32_t m_slotRead = 0;
+     uint32_t m_inFlight = 0;
++    Slot* m_mappedSlot = nullptr;
++    bool m_mappedLevels = false;
++    bool m_mappedInfo = false;
+     ComPtr<ID3D11Buffer> m_planeStaging;
+     // The stage marks: one timestamp query per mark, grown once and reused for every picture after.
+     std::vector<ComPtr<ID3D11Query>> m_marks;
+diff --git a/driver/umd/mft-h264/src/h264_cavlc.cpp b/driver/umd/mft-h264/src/h264_cavlc.cpp
+index 99731fefc..8e407f27c 100644
+--- a/driver/umd/mft-h264/src/h264_cavlc.cpp
++++ b/driver/umd/mft-h264/src/h264_cavlc.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "h264_cavlc.h"
+ #include "h264_tables.h"
++#include <string.h>
+ 
+ namespace bc250h264 {
+ 
+@@ -69,37 +70,50 @@ void WriteLevel(BitWriter& bw, int32_t level, uint32_t* suffixLength, bool first
+ } // namespace
+ 
+ void SliceWriter::Begin(BitWriter* bw, uint32_t widthMb, uint32_t heightMb, bool pSlice)
++{
++    BeginSlice(bw, widthMb, 0u, heightMb, pSlice);
++}
++
++void SliceWriter::BeginSlice(BitWriter* bw, uint32_t widthMb, uint32_t rowStart, uint32_t rowEnd,
++                             bool pSlice)
+ {
+     InitDerivedTables();
+     m_bw = bw;
+     m_widthMb = widthMb;
+-    m_heightMb = heightMb;
++    m_rowStart = rowStart;
++    m_rowEnd = rowEnd;
+     m_pSlice = pSlice;
+     m_skipRun = 0;
+     m_skippedTotal = 0;
+-    m_nnzY.assign(static_cast<size_t>(widthMb) * 4u * heightMb * 4u, 0);
++    const size_t rows = (rowEnd > rowStart) ? static_cast<size_t>(rowEnd - rowStart) : 0u;
++    // Buffers are resized without zeroing because every macroblock writes its own entries
++    // before any later macroblock reads them, and reads never cross m_rowStart or mbx 0.
++    m_nnzY.resize(static_cast<size_t>(widthMb) * 4u * rows * 4u);
+     for (int c = 0; c < 2; ++c) {
+-        m_nnzC[c].assign(static_cast<size_t>(widthMb) * 2u * heightMb * 2u, 0);
++        m_nnzC[c].resize(static_cast<size_t>(widthMb) * 2u * rows * 2u);
+     }
+-    m_mv.assign(static_cast<size_t>(widthMb) * heightMb, MvEntry{ 0, 0, 0, 0 });
++    m_mv.resize(static_cast<size_t>(widthMb) * rows);
+ }
+ 
+ const SliceWriter::MvEntry* SliceWriter::MbAt(int32_t mbx, int32_t mby) const
+ {
+-    if (mbx < 0 || mby < 0 || mbx >= static_cast<int32_t>(m_widthMb) ||
+-        mby >= static_cast<int32_t>(m_heightMb)) {
++    if (mbx < 0 || mby < static_cast<int32_t>(m_rowStart) ||
++        mbx >= static_cast<int32_t>(m_widthMb) ||
++        mby >= static_cast<int32_t>(m_rowEnd)) {
+         return nullptr;
+     }
+-    return &m_mv[static_cast<size_t>(mby) * m_widthMb + mbx];
++    return &m_mv[static_cast<size_t>(static_cast<uint32_t>(mby) - m_rowStart) * m_widthMb +
++                 static_cast<uint32_t>(mbx)];
+ }
+ 
+ int32_t SliceWriter::NcLuma(uint32_t gx, uint32_t gy) const
+ {
+     const uint32_t stride = m_widthMb * 4u;
+-    const bool haveA = gx > 0;
+-    const bool haveB = gy > 0;
+-    const int32_t nA = haveA ? m_nnzY[static_cast<size_t>(gy) * stride + (gx - 1)] : 0;
+-    const int32_t nB = haveB ? m_nnzY[static_cast<size_t>(gy - 1) * stride + gx] : 0;
++    const uint32_t lgy = gy - m_rowStart * 4u;
++    const bool haveA = gx > 0u;
++    const bool haveB = lgy > 0u;
++    const int32_t nA = haveA ? m_nnzY[static_cast<size_t>(lgy) * stride + (gx - 1u)] : 0;
++    const int32_t nB = haveB ? m_nnzY[static_cast<size_t>(lgy - 1u) * stride + gx] : 0;
+     if (haveA && haveB) {
+         return (nA + nB + 1) >> 1;
+     }
+@@ -115,10 +129,11 @@ int32_t SliceWriter::NcLuma(uint32_t gx, uint32_t gy) const
+ int32_t SliceWriter::NcChroma(uint32_t comp, uint32_t gx, uint32_t gy) const
+ {
+     const uint32_t stride = m_widthMb * 2u;
+-    const bool haveA = gx > 0;
+-    const bool haveB = gy > 0;
+-    const int32_t nA = haveA ? m_nnzC[comp][static_cast<size_t>(gy) * stride + (gx - 1)] : 0;
+-    const int32_t nB = haveB ? m_nnzC[comp][static_cast<size_t>(gy - 1) * stride + gx] : 0;
++    const uint32_t lgy = gy - m_rowStart * 2u;
++    const bool haveA = gx > 0u;
++    const bool haveB = lgy > 0u;
++    const int32_t nA = haveA ? m_nnzC[comp][static_cast<size_t>(lgy) * stride + (gx - 1u)] : 0;
++    const int32_t nB = haveB ? m_nnzC[comp][static_cast<size_t>(lgy - 1u) * stride + gx] : 0;
+     if (haveA && haveB) {
+         return (nA + nB + 1) >> 1;
+     }
+@@ -243,6 +258,7 @@ void SliceWriter::WriteMb(uint32_t mbx, uint32_t mby, const MbInfo& mb, const ui
+ {
+     const uint32_t lumaStride = m_widthMb * 4u;
+     const uint32_t chromaStride = m_widthMb * 2u;
++    const uint32_t lmby = mby - m_rowStart;
+     const bool intra = MbIsIntra(mb);
+ 
+     // ---- P_Skip -----------------------------------------------------------------------------------
+@@ -252,18 +268,15 @@ void SliceWriter::WriteMb(uint32_t mbx, uint32_t mby, const MbInfo& mb, const ui
+         if (spx == mb.mvx && spy == mb.mvy) {
+             ++m_skipRun;
+             ++m_skippedTotal;
+-            m_mv[static_cast<size_t>(mby) * m_widthMb + mbx] =
++            m_mv[static_cast<size_t>(lmby) * m_widthMb + mbx] =
+                 MvEntry{ static_cast<int16_t>(spx), static_cast<int16_t>(spy), 1, 0 };
+-            for (uint32_t by = 0; by < 4; ++by) {
+-                for (uint32_t bx = 0; bx < 4; ++bx) {
+-                    m_nnzY[static_cast<size_t>(mby * 4 + by) * lumaStride + mbx * 4 + bx] = 0;
+-                }
++            for (uint32_t by = 0; by < 4u; ++by) {
++                memset(&m_nnzY[static_cast<size_t>(lmby * 4u + by) * lumaStride + mbx * 4u], 0, 4u);
+             }
+-            for (uint32_t c = 0; c < 2; ++c) {
+-                for (uint32_t by = 0; by < 2; ++by) {
+-                    for (uint32_t bx = 0; bx < 2; ++bx) {
+-                        m_nnzC[c][static_cast<size_t>(mby * 2 + by) * chromaStride + mbx * 2 + bx] = 0;
+-                    }
++            for (uint32_t c = 0; c < 2u; ++c) {
++                for (uint32_t by = 0; by < 2u; ++by) {
++                    memset(&m_nnzC[c][static_cast<size_t>(lmby * 2u + by) * chromaStride + mbx * 2u],
++                           0, 2u);
+                 }
+             }
+             return;
+@@ -302,31 +315,30 @@ void SliceWriter::WriteMb(uint32_t mbx, uint32_t mby, const MbInfo& mb, const ui
+     // ---- residual ---------------------------------------------------------------------------------
+     // Clear this macroblock's non-zero counts first: blocks that the coded block pattern drops are
+     // never written below, and their neighbours must see a count of zero, not last picture's value.
+-    for (uint32_t by = 0; by < 4; ++by) {
+-        for (uint32_t bx = 0; bx < 4; ++bx) {
+-            m_nnzY[static_cast<size_t>(mby * 4 + by) * lumaStride + mbx * 4 + bx] = 0;
+-        }
++    for (uint32_t by = 0; by < 4u; ++by) {
++        memset(&m_nnzY[static_cast<size_t>(lmby * 4u + by) * lumaStride + mbx * 4u], 0, 4u);
+     }
+-    for (uint32_t c = 0; c < 2; ++c) {
+-        for (uint32_t by = 0; by < 2; ++by) {
+-            for (uint32_t bx = 0; bx < 2; ++bx) {
+-                m_nnzC[c][static_cast<size_t>(mby * 2 + by) * chromaStride + mbx * 2 + bx] = 0;
+-            }
++    for (uint32_t c = 0; c < 2u; ++c) {
++        for (uint32_t by = 0; by < 2u; ++by) {
++            memset(&m_nnzC[c][static_cast<size_t>(lmby * 2u + by) * chromaStride + mbx * 2u],
++                   0, 2u);
+         }
+     }
+ 
+     int32_t scan[16];
++    int16_t raw16[16];
+     uint32_t tc = 0;
+ 
+     if (intra) {
+-        for (uint32_t i = 0; i < 16; ++i) {
+-            scan[i] = LevelAt(mbLevels, kLevelsOffLumaDc, i);
++        memcpy(raw16, mbLevels + kLevelsOffLumaDc, sizeof(raw16));
++        for (uint32_t i = 0; i < 16u; ++i) {
++            scan[i] = static_cast<int32_t>(raw16[i]);
+         }
+         WriteResidualBlock(scan, 16, NcLuma(mbx * 4u, mby * 4u), &tc);
+     }
+ 
+     if (cbpLuma != 0) {
+-        for (uint32_t blk = 0; blk < 16; ++blk) {
++        for (uint32_t blk = 0; blk < 16u; ++blk) {
+             const uint32_t bx = kBlk4x4X[blk];
+             const uint32_t by = kBlk4x4Y[blk];
+             if ((cbpLuma & (1u << (blk >> 2))) == 0) {
+@@ -334,43 +346,62 @@ void SliceWriter::WriteMb(uint32_t mbx, uint32_t mby, const MbInfo& mb, const ui
+             }
+             const uint32_t raster = by * 4u + bx;
+             const uint32_t wordBase = kLevelsOffLumaAc + raster * 8u;
++            const uint32_t* wp = mbLevels + wordBase;
++            const int32_t nC = NcLuma(mbx * 4u + bx, mby * 4u + by);
++            const uint32_t any = (intra ? (wp[0] >> 16) : wp[0]) |
++                                 wp[1] | wp[2] | wp[3] | wp[4] | wp[5] | wp[6] | wp[7];
++            if (any == 0u) {
++                WriteCoeffToken(*m_bw, nC, 0u, 0u);
++                continue;
++            }
+             const uint32_t first = intra ? 1u : 0u;
+             const uint32_t count = intra ? 15u : 16u;
++            memcpy(raw16, wp, sizeof(raw16));
+             for (uint32_t i = 0; i < count; ++i) {
+-                scan[i] = LevelAt(mbLevels, wordBase, first + i);
++                scan[i] = static_cast<int32_t>(raw16[first + i]);
+             }
+-            WriteResidualBlock(scan, count, NcLuma(mbx * 4u + bx, mby * 4u + by), &tc);
+-            (void)raster;
+-            m_nnzY[static_cast<size_t>(mby * 4 + by) * lumaStride + mbx * 4 + bx] =
++            WriteResidualBlock(scan, count, nC, &tc);
++            m_nnzY[static_cast<size_t>(lmby * 4u + by) * lumaStride + mbx * 4u + bx] =
+                 static_cast<uint8_t>(tc);
+         }
+     }
+ 
+     if (cbpChroma != 0) {
+-        for (uint32_t c = 0; c < 2; ++c) {
+-            for (uint32_t i = 0; i < 4; ++i) {
+-                scan[i] = LevelAt(mbLevels, kLevelsOffChromaDc + c * 2u, i);
++        for (uint32_t c = 0; c < 2u; ++c) {
++            int16_t raw4[4];
++            memcpy(raw4, mbLevels + kLevelsOffChromaDc + c * 2u, sizeof(raw4));
++            for (uint32_t i = 0; i < 4u; ++i) {
++                scan[i] = static_cast<int32_t>(raw4[i]);
+             }
+             WriteResidualBlock(scan, 4, -1, &tc);          // nC == -1 for 4:2:0 chroma DC
+         }
+     }
+     if (cbpChroma == 2) {
+-        for (uint32_t c = 0; c < 2; ++c) {
+-            for (uint32_t blk = 0; blk < 4; ++blk) {
++        for (uint32_t c = 0; c < 2u; ++c) {
++            for (uint32_t blk = 0; blk < 4u; ++blk) {
+                 const uint32_t bx = blk & 1u;
+                 const uint32_t by = blk >> 1;
+                 const uint32_t wordBase = kLevelsOffChromaAc + (c * 4u + blk) * 8u;
+-                for (uint32_t i = 0; i < 15; ++i) {
+-                    scan[i] = LevelAt(mbLevels, wordBase, 1u + i);
++                const uint32_t* wp = mbLevels + wordBase;
++                const int32_t nC = NcChroma(c, mbx * 2u + bx, mby * 2u + by);
++                const uint32_t any = (wp[0] >> 16) |
++                                     wp[1] | wp[2] | wp[3] | wp[4] | wp[5] | wp[6] | wp[7];
++                if (any == 0u) {
++                    WriteCoeffToken(*m_bw, nC, 0u, 0u);
++                    continue;
++                }
++                memcpy(raw16, wp, sizeof(raw16));
++                for (uint32_t i = 0; i < 15u; ++i) {
++                    scan[i] = static_cast<int32_t>(raw16[1u + i]);
+                 }
+-                WriteResidualBlock(scan, 15, NcChroma(c, mbx * 2u + bx, mby * 2u + by), &tc);
+-                m_nnzC[c][static_cast<size_t>(mby * 2 + by) * chromaStride + mbx * 2 + bx] =
++                WriteResidualBlock(scan, 15, nC, &tc);
++                m_nnzC[c][static_cast<size_t>(lmby * 2u + by) * chromaStride + mbx * 2u + bx] =
+                     static_cast<uint8_t>(tc);
+             }
+         }
+     }
+ 
+-    m_mv[static_cast<size_t>(mby) * m_widthMb + mbx] =
++    m_mv[static_cast<size_t>(lmby) * m_widthMb + mbx] =
+         MvEntry{ static_cast<int16_t>(intra ? 0 : mb.mvx), static_cast<int16_t>(intra ? 0 : mb.mvy),
+                  static_cast<uint8_t>(intra ? 0 : 1), 0 };
+ }
+diff --git a/driver/umd/mft-h264/src/h264_cavlc.h b/driver/umd/mft-h264/src/h264_cavlc.h
+index b7e9c5b8d..6a266e319 100644
+--- a/driver/umd/mft-h264/src/h264_cavlc.h
++++ b/driver/umd/mft-h264/src/h264_cavlc.h
+@@ -20,9 +20,15 @@ class SliceWriter {
+ public:
+     void Begin(BitWriter* bw, uint32_t widthMb, uint32_t heightMb, bool pSlice);
+ 
++    // Starts coding a horizontal slice covering macroblock rows [rowStart, rowEnd).
++    // Neighbour predictors treat rowStart as the top slice boundary per ITU-T H.264.
++    void BeginSlice(BitWriter* bw, uint32_t widthMb, uint32_t rowStart, uint32_t rowEnd,
++                    bool pSlice);
++
+     // Appends one macroblock in raster order. Macroblocks must be presented in raster order and all
+-    // of them exactly once. For a P picture the writer decides by itself whether the macroblock can
+-    // be coded as P_Skip: that needs the skip motion vector predictor, which only the writer knows.
++    // of them in [rowStart, rowEnd) exactly once. For a P picture the writer decides by itself
++    // whether the macroblock can be coded as P_Skip: that needs the skip motion vector predictor,
++    // which only the writer knows.
+     void WriteMb(uint32_t mbx, uint32_t mby, const MbInfo& mb, const uint32_t* mbLevels);
+ 
+     // Flushes a trailing run of skipped macroblocks. Must be called once after the last WriteMb.
+@@ -43,13 +49,14 @@ private:
+ 
+     BitWriter* m_bw = nullptr;
+     uint32_t m_widthMb = 0;
+-    uint32_t m_heightMb = 0;
++    uint32_t m_rowStart = 0;
++    uint32_t m_rowEnd = 0;
+     bool m_pSlice = false;
+     uint32_t m_skipRun = 0;
+     uint32_t m_skippedTotal = 0;
+-    std::vector<uint8_t> m_nnzY;        // (widthMb*4) x (heightMb*4)
+-    std::vector<uint8_t> m_nnzC[2];     // (widthMb*2) x (heightMb*2)
+-    std::vector<MvEntry> m_mv;          // widthMb x heightMb
++    std::vector<uint8_t> m_nnzY;        // (widthMb*4) x (sliceRows*4)
++    std::vector<uint8_t> m_nnzC[2];     // (widthMb*2) x (sliceRows*2)
++    std::vector<MvEntry> m_mv;          // widthMb x sliceRows
+ };
+ 
+ } // namespace bc250h264
+diff --git a/driver/umd/mft-h264/src/h264_syntax.cpp b/driver/umd/mft-h264/src/h264_syntax.cpp
+index 8f0d744ac..63901d881 100644
+--- a/driver/umd/mft-h264/src/h264_syntax.cpp
++++ b/driver/umd/mft-h264/src/h264_syntax.cpp
+@@ -84,7 +84,7 @@ void WritePps(BitWriter& bw, const SequenceParams& sps, const PictureParams& pps
+ void WriteSliceHeader(BitWriter& bw, const SequenceParams& sps, const PictureParams& pps,
+                       const SliceParams& slice)
+ {
+-    bw.UE(0);                                       // first_mb_in_slice
++    bw.UE(slice.firstMbInSlice);                    // first_mb_in_slice
+     bw.UE(slice.pSlice ? 5u : 7u);                  // slice_type: P (all) or I (all)
+     bw.UE(0);                                       // pic_parameter_set_id
+     bw.U(sps.log2MaxFrameNumMinus4 + 4, slice.frameNum);
+diff --git a/driver/umd/mft-h264/src/h264_syntax.h b/driver/umd/mft-h264/src/h264_syntax.h
+index e229499e0..5ee2e744f 100644
+--- a/driver/umd/mft-h264/src/h264_syntax.h
++++ b/driver/umd/mft-h264/src/h264_syntax.h
+@@ -52,6 +52,7 @@ struct PictureParams {
+ };
+ 
+ struct SliceParams {
++    uint32_t firstMbInSlice = 0;
+     bool idr = false;
+     bool pSlice = false;         // false: I slice
+     uint32_t frameNum = 0;

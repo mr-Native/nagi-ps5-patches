@@ -1,0 +1,3835 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PSWloader <noreply@github.com>
+Date: Thu, 25 Dec 2026 19:55:00 +0100
+Subject: [PATCH] ps5: add lazy VCN 2.0.3 hardware H.264 encode engine
+
+Strictly gated to Retail PS5 Oberon / Oberon Plus PCI IDs (0x13FC, 0x13DB,
+0x13F9, 0x13FA, 0x13FB); BC-250 (0x13F8/0x13FE) and PS5 Pro Viola (0x13DA/0x13DC)
+are refused. Zero VCN MMIO at Windows boot (lazy bring-up on first
+BC250_ESCAPE_RUN_VCN call), dedicated 47 MiB reusable MMHUB0 GART arena
+backed by MmAllocatePagesForMdlEx, non-admin NoAdapterSynchronization escape
+serialized by VcnLock, clean fault latch + VcnEncodeEnable kill-switch, and
+7-gate host verification suite (driver/kmd/test/vcn_test.c).
+---
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 131d7e623..d27ff36be 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -575,6 +575,9 @@ typedef struct _BC250_DEVICE {
+     KMUTEX PspSessionLock;             // PASSIVE owner: Connector.Operation -> this -> GartLock
+     FAST_MUTEX GartLock;                // serializes every bring-up sequence (gart.c, psp.c, gfx.c) and the stop;
+                                         // initialized in AddDevice
++    KMUTEX VcnLock;                     // PASSIVE owner: serializes lazy VCN 2.0.3 bring-up & encode escapes (vcn.c)
++    PVOID Vcn;                          // vcn.c software/session state
++    BOOLEAN VcnEncodeEnabled;
+     // KMD196: the wake of a held submission. gfx.c never changes the root of a VMID whose job is still running
+     // (the root is changed by CPU MMIO, which must not redirect a job). With EnableVmidPool 0 every job runs at
+     // VMID 1, so a submission that arrives while another process's job is on the ring is refused with
+@@ -1390,8 +1393,18 @@ NTSTATUS GartCaptureAperture(BC250_DEVICE* Device, PAGING_APERTURE* Aperture);
+ struct _BC250_ESCAPE_PSP;
+ NTSTATUS PspDriverInit(_In_ PDRIVER_OBJECT DriverObject);
+ void PspDriverCleanup(void);
++NTSTATUS PspReadFirmwareFile(_In_z_ const char* Name, _Outptr_ PUCHAR* Data, _Out_ ULONG* Size);
++void PspFreeFirmwareFile(_In_opt_ PUCHAR Data);
+ NTSTATUS PspStart(_Inout_ BC250_DEVICE* Device);
+ void PspStop(_Inout_ BC250_DEVICE* Device);
++
++// gart.c VCN arena bind/unbind helpers (MMHUB0 flush only)
++NTSTATUS GartVcnBindPages(_Inout_ BC250_DEVICE* Device, ULONGLONG GartOffset, ULONG PageCount,
++                          _In_reads_(PageCount) const ULONGLONG* PhysAddrs, _Out_ ULONGLONG* OutMc);
++void GartVcnUnbindPages(_Inout_ BC250_DEVICE* Device, ULONGLONG GartOffset, ULONG PageCount);
++
++// gpumem.c helper returning mapped GART table CPU VA (caller holds GartLock)
++PUCHAR GpuMemTableCpu(_In_ const BC250_DEVICE* Device);
+ // PASSIVE session excludes display clock firmware from PSP commands and teardown.
+ // TimeoutUs=0 is reserved for ordinary PSP lifecycle owners; display uses its deadline.
+ NTSTATUS PspSessionAcquire(BC250_DEVICE* Device,ULONG TimeoutUs);
+diff --git a/driver/kmd/bc250kmd_escape.h b/driver/kmd/bc250kmd_escape.h
+index 8f50ea309..85cef9832 100644
+--- a/driver/kmd/bc250kmd_escape.h
++++ b/driver/kmd/bc250kmd_escape.h
+@@ -42,6 +42,7 @@
+ #define BC250_ESCAPE_RUN_DPAUDIO 31u            // DP audio: step 0 observation, the state of steps 1, 2 and 4 (BC250_ESCAPE_DPAUDIO below)
+ #define BC250_ESCAPE_RUN_BOARD_MEMORY 32u                // BC-250 board memory capability; writes require a qualified transport
+ #define BC250_ESCAPE_RUN_CEC 40u                // HDMI-CEC tunneling over DP AUX (DPCD 0x3000-0x302F, BC250_ESCAPE_CEC)
++#define BC250_ESCAPE_RUN_VCN 41u                // PS5 Oberon VCN 2.0.3 hardware H.264 encode (BC250_ESCAPE_VCN)
+ #define BC250_KMD_VERSION 0x000700D8u       // revision 216 (INF 0.7.216.1, on 215.1): DP audio step 2, the
+                                             // stream half (dpaudio.c: wall DTO, AFMT, DP_SEC). One escape
+                                             // grows, and that is why this word moves: RUN_DPAUDIO ABI 2,
+@@ -2206,3 +2207,33 @@ typedef struct _BC250_ESCAPE_CEC {
+     unsigned long Reserved[2];
+ } BC250_ESCAPE_CEC; // 128 bytes, ABI 1
+ typedef char BC250_ESCAPE_CEC_SIZE_CHECK[(sizeof(BC250_ESCAPE_CEC) == 128) ? 1 : -1];
++
++// VCN 2.0.3 hardware H.264 encode escape (BC250_ESCAPE_RUN_VCN, non-admin, NoAdapterSynchronization)
++#define BC250_VCN_ABI 1u
++#define BC250_VCN_OP_QUERY 1u
++#define BC250_VCN_OP_SESSION_INIT 2u
++#define BC250_VCN_OP_ENCODE 3u
++#define BC250_VCN_OP_SESSION_CLOSE 4u
++
++#define BC250_VCN_CAP_SUPPORTED (1u << 0)
++#define BC250_VCN_CAP_ENABLED   (1u << 1)
++#define BC250_VCN_CAP_HW_READY  (1u << 2)
++#define BC250_VCN_CAP_FAILED    (1u << 3)
++
++#define BC250_VCN_ENC_FLAG_IDR  (1u << 0)
++
++typedef struct _BC250_ESCAPE_VCN {
++    unsigned long Magic, Command, Status, Version;        // 16
++    unsigned long NtStatus, AbiVersion, Op, Flags;        // 32
++    unsigned long SessionId, PciDeviceId, FwVersion, InterfaceVersion; // 48
++    unsigned long Width, Height, FpsNum, FpsDen;          // 64
++    unsigned long MeanBitRate, MaxBitRate, RateControl, GopSize;       // 80
++    unsigned long QpInit, QpMin, QpMax, LevelIdc;         // 96
++    unsigned long LowLatency, Deblocking, InputYPitch, InputUvPitch;   // 112
++    unsigned long long InputYPtr;                         // 120
++    unsigned long long InputUvPtr;                        // 128
++    unsigned long long OutputPtr;                         // 136
++    unsigned long OutputCapacity, OutputBytes, EncodeFlags, FrameQp;   // 152
++    unsigned long FrameBitRate, FrameNum, IdrPicId, Reserved;          // 168
++} BC250_ESCAPE_VCN; // 168 bytes, ABI 1
++typedef char BC250_ESCAPE_VCN_SIZE_CHECK[(sizeof(BC250_ESCAPE_VCN) == 168) ? 1 : -1];
+diff --git a/driver/kmd/display.c b/driver/kmd/display.c
+index d2212ca45..c2a7ca15e 100644
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -1,6 +1,7 @@
+ // Display side of the M3 miniport: one source, one target, one mode (the one the firmware left), present by
+ // CPU copy into the firmware's framebuffer. No MMIO. Written against the documented display-only DDI.
+ #include "bc250kmd.h"
++#include "vcn.h"
+ #include "bc250kmd_escape.h"
+ #include "wave_snapshot.h"
+ #include "hip_journal.h"
+@@ -323,6 +324,7 @@ static BOOLEAN WddmDiagnosticAllowed(const BC250_ESCAPE* Data, ULONG Bytes)
+     case BC250_ESCAPE_RUN_CPU:      // the operator's own surface, like RUN_CLOCK: one mailbox sequence, bounded
+     case BC250_ESCAPE_RUN_DPAUDIO:  // reads, and the INDEX selects of indirect reads; the record (BC250_ESCAPE_DPAUDIO)
+     case BC250_ESCAPE_RUN_CEC:      // typed HDMI-CEC tunneling over DP AUX (DPCD 0x3000-0x302F)
++    case BC250_ESCAPE_RUN_VCN:      // PS5 Oberon VCN 2.0.3 hardware H.264 encode (non-admin, lock-free)
+     case BC250_ESCAPE_GET_INFO:
+     case BC250_ESCAPE_GET_LOG:
+     case BC250_ESCAPE_LOG_SUMMARY:
+@@ -830,7 +832,7 @@ NTSTATUS Bc250Escape(_In_ const HANDLE hAdapter, _In_ const DXGKARG_ESCAPE* Esca
+     // touches the mailbox. The power-phase half below still applies to it: a CPU message during a retained power
+     // transition is exactly what must not run.
+     if ((data->Command!=BC250_ESCAPE_RUN_CLOCK && data->Command!=BC250_ESCAPE_RUN_CEC &&
+-         data->Command!=BC250_ESCAPE_RUN_CPU &&
++         data->Command!=BC250_ESCAPE_RUN_CPU && data->Command!=BC250_ESCAPE_RUN_VCN &&
+          Escape->Flags.NoAdapterSynchronization) ||
+         (data->Command!=BC250_ESCAPE_RUN_CLOCK &&
+          InterlockedCompareExchange(&device->RetainedPowerPhase,0,0)!=0)) {
+@@ -868,6 +870,11 @@ NTSTATUS Bc250Escape(_In_ const HANDLE hAdapter, _In_ const DXGKARG_ESCAPE* Esca
+         ConnectorCecRequest(device,(BC250_ESCAPE_CEC*)data,CallerIsAdmin(),Escape->Flags.Value);
+         return STATUS_SUCCESS; // typed operation status is in the reply
+     }
++    if (data->Command == BC250_ESCAPE_RUN_VCN) {
++        if (Escape->PrivateDriverDataSize != sizeof(BC250_ESCAPE_VCN)) return STATUS_INVALID_PARAMETER;
++        VcnEscape(device,(BC250_ESCAPE_VCN*)data,Escape->Flags.Value);
++        return STATUS_SUCCESS; // typed operation status is in the reply
++    }
+     // The CPU surface (0.7.210): its write operations send mailbox messages on the firmware's queue 3, so it sits
+     // here, past the Level Two gate, and not with the software snapshots above. CpuRequest itself admits READ with
+     // NoAdapterSynchronization only, KEEP with either flag word, and every other operation with HardwareAccess
+diff --git a/driver/kmd/gart.c b/driver/kmd/gart.c
+index a0cd43f96..d6ae5f881 100644
+--- a/driver/kmd/gart.c
++++ b/driver/kmd/gart.c
+@@ -18,7 +18,9 @@
+ #include "bc250kmd.h"
+ #include "bc250kmd_escape.h"
+ #include "bc250_gmc.h"
++#include "bc250_gart.h"
+ #include "bc250_dma.h"
++#include "vcn.h"
+ #include "lab_gate.h"          // BD-167: GartEscape() is the lab-only user entry to the GART diagnostic
+ 
+ #define BC250_GART_TAG 'gC2B'
+@@ -565,3 +567,81 @@ void GartStop(_Inout_ BC250_DEVICE* Device)
+     MmFreeContiguousMemory(gart->DummyPage);
+     ExFreePoolWithTag(gart, BC250_GART_TAG);
+ }
++
++NTSTATUS GartVcnBindPages(_Inout_ BC250_DEVICE* Device, ULONGLONG GartOffset, ULONG PageCount,
++                          _In_reads_(PageCount) const ULONGLONG* PhysAddrs, _Out_ ULONGLONG* OutMc)
++{
++    BC250_GART* gart;
++    PUCHAR table;
++    void* previousBackend;
++    NTSTATUS status = STATUS_SUCCESS;
++    int r;
++
++    *OutMc = 0;
++    if (!Device || !PhysAddrs || PageCount == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
++        return STATUS_INVALID_PARAMETER;
++    if (GartOffset < BC250_VCN_GTT_BASE ||
++        GartOffset >= BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE ||
++        ((ULONGLONG)PageCount * PAGE_SIZE) > (BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE) - GartOffset)
++        return STATUS_INSUFFICIENT_RESOURCES;
++
++    ExAcquireFastMutex(&Device->GartLock);
++    gart = (BC250_GART*)Device->Gart;
++    if (!gart || !gart->SetUp || !gart->Enabled || gart->PowerSuspended) {
++        status = STATUS_DEVICE_NOT_READY;
++        goto Done;
++    }
++    table = GpuMemTableCpu(Device);
++    if (!table) {
++        status = STATUS_DEVICE_NOT_READY;
++        goto Done;
++    }
++    previousBackend = gart->Adev.backend;
++    gart->Adev.backend = &gart->Sequence;
++    SequenceBegin(&gart->Sequence, Device, FALSE, NULL, 0);
++    r = bc250_gart_bind(&gart->Adev, GartOffset, PageCount, PhysAddrs, table);
++    if (r != 0) {
++        status = STATUS_INVALID_PARAMETER;
++    } else {
++        KeMemoryBarrier();
++        r = bc250_gmc_flush_gpu_tlb(&gart->Adev, 0, AMDGPU_MMHUB0(0), 0);
++        if (!NT_SUCCESS(gart->Sequence.Fault)) status = gart->Sequence.Fault;
++        else if (r != 0) status = STATUS_IO_TIMEOUT;
++        else *OutMc = gart->Adev.gmc.gart_start + GartOffset;
++    }
++    gart->Adev.backend = previousBackend;
++Done:
++    ExReleaseFastMutex(&Device->GartLock);
++    return status;
++}
++
++void GartVcnUnbindPages(_Inout_ BC250_DEVICE* Device, ULONGLONG GartOffset, ULONG PageCount)
++{
++    BC250_GART* gart;
++    PUCHAR table;
++    void* previousBackend;
++
++    if (!Device || PageCount == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
++        return;
++    if (GartOffset < BC250_VCN_GTT_BASE ||
++        GartOffset >= BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE ||
++        ((ULONGLONG)PageCount * PAGE_SIZE) > (BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE) - GartOffset)
++        return;
++
++    ExAcquireFastMutex(&Device->GartLock);
++    gart = (BC250_GART*)Device->Gart;
++    if (gart && gart->SetUp && gart->Enabled && !gart->PowerSuspended) {
++        table = GpuMemTableCpu(Device);
++        if (table) {
++            previousBackend = gart->Adev.backend;
++            gart->Adev.backend = &gart->Sequence;
++            SequenceBegin(&gart->Sequence, Device, FALSE, NULL, 0);
++            if (bc250_gart_unbind(&gart->Adev, GartOffset, PageCount, table) == 0) {
++                KeMemoryBarrier();
++                (void)bc250_gmc_flush_gpu_tlb(&gart->Adev, 0, AMDGPU_MMHUB0(0), 0);
++            }
++            gart->Adev.backend = previousBackend;
++        }
++    }
++    ExReleaseFastMutex(&Device->GartLock);
++}
+diff --git a/driver/kmd/gpumem.c b/driver/kmd/gpumem.c
+index 41299c068..d24057072 100644
+--- a/driver/kmd/gpumem.c
++++ b/driver/kmd/gpumem.c
+@@ -24,6 +24,7 @@
+ #include "paging_window.h"
+ #include "bc250_shim.h"
+ #include "bc250_dma.h"
++#include "vcn.h"
+ 
+ #define BC250_GPUMEM_TAG 'mG2B'
+ #define BC250_GPUMEM_POOL_BELOW     BC250_VRAM_POOL_BELOW   // the VRAM pool starts 32 MB below the end of VRAM
+@@ -457,7 +458,8 @@ int bc250_shim_mem_alloc(struct amdgpu_device* adev, enum bc250_mem_domain domai
+         ULONG page, pages = rounded / PAGE_SIZE, chunk;
+         int failed = 0;
+ 
+-        if (at + rounded > BC250_GPUMEM_GTT_LIMIT) return -12;
++        /* Reserve [BC250_VCN_GTT_BASE, BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE) for VCN 2.0.3 */
++        if (at + rounded > BC250_VCN_GTT_BASE || at + rounded > BC250_GPUMEM_GTT_LIMIT) return -12;
+         if (mem->Table == NULL)
+         {
+             physical.QuadPart = device->VramPhysical.QuadPart + (LONGLONG)(device->VramLength - BC250_GPUMEM_TABLE_BELOW);
+@@ -622,3 +624,16 @@ void bc250_shim_wdoorbell32(struct amdgpu_device* adev, unsigned int index, unsi
+     }
+     mem->DoorbellCount++;
+ }
++
++PUCHAR GpuMemTableCpu(_In_ const BC250_DEVICE* Device)
++{
++    BC250_GPUMEM* mem;
++    if (!Device || !Device->GpuMem) return NULL;
++    mem = (BC250_GPUMEM*)Device->GpuMem;
++    if (mem->Table == NULL && Device->VramEnabled && Device->VramLength >= BC250_GPUMEM_TABLE_BELOW) {
++        PHYSICAL_ADDRESS physical;
++        physical.QuadPart = Device->VramPhysical.QuadPart + (LONGLONG)(Device->VramLength - BC250_GPUMEM_TABLE_BELOW);
++        mem->Table = (PUCHAR)MmMapIoSpaceEx(physical, BC250_GPUMEM_TABLE_LENGTH, PAGE_READWRITE | PAGE_NOCACHE);
++    }
++    return mem->Table;
++}
+diff --git a/driver/kmd/pnp.c b/driver/kmd/pnp.c
+index f93c33acb..1b5972e7c 100644
+--- a/driver/kmd/pnp.c
++++ b/driver/kmd/pnp.c
+@@ -1,5 +1,6 @@
+ // Device life cycle, the one child (the monitor output), power. M3: no MMIO, no interrupt (ADR 0006).
+ #include "bc250kmd.h"
++#include "vcn.h"
+ #include "adapter_owner.h"
+ #include "atom_firmware.h"
+ #include "dpaudio_seq.h"
+@@ -52,6 +53,7 @@ NTSTATUS Bc250AddDevice(_In_ const PDEVICE_OBJECT PhysicalDeviceObject, _Outptr_
+     OpmInitialize(device);                // BD-410: the OPM interface's lock
+     QueryInterfaceInitialize(device);     // and the DxgkDdiQueryInterface log's
+     ExInitializeFastMutex(&device->GartLock);
++    KeInitializeMutex(&device->VcnLock, 0);
+     KeInitializeMutex(&device->PspSessionLock,0);
+     KeInitializeMutex(&device->DcnScanoutLock,0);      // BD-289: the flip target mapping of the CPU present blit
+     ExInitializePushLock(&device->GfxPagingLock);
+@@ -346,6 +348,7 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
+     // only the later OS visibility request may expose a frame. Never fails the start (display.c).
+     DisplayDrawBootLogo(device);
+     GartStart(device);      // same rule
++    VcnStart(device);       // software state only, 0 boot MMIO
+     PspStart(device);       // same rule
+     GpuMemStart(device);    // same rule
+     GfxStart(device);       // same rule
+@@ -554,6 +557,7 @@ NTSTATUS Bc250StopDevice(_In_ const PVOID MiniportDeviceContext)
+ #endif
+     IhStop(device);         // no interrupt of ours from here on
+     GfxPrepareStop(device); // halt engines, retain storage through firmware/translation retirement
++    VcnStop(device);        // stop lazy VCN engine and unbind GART before GART retirement
+     PspStop(device);
+     GartPrepareStop(device);
+     GfxStop(device);        // destroy storage while the GART owner/table remain available
+diff --git a/driver/kmd/power.c b/driver/kmd/power.c
+index f40c98b24..b13130d49 100644
+--- a/driver/kmd/power.c
++++ b/driver/kmd/power.c
+@@ -1,5 +1,6 @@
+ // Retained adapter power coordination; OS SetPowerState supplies Level Three.
+ #include "bc250kmd.h"
++#include "vcn.h"
+ #include "hdmi_link.h"
+ #include "power_loss.h"
+ 
+@@ -207,6 +208,7 @@ NTSTATUS GpuSetPowerRetained(BC250_DEVICE* Device, DEVICE_POWER_STATE State, POW
+         if (PowerDownStepFailed(status,3,&failed,&first) && !lossExpected) goto Failed;
+         status=BC250_POWER_DOWN_STEP(4,report ? PspSetPowerRetained(Device,FALSE,report) : STATUS_INSUFFICIENT_RESOURCES);
+         if (PowerDownStepFailed(status,4,&failed,&first) && !lossExpected) goto Failed;
++        VcnPowerSuspend(Device);
+         status=BC250_POWER_DOWN_STEP(5,GartSetPowerRetained(Device,FALSE));
+         if (PowerDownStepFailed(status,5,&failed,&first) && !lossExpected) goto Failed;
+         // The witness on every way down whose power goes, saved or not: after a saved one the D0 only logs it, which
+diff --git a/driver/kmd/psp.c b/driver/kmd/psp.c
+index 2763457a2..c9c636174 100644
+--- a/driver/kmd/psp.c
++++ b/driver/kmd/psp.c
+@@ -46,6 +46,8 @@
+ // caller path, drive letter, registry override or legacy fallback is accepted.
+ static HANDLE g_FirmwareDirectory;
+ 
++static NTSTATUS ReadOneFileNamedEx(_In_z_ const char* Name, BOOLEAN AllowSystemDrivers, _Outptr_ PUCHAR* Data, _Out_ ULONG* Size, _Out_opt_ BOOLEAN* FromSystemDrivers);
++
+ NTSTATUS PspDriverInit(_In_ PDRIVER_OBJECT DriverObject)
+ {
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !PsIsSystemThread(PsGetCurrentThread()))
+@@ -61,6 +63,18 @@ void PspDriverCleanup(void)
+     }
+ }
+ 
++NTSTATUS PspReadFirmwareFile(_In_z_ const char* Name, _Outptr_ PUCHAR* Data, _Out_ ULONG* Size)
++{
++    return ReadOneFileNamedEx(Name, FALSE, Data, Size, NULL);
++}
++
++void PspFreeFirmwareFile(_In_opt_ PUCHAR Data)
++{
++    if (Data != NULL) {
++        ExFreePoolWithTag(Data, BC250_PSP_TAG);
++    }
++}
++
+ typedef struct _BC250_PSP {
+     BC250_SEQUENCE Sequence;
+     struct bc250_psp Context;
+diff --git a/driver/kmd/test/vcn_test.c b/driver/kmd/test/vcn_test.c
+new file mode 100644
+index 000000000..a62fbbb76
+--- /dev/null
++++ b/driver/kmd/test/vcn_test.c
+@@ -0,0 +1,729 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Exhaustive 7-gate host unit verification for PS5 VCN 2.0.3 KMD engine:
++ *   Gate 1: Real ps5_vcn.bin header, CRC32 (0xa355c51c), version (1.24 -> 0x00010014), negative tests
++ *   Gate 2: Strict PCI ID safety matrix (Oberon allowed; BC-250 / Viola / unknown refused)
++ *   Gate 3: BAR5 register trace of vcn_hw_start / vcn_hw_stop + fw_shared + timeout recovery
++ *   Gate 4: DEC ring 0xDEADBEEF, ENC ring END+FENCE+TRAP, IB submit with wrap-around & timeout
++ *   Gate 5: VCN 2.0 H.264 encode IB structural verification (HI-before-LO, task_size, v2 ctx/qp)
++ *   Gate 6: Bit-exact H.264 slice header template decode vs mft-h264 Constrained Baseline SPS/PPS
++ *   Gate 7: Feedback buffer parsing & resolution memory budget (< 45 MiB up to 2496x2668)
++ */
++#include <assert.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "vcn_regs.h"
++#include "vcn_hw.h"
++#include "vcn_enc_ib.h"
++
++#ifndef PS5_VCN_BIN_PATH
++#define PS5_VCN_BIN_PATH "ps5_vcn.bin"
++#endif
++
++static int g_checks = 0;
++
++#define CHECK(cond) do { \
++    g_checks++; \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
++        exit(1); \
++    } \
++} while (0)
++
++/* ---- Layout checks matching Linux struct amdgpu_fw_shared --------------- */
++_Static_assert(offsetof(struct vcn_fw_shared, present_flag_0) == 0, "present_flag_0 offset");
++_Static_assert(offsetof(struct vcn_fw_shared, rb) == 48, "rb offset");
++_Static_assert(offsetof(struct vcn_fw_shared, multi_queue) == 57, "multi_queue offset");
++_Static_assert(offsetof(struct vcn_fw_shared, sw_ring) == 65, "sw_ring offset");
++_Static_assert(offsetof(struct vcn_fw_shared, fw_log) == 72, "fw_log offset");
++_Static_assert(offsetof(struct vcn_fw_shared, smu_interface_info) == 88, "smu_interface_info offset");
++_Static_assert(sizeof(struct vcn_fw_shared) == 92, "sizeof vcn_fw_shared");
++_Static_assert(VCN_UVD_CGC_CTRL_SW_MODE_BITS == 0x7FFFF800u, "UVD_CGC_CTRL SW mode bits");
++_Static_assert(VCN_UVD_CGC_GATE_DISABLE_MASK == 0x000FFFFFu, "UVD_CGC_GATE disable mask");
++_Static_assert(VCN_UVD_SUVD_CGC_GATE_ON_MASK == 0x01FEFFFFu, "UVD_SUVD_CGC_GATE on mask");
++_Static_assert(VCN_UVD_SUVD_CGC_CTRL_MODE_MASK == 0x000003FFu, "UVD_SUVD_CGC_CTRL mode mask");
++
++/* ---- Mock BAR5 register harness ----------------------------------------- */
++struct reg_write {
++    uint32_t off;
++    uint32_t val;
++};
++
++struct mock_hw {
++    uint32_t regs[0x24000 / 4];
++    struct reg_write log[512];
++    uint32_t log_count;
++    uint32_t status_reads_after_release;
++    uint32_t ready_on_read;        /* 0 = never ready (timeout test) */
++    uint32_t force_stop_timeout;
++    uint32_t vcpu_reset_released;
++    struct vcn_ring* dec_ring;
++    struct vcn_ring* enc1_ring;
++    volatile uint32_t* fence_cpu;
++    uint32_t auto_complete_dec;
++    uint32_t auto_complete_enc;
++    uint32_t dec_test_val;
++    uint32_t enc_test_seq;
++    uint32_t enc_rptr_step;
++};
++
++static int is_valid_vcn_bar5_off(uint32_t off)
++{
++    switch (off) {
++    case VCN_REG_JPEG_SYS_INT_STATUS:
++    case VCN_REG_UVD_POWER_STATUS:
++    case VCN_REG_UVD_SCRATCH2:
++    case VCN_REG_UVD_SCRATCH9:
++    case VCN_REG_UVD_GFX10_ADDR_CONFIG:
++    case VCN_REG_UVD_SOFT_RESET2:
++    case VCN_REG_UVD_CGC_GATE:
++    case VCN_REG_UVD_CGC_CTRL:
++    case VCN_REG_UVD_LMI_CTRL2:
++    case VCN_REG_UVD_MASTINT_EN:
++    case VCN_REG_UVD_LMI_CTRL:
++    case VCN_REG_UVD_LMI_STATUS:
++    case VCN_REG_UVD_LMI_SWAP_CNTL:
++    case VCN_REG_UVD_MPC_CNTL:
++    case VCN_REG_UVD_MPC_SET_MUXA0:
++    case VCN_REG_UVD_MPC_SET_MUXB0:
++    case VCN_REG_UVD_MPC_SET_MUX:
++    case VCN_REG_UVD_VCPU_CACHE_OFFSET0:
++    case VCN_REG_UVD_VCPU_CACHE_SIZE0:
++    case VCN_REG_UVD_VCPU_CACHE_OFFSET1:
++    case VCN_REG_UVD_VCPU_CACHE_SIZE1:
++    case VCN_REG_UVD_VCPU_CACHE_OFFSET2:
++    case VCN_REG_UVD_VCPU_CACHE_SIZE2:
++    case VCN_REG_UVD_VCPU_NONCACHE_OFFSET0:
++    case VCN_REG_UVD_VCPU_NONCACHE_SIZE0:
++    case VCN_REG_UVD_VCPU_CNTL:
++    case VCN_REG_UVD_SOFT_RESET:
++    case VCN_REG_UVD_LMI_RBC_RB_VMID:
++    case VCN_REG_UVD_RBC_RB_RPTR:
++    case VCN_REG_UVD_RBC_RB_WPTR:
++    case VCN_REG_UVD_RBC_RB_CNTL:
++    case VCN_REG_UVD_STATUS:
++    case VCN_REG_UVD_SUVD_CGC_GATE:
++    case VCN_REG_UVD_SUVD_CGC_CTRL:
++    case VCN_REG_UVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW:
++    case VCN_REG_UVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH:
++    case VCN_REG_UVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW:
++    case VCN_REG_UVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH:
++    case VCN_REG_UVD_RB_BASE_LO2:
++    case VCN_REG_UVD_RB_BASE_HI2:
++    case VCN_REG_UVD_RB_SIZE2:
++    case VCN_REG_UVD_RB_RPTR2:
++    case VCN_REG_UVD_RB_WPTR2:
++    case VCN_REG_UVD_RB_BASE_LO:
++    case VCN_REG_UVD_RB_BASE_HI:
++    case VCN_REG_UVD_RB_SIZE:
++    case VCN_REG_UVD_RB_RPTR:
++    case VCN_REG_UVD_RB_WPTR:
++    case VCN_REG_UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH:
++    case VCN_REG_UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW:
++    case VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_HIGH:
++    case VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_LOW:
++    case VCN_REG_UVD_LMI_RBC_RB_64BIT_BAR_HIGH:
++    case VCN_REG_UVD_LMI_RBC_RB_64BIT_BAR_LOW:
++    case VCN_REG_BIF_MMSCH0_DOORBELL_RANGE:
++        return 1;
++    default:
++        return 0;
++    }
++}
++
++static uint32_t mock_read32(void* ctx, uint32_t off)
++{
++    struct mock_hw* m = (struct mock_hw*)ctx;
++    CHECK(is_valid_vcn_bar5_off(off));
++    CHECK(off < sizeof(m->regs));
++    if (off == VCN_REG_UVD_STATUS && m->vcpu_reset_released && m->ready_on_read > 0) {
++        m->status_reads_after_release++;
++        if (m->status_reads_after_release >= m->ready_on_read) {
++            return m->regs[off / 4] | VCN_UVD_STATUS_IDLE;
++        }
++    }
++    if (off == VCN_REG_UVD_STATUS && m->force_stop_timeout) {
++        return VCN_UVD_STATUS_UVD_BUSY;
++    }
++    if (off == VCN_REG_UVD_LMI_STATUS && !m->force_stop_timeout) {
++        return VCN_UVD_LMI_STATUS_CLEAN_ALL | VCN_UVD_LMI_STATUS_UMC_CLEAN_ALL;
++    }
++    return m->regs[off / 4];
++}
++
++static void mock_write32(void* ctx, uint32_t off, uint32_t val)
++{
++    struct mock_hw* m = (struct mock_hw*)ctx;
++    CHECK(is_valid_vcn_bar5_off(off));
++    CHECK(off < sizeof(m->regs));
++    m->regs[off / 4] = val;
++    if (m->log_count < 512) {
++        m->log[m->log_count].off = off;
++        m->log[m->log_count].val = val;
++        m->log_count++;
++    }
++    if (off == VCN_REG_UVD_SOFT_RESET && (val & VCN_UVD_SOFT_RESET_VCPU_MASK) == 0u) {
++        m->vcpu_reset_released = 1;
++    }
++    if (off == VCN_REG_UVD_RBC_RB_WPTR && m->auto_complete_dec && m->dec_ring) {
++        /* Emulate VCN DEC ring reading PACKET0(SCRATCH9, 0) + val */
++        uint32_t i;
++        for (i = 0; i < m->dec_ring->size_dwords; i++) {
++            if (m->dec_ring->cpu[i] == VCN_PACKET0(VCN_INT_REG_UVD_SCRATCH9, 0)) {
++                m->regs[VCN_REG_UVD_SCRATCH9 / 4] =
++                    m->dec_ring->cpu[(i + 1u) & m->dec_ring->ptr_mask];
++            }
++        }
++    }
++    if (off == VCN_REG_UVD_RB_WPTR2 && m->auto_complete_enc && m->enc1_ring && m->fence_cpu) {
++        /* Emulate VCN ENC ring advancing RPTR2 and writing fence seq */
++        m->regs[VCN_REG_UVD_RB_RPTR2 / 4] = val;
++        *m->fence_cpu = m->enc_test_seq;
++    }
++}
++
++static void mock_delay_us(void* ctx, uint32_t us) { (void)ctx; (void)us; }
++static void mock_delay_ms(void* ctx, uint32_t ms) { (void)ctx; (void)ms; }
++static void mock_mb(void* ctx) { (void)ctx; }
++
++static const struct vcn_reg_ops g_mock_ops = {
++    mock_read32, mock_write32, mock_delay_us, mock_delay_ms, mock_mb
++};
++
++/* ---- Gate 1: Real ps5_vcn.bin ------------------------------------------- */
++static uint32_t test_gate1_firmware(void)
++{
++    FILE* f = fopen(PS5_VCN_BIN_PATH, "rb");
++    uint8_t* buf;
++    long len;
++    struct vcn_fw_info info;
++
++    CHECK(f != NULL);
++    CHECK(fseek(f, 0, SEEK_END) == 0);
++    len = ftell(f);
++    CHECK(len == 404544);
++    CHECK(fseek(f, 0, SEEK_SET) == 0);
++    buf = (uint8_t*)malloc((size_t)len);
++    CHECK(buf != NULL);
++    CHECK((long)fread(buf, 1, (size_t)len, f) == len);
++    fclose(f);
++
++    memset(&info, 0, sizeof(info));
++    CHECK(vcn_fw_validate(buf, (uint32_t)len, &info) == VCN_OK);
++    CHECK(info.header_size == 32u);
++    CHECK(info.ip_major == 2u && info.ip_minor == 0u);
++    CHECK(info.ucode_offset == 256u);
++    CHECK(info.ucode_size == 404288u);
++    CHECK(info.crc32 == 0xa355c51cu);
++    CHECK(info.dec_ver == 8u);
++    CHECK(info.enc_major == 1u && info.enc_minor == 24u);
++    CHECK(info.fw_rev == 9u);
++    CHECK(info.enc_interface_version == 0x00010014u);
++    CHECK(info.aligned_bo_size == ((404544u + 4u + 4095u) & ~4095u) + VCN_STACK_SIZE + VCN_CONTEXT_SIZE);
++
++    /* Negative: corrupt single byte in ucode -> CRC mismatch */
++    buf[1000] ^= 0x01u;
++    CHECK(vcn_fw_validate(buf, (uint32_t)len, &info) == VCN_EBADMSG);
++    buf[1000] ^= 0x01u;
++
++    /* Negative: truncated */
++    CHECK(vcn_fw_validate(buf, 200u, &info) == VCN_EINVAL);
++    CHECK(vcn_fw_validate(buf, (uint32_t)len - 1u, &info) == VCN_EBADMSG);
++
++    /* Negative: wrong IP version */
++    buf[0x0Cu] = 3u;
++    CHECK(vcn_fw_validate(buf, (uint32_t)len, &info) == VCN_EBADMSG);
++
++    free(buf);
++    printf("GATE 1 OK: ps5_vcn.bin valid (CRC=0xa355c51c, enc=1.24, iface=0x00010014, BO=%u B)\n",
++           info.aligned_bo_size);
++    return (uint32_t)len;
++}
++
++/* ---- Gate 2: PCI ID Safety Matrix --------------------------------------- */
++static void test_gate2_pci_ids(void)
++{
++    /* Allowed: Retail PS5 Oberon / Oberon Plus */
++    CHECK(vcn_pci_id_supported(0x13FC) == 1);
++    CHECK(vcn_pci_id_supported(0x13DB) == 1);
++    CHECK(vcn_pci_id_supported(0x13F9) == 1);
++    CHECK(vcn_pci_id_supported(0x13FA) == 1);
++    CHECK(vcn_pci_id_supported(0x13FB) == 1);
++
++    /* STRICTLY REFUSED: BC-250, PS5 Pro Viola, Navi10, bogus */
++    CHECK(vcn_pci_id_supported(0x13F8) == 0);
++    CHECK(vcn_pci_id_supported(0x13FE) == 0);
++    CHECK(vcn_pci_id_supported(0x13DA) == 0);
++    CHECK(vcn_pci_id_supported(0x13DC) == 0);
++    CHECK(vcn_pci_id_supported(0x731F) == 0);
++    CHECK(vcn_pci_id_supported(0x0000) == 0);
++    CHECK(vcn_pci_id_supported(0xFFFF) == 0);
++
++    printf("GATE 2 OK: PCI ID matrix strictly gates Oberon/Oberon+ only (refuses BC-250 & Viola)\n");
++}
++
++static int find_write_index(const struct mock_hw* m, uint32_t off, uint32_t val)
++{
++    uint32_t i;
++    for (i = 0; i < m->log_count; i++) {
++        if (m->log[i].off == off && m->log[i].val == val) {
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++/* ---- Gate 3: BAR5 Register Trace (Start, Stop, Timeout) ----------------- */
++static void test_gate3_hw_start_stop(uint32_t fw_size)
++{
++    static uint32_t dec_buf[VCN_DEC_RING_SIZE / 4];
++    static uint32_t enc0_buf[VCN_ENC_RING_SIZE / 4];
++    static uint32_t enc1_buf[VCN_ENC_RING_SIZE / 4];
++    struct vcn_ring dec_r, enc0_r, enc1_r;
++    struct vcn_fw_shared fw_shared;
++    struct mock_hw m;
++    struct vcn_hw_config cfg;
++    int idx_reset, idx_mc, idx_rel, idx_mastint, idx_rb;
++
++    memset(&m, 0, sizeof(m));
++    memset(&fw_shared, 0, sizeof(fw_shared));
++    fw_shared.present_flag_0 = VCN_MULTI_QUEUE_FLAG;
++    m.ready_on_read = 2;
++
++    vcn_ring_init(&dec_r, dec_buf, 0x0000000101080000ULL, VCN_DEC_RING_SIZE, 0, 0);
++    vcn_ring_init(&enc0_r, enc0_buf, 0x0000000101082000ULL, VCN_ENC_RING_SIZE, 1, 0);
++    vcn_ring_init(&enc1_r, enc1_buf, 0x0000000101084000ULL, VCN_ENC_RING_SIZE, 1, 1);
++
++    cfg.vcpu_gpu_addr = 0x0000000101000000ULL;
++    cfg.fw_file_size = fw_size;
++    cfg.fw_shared_gpu_addr = 0x00000001010FF000ULL;
++    cfg.gb_addr_config = VCN_CYAN_SKILLFISH_GB_ADDR_CONFIG;
++    cfg.boot_timeout_ms = 100;
++    cfg.ring_dec = &dec_r;
++    cfg.ring_enc0 = &enc0_r;
++    cfg.ring_enc1 = &enc1_r;
++
++    CHECK(vcn_hw_start(&g_mock_ops, &m, &cfg, &fw_shared) == VCN_OK);
++
++    /* Ordering invariants matching linux-vcn4/vcn_v2_0.c */
++    idx_reset = find_write_index(&m, VCN_REG_UVD_SOFT_RESET, VCN_UVD_SOFT_RESET_PS5_ALL);
++    idx_mc = find_write_index(&m, VCN_REG_UVD_GFX10_ADDR_CONFIG, VCN_CYAN_SKILLFISH_GB_ADDR_CONFIG);
++    idx_rel = find_write_index(&m, VCN_REG_UVD_SOFT_RESET, 0u);
++    idx_mastint = find_write_index(&m, VCN_REG_UVD_MASTINT_EN, VCN_UVD_MASTINT_EN_VCPU_EN_MASK);
++    idx_rb = find_write_index(&m, VCN_REG_UVD_RB_BASE_LO2, (uint32_t)enc1_r.gpu_addr);
++
++    CHECK(idx_reset >= 0);
++    CHECK(idx_mc > idx_reset);
++    CHECK(idx_rel > idx_mc);
++    CHECK(idx_mastint > idx_rel);
++    CHECK(idx_rb > idx_mastint);
++
++    /* Verify exact cache window registers */
++    CHECK(m.regs[VCN_REG_UVD_VCPU_CACHE_OFFSET0 / 4] == (256u >> 3));
++    CHECK(m.regs[VCN_REG_UVD_VCPU_CACHE_SIZE1 / 4] == VCN_STACK_SIZE);
++    CHECK(m.regs[VCN_REG_UVD_VCPU_CACHE_SIZE2 / 4] == VCN_CONTEXT_SIZE);
++    CHECK(m.regs[VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_LOW / 4] == (uint32_t)cfg.fw_shared_gpu_addr);
++    CHECK(m.regs[VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_HIGH / 4] == (uint32_t)(cfg.fw_shared_gpu_addr >> 32));
++    CHECK(m.regs[VCN_REG_UVD_RB_SIZE / 4] == VCN_ENC_RING_SIZE / 4u);
++    CHECK(m.regs[VCN_REG_UVD_RB_SIZE2 / 4] == VCN_ENC_RING_SIZE / 4u);
++    CHECK(m.regs[VCN_REG_UVD_LMI_SWAP_CNTL / 4] == 0u);
++    /* FW_QUEUE_RING_RESET bits must be cleared after ring setup */
++    CHECK(fw_shared.multi_queue.decode_queue_mode == 0u);
++    CHECK(fw_shared.multi_queue.encode_generalpurpose_queue_mode == 0u);
++    CHECK(fw_shared.multi_queue.encode_lowlatency_queue_mode == 0u);
++    CHECK(fw_shared.present_flag_0 == VCN_MULTI_QUEUE_FLAG);
++
++    /* Stop clean path */
++    m.regs[VCN_REG_UVD_STATUS / 4] = VCN_UVD_STATUS_IDLE;
++    m.log_count = 0;
++    CHECK(vcn_hw_stop(&g_mock_ops, &m, 100) == VCN_OK);
++    CHECK((m.regs[VCN_REG_UVD_SOFT_RESET / 4] & VCN_UVD_SOFT_RESET_VCPU_MASK) != 0u);
++    CHECK((m.regs[VCN_REG_UVD_VCPU_CNTL / 4] & VCN_UVD_VCPU_CNTL_CLK_EN_MASK) == 0u);
++
++    /* Stop timeout fallback must trigger PS5 reset */
++    m.force_stop_timeout = 1;
++    m.log_count = 0;
++    CHECK(vcn_hw_stop(&g_mock_ops, &m, 10) == VCN_OK);
++    CHECK(find_write_index(&m, VCN_REG_UVD_SOFT_RESET, VCN_UVD_SOFT_RESET_PS5_ALL) >= 0);
++
++    /* Start timeout must return VCN_ETIMEDOUT and assert VCPU reset */
++    memset(&m, 0, sizeof(m));
++    m.ready_on_read = 0;
++    CHECK(vcn_hw_start(&g_mock_ops, &m, &cfg, &fw_shared) == VCN_ETIMEDOUT);
++    CHECK((m.regs[VCN_REG_UVD_SOFT_RESET / 4] & VCN_UVD_SOFT_RESET_VCPU_MASK) != 0u);
++
++    printf("GATE 3 OK: BAR5 start/stop/timeout register trace verified (%u regs in vcn_regs.h)\n",
++           m.log_count);
++}
++
++/* ---- Gate 4: Ring Self-Tests & Wrap-Around ------------------------------ */
++static void test_gate4_rings(void)
++{
++    static uint32_t dec_buf[VCN_DEC_RING_SIZE / 4];
++    static uint32_t enc1_buf[VCN_ENC_RING_SIZE / 4];
++    struct vcn_ring dec_r, enc1_r;
++    struct mock_hw m;
++    volatile uint32_t fence = 0;
++
++    memset(&m, 0, sizeof(m));
++    memset(dec_buf, 0, sizeof(dec_buf));
++    memset(enc1_buf, 0, sizeof(enc1_buf));
++    vcn_ring_init(&dec_r, dec_buf, 0x10000000ULL, VCN_DEC_RING_SIZE, 0, 0);
++    vcn_ring_init(&enc1_r, enc1_buf, 0x10002000ULL, VCN_ENC_RING_SIZE, 1, 1);
++
++    m.dec_ring = &dec_r;
++    m.enc1_ring = &enc1_r;
++    m.fence_cpu = &fence;
++    m.auto_complete_dec = 1;
++    m.auto_complete_enc = 1;
++    m.enc_test_seq = 1u;
++
++    CHECK(vcn_hw_dec_ring_test(&g_mock_ops, &m, &dec_r, 1000) == VCN_OK);
++    CHECK(m.regs[VCN_REG_UVD_SCRATCH9 / 4] == 0xDEADBEEFu);
++    CHECK((dec_r.wptr & 0x0Fu) == 0u);
++    CHECK(dec_r.wptr == 16u);
++
++    CHECK(vcn_hw_enc_ring_test(&g_mock_ops, &m, &enc1_r, 0x10004000ULL, &fence, 1u, 1000) == VCN_OK);
++    CHECK(fence == 1u);
++    CHECK((enc1_r.wptr & 0x3Fu) == 0u);
++    CHECK(enc1_r.wptr == 64u);
++    CHECK(enc1_buf[0] == VCN_ENC_CMD_FENCE);
++    CHECK(enc1_buf[1] == 0x10004000u);
++    CHECK(enc1_buf[2] == 0x0u);
++    CHECK(enc1_buf[3] == 1u);
++    CHECK(enc1_buf[4] == VCN_ENC_CMD_TRAP);
++    CHECK(enc1_buf[5] == VCN_ENC_CMD_END);
++
++    /* Force wrap-around near end of enc1 ring */
++    enc1_r.wptr = enc1_r.size_dwords - 3u;
++    m.enc_test_seq = 42u;
++    CHECK(vcn_hw_enc_ring_submit_ib(&g_mock_ops, &m, &enc1_r,
++                                    0x00000002CAFE0000ULL, 180u,
++                                    0x00000002DEAD0000ULL, &fence, 42u, 10) == VCN_OK);
++    CHECK(enc1_buf[enc1_r.size_dwords - 3u] == VCN_ENC_CMD_IB);
++    CHECK(enc1_buf[enc1_r.size_dwords - 2u] == 0u); /* VMID 0 */
++    CHECK(enc1_buf[enc1_r.size_dwords - 1u] == 0xCAFE0000u); /* LO first in ring! */
++    CHECK(enc1_buf[0] == 0x00000002u);                       /* HI second in ring! */
++    CHECK(enc1_buf[1] == 180u);
++    CHECK((enc1_r.wptr & 0x3Fu) == 0u);
++    CHECK(enc1_r.wptr == 64u);
++
++    /* Timeout test */
++    m.auto_complete_enc = 0;
++    CHECK(vcn_hw_enc_ring_submit_ib(&g_mock_ops, &m, &enc1_r,
++                                    0x10000ULL, 10u, 0x20000ULL, &fence, 99u, 1) == VCN_ETIMEDOUT);
++
++    printf("GATE 4 OK: DEC 0xDEADBEEF, ENC FENCE+TRAP+END, wrap-around & timeout verified\n");
++}
++
++/* ---- IB parser helper --------------------------------------------------- */
++static const uint32_t* find_pkg(const uint32_t* ib, int ndw, uint32_t cmd_id, uint32_t* out_bytes)
++{
++    int pos = 0;
++    while (pos + 2 <= ndw) {
++        uint32_t bytes = ib[pos];
++        uint32_t id = ib[pos + 1];
++        CHECK(bytes >= 8u && (bytes & 3u) == 0u);
++        CHECK(pos + (int)(bytes / 4u) <= ndw);
++        if (id == cmd_id) {
++            *out_bytes = bytes;
++            return &ib[pos];
++        }
++        pos += (int)(bytes / 4u);
++    }
++    return NULL;
++}
++
++/* ---- Gate 5: VCN 2.0 H.264 Encode IB Structural Verification ------------ */
++static void test_gate5_encode_ib(void)
++{
++    static uint32_t ib[RENCODE_IB_MAX_DWORDS];
++    struct vcn_enc_layout layout;
++    struct vcn_enc_session_params sess;
++    struct vcn_enc_frame_params frame;
++    uint32_t bytes = 0, total_after_si = 0;
++    const uint32_t* p;
++    int ndw, pos;
++
++    CHECK(vcn_enc_calc_layout(1920, 1080, &layout) == 0);
++    memset(&sess, 0, sizeof(sess));
++    sess.interface_version = 0x00010014u;
++    sess.width = 1920;
++    sess.height = 1080;
++    sess.fps_num = 90;
++    sess.fps_den = 1;
++    sess.mean_bitrate = 100000000;
++    sess.max_bitrate = 120000000;
++    sess.rc_method = RENCODE_RATE_CONTROL_CBR;
++    sess.qp_init = 26;
++    sess.qp_min = 14;
++    sess.qp_max = 46;
++    sess.level_idc = 51;
++    sess.low_latency = 1;
++    sess.deblocking = 0;
++
++    /* begin IB */
++    ndw = vcn_enc_build_begin_ib(ib, RENCODE_IB_MAX_DWORDS, &layout, &sess, 0x0000000301000000ULL, 1u);
++    CHECK(ndw > 0);
++    p = find_pkg(ib, ndw, RENCODE_IB_PARAM_SESSION_INFO, &bytes);
++    CHECK(p && bytes == 24u);
++    CHECK(p[2] == 0x00010014u);
++    CHECK(p[3] == 0x00000003u && p[4] == 0x01000000u); /* HI before LO! */
++    CHECK(p[5] == RENCODE_ENGINE_TYPE_ENCODE);
++
++    p = find_pkg(ib, ndw, RENCODE_IB_PARAM_TASK_INFO, &bytes);
++    CHECK(p && bytes == 20u);
++    total_after_si = (uint32_t)ndw * 4u - 24u;
++    CHECK(p[2] == total_after_si);
++    CHECK(p[3] == 1u && p[4] == 0u);
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_INITIALIZE, &bytes) != NULL);
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_INIT_RC, &bytes) != NULL);
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_INIT_RC_VBV_BUFFER_LEVEL, &bytes) != NULL);
++
++    /* encode IB */
++    memset(&frame, 0, sizeof(frame));
++    frame.is_idr = 1;
++    frame.frame_num = 0;
++    frame.idr_pic_id = 0;
++    frame.qp = 22;
++    frame.rec_slot = 0;
++    frame.ref_slot = 1;
++    frame.task_id = 2;
++    frame.si_gpu_addr = 0x0000000301000000ULL;
++    frame.input_y_gpu_addr = 0x0000000402000000ULL;
++    frame.input_uv_gpu_addr = 0x0000000402000000ULL + layout.luma_size;
++    frame.dpb_gpu_addr = 0x0000000503000000ULL;
++    frame.bitstream_gpu_addr = 0x0000000604000000ULL;
++    frame.feedback_gpu_addr = 0x0000000705000000ULL;
++
++    ndw = vcn_enc_build_encode_ib(ib, RENCODE_IB_MAX_DWORDS, &layout, &sess, &frame);
++    CHECK(ndw > 0);
++    pos = 0;
++    while (pos + 2 <= ndw) {
++        pos += (int)(ib[pos] / 4u);
++    }
++    CHECK(pos == ndw);
++    p = find_pkg(ib, ndw, RENCODE_IB_PARAM_TASK_INFO, &bytes);
++    CHECK(p && p[2] == (uint32_t)ndw * 4u - 24u && p[4] == 1u);
++
++    /* VCN 2.0 quality_params must have 5 payload dwords (7 total including size+id) */
++    p = find_pkg(ib, ndw, RENCODE_IB_PARAM_QUALITY_PARAMS, &bytes);
++    CHECK(p && bytes == 7u * 4u);
++
++    /* VCN 2.0 ctx must include 3 trailing RGB offsets: 2 + (2+1+1+1+1+68+2+68+2+1+3) = 153? wait verify exact! */
++    /* 2(hdr) + 2(addr) + 4(swizzle,luma_p,chroma_p,num_rec) + 68(rec[34]*2) + 2(pre_p) + 68(pre_rec) + 2(pre_yuv) + 1(2pass) + 3(rgb) = 152 dwords */
++    p = find_pkg(ib, ndw, RENCODE_V2_IB_PARAM_ENCODE_CONTEXT_BUFFER, &bytes);
++    CHECK(p && bytes == 152u * 4u);
++    CHECK(p[2] == 0x00000005u && p[3] == 0x03000000u); /* HI before LO! */
++    CHECK(p[4] == RENCODE_REC_SWIZZLE_LINEAR);
++    CHECK(p[7] == 2u); /* num_reconstructed_pictures */
++    CHECK(p[8] == 0u && p[9] == layout.luma_size);
++    CHECK(p[10] == layout.dpb_slot_bytes && p[11] == layout.dpb_slot_bytes + layout.luma_size);
++
++    /* encode_params HI-before-LO input Y/UV */
++    p = find_pkg(ib, ndw, RENCODE_V2_IB_PARAM_ENCODE_PARAMS, &bytes);
++    CHECK(p && bytes == 13u * 4u);
++    CHECK(p[2] == RENCODE_PICTURE_TYPE_I);
++    CHECK(p[4] == 0x00000004u && p[5] == 0x02000000u);
++    CHECK(p[6] == 0x00000004u && p[7] == 0x02000000u + layout.luma_size);
++    CHECK(p[11] == 0xFFFFFFFFu && p[12] == 0u);
++
++    /* bitstream & feedback HI-before-LO */
++    p = find_pkg(ib, ndw, RENCODE_V2_IB_PARAM_VIDEO_BITSTREAM_BUFFER, &bytes);
++    CHECK(p && p[3] == 0x00000006u && p[4] == 0x04000000u);
++    p = find_pkg(ib, ndw, RENCODE_V2_IB_PARAM_FEEDBACK_BUFFER, &bytes);
++    CHECK(p && p[3] == 0x00000007u && p[4] == 0x05000000u);
++
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_SET_SPEED_ENCODING_MODE, &bytes) != NULL);
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_ENCODE, &bytes) != NULL);
++
++    /* destroy IB */
++    ndw = vcn_enc_build_destroy_ib(ib, RENCODE_IB_MAX_DWORDS, 0x00010014u, 0x0000000301000000ULL, 3u);
++    CHECK(ndw > 0);
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_CLOSE_SESSION, &bytes) != NULL);
++    CHECK(find_pkg(ib, ndw, RENCODE_IB_OP_CLOSE_SESSION, &bytes)[1] == 0x01000002u);
++
++    printf("GATE 5 OK: VCN 2.0 begin/encode/destroy IB structure & HI-before-LO verified\n");
++}
++
++/* ---- Gate 6: Bit-Exact Slice Header Template Decode --------------------- */
++struct ref_bw {
++    uint8_t bits[512];
++    uint32_t n;
++};
++static void rbw_u(struct ref_bw* b, uint32_t n, uint32_t v)
++{
++    uint32_t i;
++    for (i = 0; i < n; i++) b->bits[b->n++] = (uint8_t)((v >> (n - 1u - i)) & 1u);
++}
++static void rbw_ue(struct ref_bw* b, uint32_t v)
++{
++    uint32_t code = v + 1u, tmp = code, x = 0;
++    while (tmp) { tmp >>= 1; x++; }
++    if (x > 1) rbw_u(b, x - 1, 0);
++    rbw_u(b, x, code);
++}
++static void rbw_se(struct ref_bw* b, int32_t v)
++{
++    rbw_ue(b, v <= 0 ? (uint32_t)(-2 * v) : (uint32_t)(2 * v - 1));
++}
++
++static void verify_slice_hdr_case(uint32_t is_idr, uint32_t frame_num, uint32_t idr_pic_id,
++                                  uint32_t deblocking, uint32_t qp)
++{
++    static uint32_t ib[RENCODE_IB_MAX_DWORDS];
++    struct vcn_enc_layout layout;
++    struct vcn_enc_session_params sess;
++    struct vcn_enc_frame_params frame;
++    const uint32_t* p;
++    uint32_t bytes = 0, i, cdw = 0, byte_idx = 0, bit_in_byte = 0;
++    struct ref_bw got, exp;
++    int ndw;
++
++    CHECK(vcn_enc_calc_layout(1280, 720, &layout) == 0);
++    memset(&sess, 0, sizeof(sess));
++    sess.interface_version = 0x00010014u;
++    sess.width = 1280; sess.height = 720;
++    sess.fps_num = 60; sess.fps_den = 1;
++    sess.deblocking = deblocking;
++    memset(&frame, 0, sizeof(frame));
++    frame.is_idr = is_idr;
++    frame.frame_num = frame_num;
++    frame.idr_pic_id = idr_pic_id;
++    frame.qp = qp;
++    frame.si_gpu_addr = 0x1000000ULL;
++
++    ndw = vcn_enc_build_encode_ib(ib, RENCODE_IB_MAX_DWORDS, &layout, &sess, &frame);
++    CHECK(ndw > 0);
++    p = find_pkg(ib, ndw, RENCODE_V2_IB_PARAM_SLICE_HEADER, &bytes);
++    CHECK(p && bytes == (2u + 16u + 32u) * 4u);
++
++    const uint32_t* tpl = p + 2;
++    const uint32_t* insts = p + 2 + 16;
++
++    /* Execute template instructions as VCN 2.0 firmware does (big-endian DWORDs, DWORD-aligned COPY) */
++    memset(&got, 0, sizeof(got));
++    for (i = 0; i < 16u; i++) {
++        uint32_t op = insts[i * 2u];
++        uint32_t nb = insts[i * 2u + 1u];
++        if (op == RENCODE_HEADER_INSTRUCTION_END) break;
++        if (op == RENCODE_HEADER_INSTRUCTION_COPY) {
++            uint32_t k;
++            byte_idx = 0; bit_in_byte = 0;
++            for (k = 0; k < nb; k++) {
++                uint32_t w = tpl[cdw];
++                uint32_t shift = 24u - byte_idx * 8u;
++                uint8_t cur_byte = (uint8_t)((w >> shift) & 0xFFu);
++                got.bits[got.n++] = (uint8_t)((cur_byte >> (7u - bit_in_byte)) & 1u);
++                if (++bit_in_byte == 8u) {
++                    bit_in_byte = 0;
++                    if (++byte_idx == 4u) { byte_idx = 0; cdw++; }
++                }
++            }
++            if (byte_idx > 0u || bit_in_byte > 0u) cdw++;
++        } else if (op == RENCODE_H264_HEADER_INSTRUCTION_FIRST_MB) {
++            rbw_ue(&got, 0u);
++        } else if (op == RENCODE_H264_HEADER_INSTRUCTION_SLICE_QP_DELTA) {
++            rbw_se(&got, (int32_t)qp - 26);
++        } else {
++            CHECK(0);
++        }
++    }
++
++    /* Reference: mft-h264/src/h264_syntax.cpp WriteSliceHeader exact output */
++    memset(&exp, 0, sizeof(exp));
++    rbw_u(&exp, 1, 0);
++    rbw_u(&exp, 2, is_idr ? 3u : 2u);
++    rbw_u(&exp, 5, is_idr ? 5u : 1u);
++    rbw_ue(&exp, 0u);                     /* first_mb_in_slice */
++    rbw_ue(&exp, is_idr ? 7u : 5u);       /* slice_type */
++    rbw_ue(&exp, 0u);                     /* pic_parameter_set_id */
++    rbw_u(&exp, 8, frame_num & 0xFFu);    /* frame_num */
++    if (is_idr) rbw_ue(&exp, idr_pic_id & 1u);
++    if (!is_idr) {
++        rbw_u(&exp, 1, 0);                /* num_ref_idx_active_override_flag */
++        rbw_u(&exp, 1, 0);                /* ref_pic_list_modification_flag_l0 */
++    }
++    if (is_idr) {
++        rbw_u(&exp, 1, 0);                /* no_output_of_prior_pics_flag */
++        rbw_u(&exp, 1, 0);                /* long_term_reference_flag */
++    } else {
++        rbw_u(&exp, 1, 0);                /* adaptive_ref_pic_marking_mode_flag */
++    }
++    rbw_se(&exp, (int32_t)qp - 26);       /* slice_qp_delta */
++    rbw_ue(&exp, deblocking ? 0u : 1u);
++    if (deblocking) {
++        rbw_se(&exp, 0);
++        rbw_se(&exp, 0);
++    }
++
++    CHECK(got.n == exp.n);
++    CHECK(memcmp(got.bits, exp.bits, exp.n) == 0);
++}
++
++static void test_gate6_slice_header(void)
++{
++    verify_slice_hdr_case(1, 0, 0, 0, 22);
++    verify_slice_hdr_case(1, 0, 1, 1, 28);
++    verify_slice_hdr_case(0, 1, 0, 0, 26);
++    verify_slice_hdr_case(0, 127, 0, 1, 30);
++    verify_slice_hdr_case(0, 255, 0, 0, 18);
++    printf("GATE 6 OK: H.264 slice header template decodes bit-exact vs mft-h264 SPS/PPS (5/5 cases)\n");
++}
++
++/* ---- Gate 7: Feedback & Resolution Budgets ------------------------------ */
++static void test_gate7_feedback_and_budgets(void)
++{
++    static const struct { uint32_t w, h; } res[] = {
++        { 640, 480 }, { 1280, 720 }, { 1920, 1080 }, { 2112, 2304 }, { 2496, 2668 }
++    };
++    struct vcn_enc_layout layout;
++    uint32_t fb[16];
++    uint32_t out_bytes = 0;
++    size_t i;
++
++    for (i = 0; i < sizeof(res) / sizeof(res[0]); i++) {
++        CHECK(vcn_enc_calc_layout(res[i].w, res[i].h, &layout) == 0);
++        CHECK(layout.total_bytes <= VCN_ENC_MAX_SESSION_BYTES);
++        CHECK((layout.pitch & 255u) == 0u);
++        CHECK((layout.dpb_slot_bytes & 4095u) == 0u);
++        printf("  budget %ux%u: pitch=%u total=%.2f MiB (limit 45.00 MiB)\n",
++               res[i].w, res[i].h, layout.pitch, (double)layout.total_bytes / (1024.0 * 1024.0));
++    }
++    /* Reject odd / out-of-range */
++    CHECK(vcn_enc_calc_layout(1365, 768, &layout) < 0);
++    CHECK(vcn_enc_calc_layout(8, 8, &layout) < 0);
++    CHECK(vcn_enc_calc_layout(4098, 2160, &layout) < 0);
++
++    /* Feedback parser */
++    memset(fb, 0, sizeof(fb));
++    fb[1] = 1u; fb[6] = 123456u; fb[8] = 100u;
++    CHECK(vcn_enc_parse_feedback(fb, 4u * 1024u * 1024u, &out_bytes) == 0 && out_bytes == 123356u);
++    fb[1] = 0u;
++    CHECK(vcn_enc_parse_feedback(fb, 4u * 1024u * 1024u, &out_bytes) < 0);
++    fb[1] = 1u; fb[6] = 50u; fb[8] = 100u;
++    CHECK(vcn_enc_parse_feedback(fb, 4u * 1024u * 1024u, &out_bytes) < 0);
++    fb[1] = 1u; fb[6] = 5u * 1024u * 1024u; fb[8] = 0u;
++    CHECK(vcn_enc_parse_feedback(fb, 4u * 1024u * 1024u, &out_bytes) < 0);
++    fb[1] = 1u; fb[6] = 100u; fb[8] = 100u;
++    CHECK(vcn_enc_parse_feedback(fb, 4u * 1024u * 1024u, &out_bytes) < 0);
++
++    printf("GATE 7 OK: Feedback parser & 5/5 resolution GART budgets verified\n");
++}
++
++int main(void)
++{
++    uint32_t fw_size = test_gate1_firmware();
++    test_gate2_pci_ids();
++    test_gate3_hw_start_stop(fw_size);
++    test_gate4_rings();
++    test_gate5_encode_ib();
++    test_gate6_slice_header();
++    test_gate7_feedback_and_budgets();
++    printf("ALL 7 VCN 2.0.3 VERIFICATION GATES PASSED (%d assertions)\n", g_checks);
++    return 0;
++}
+diff --git a/driver/kmd/vcn.c b/driver/kmd/vcn.c
+new file mode 100644
+index 000000000..50647afcd
+--- /dev/null
++++ b/driver/kmd/vcn.c
+@@ -0,0 +1,817 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Lazy on-demand VCN 2.0.3 hardware H.264 encode engine for Retail PS5
++ * (Oberon / Oberon Plus).
++ *
++ * Non-negotiable safety invariants:
++ *   - Strict PCI ID gate: 0x13FC, 0x13DB, 0x13F9, 0x13FA, 0x13FB only.
++ *     BC-250 (0x13F8/0x13FE) and PS5 Pro Viola (0x13DA/0x13DC) are NEVER touched.
++ *   - Zero boot risk: VcnStart() only allocates software state and reads the
++ *     VcnEncodeEnable registry kill-switch (default 1). No VCN BAR5 access occurs
++ *     until the first BC250_ESCAPE_RUN_VCN call.
++ *   - Dedicated 47 MiB VCN GART arena (0x1000000..0x3F00000) backed by scattered
++ *     4 KB non-paged pages (MmAllocatePagesForMdlEx), flushed on MMHUB0 only.
++ *   - Any firmware/reset/ring failure stops hardware cleanly, unbinds and frees
++ *     all GART pages, latches Failed=TRUE, and returns an error so the MFT falls
++ *     back seamlessly to the multi-slice Compute Encoder.
++ */
++#include "vcn.h"
++#include "vcn_hw.h"
++#include "vcn_enc_ib.h"
++
++#define BC250_VCN_TAG       'nV2B'
++#define BC250_VCN_FW_NAME   "ps5_vcn.bin"
++#define BC250_VCN_BAR5_LEN  0x80000ul /* = mmio.c BC250_BAR5_LENGTH */
++
++typedef struct _BC250_VCN_BO {
++    PMDL Mdl;
++    PVOID Cpu;
++    ULONGLONG GartOffset;
++    ULONGLONG Mc;
++    ULONG Size;          /* page-aligned bytes */
++    ULONG PageCount;
++    BOOLEAN Bound;
++} BC250_VCN_BO;
++
++typedef struct _BC250_VCN_SESSION {
++    BOOLEAN Active;
++    ULONG SessionId;
++    HANDLE OwnerPid;
++    struct vcn_enc_layout Layout;
++    struct vcn_enc_session_params Params;
++    ULONG TaskSeq;
++    ULONG ReconSlot;     /* ping-pong 0 / 1 */
++    BOOLEAN HasRef;
++    BC250_VCN_BO InputBo;
++    BC250_VCN_BO DpbBo;
++    BC250_VCN_BO BitstreamBo;
++    BC250_VCN_BO SiBo;
++    BC250_VCN_BO FbBo;
++    BC250_VCN_BO IbBo;
++} BC250_VCN_SESSION;
++
++typedef struct _BC250_VCN {
++    BC250_DEVICE* Device;
++    USHORT PciDeviceId;
++    BOOLEAN Supported;
++    BOOLEAN Enabled;
++    BOOLEAN HwReady;
++    BOOLEAN Failed;
++    ULONG NextSessionId;
++    ULONG FenceSeq;
++    struct vcn_fw_info FwInfo;
++
++    /* Permanent (while HwReady) GART objects at base of VCN arena */
++    BC250_VCN_BO VcpuBo;       /* FW + 128 KB stack + 512 KB context */
++    BC250_VCN_BO FwSharedBo;   /* 4 KB */
++    BC250_VCN_BO DecRingBo;    /* 4 KB */
++    BC250_VCN_BO Enc0RingBo;   /* 4 KB (2 KB ring) */
++    BC250_VCN_BO Enc1RingBo;   /* 4 KB (2 KB ring) */
++    BC250_VCN_BO FenceBo;      /* 4 KB */
++    ULONGLONG SessionArenaOffset;
++
++    struct vcn_ring RingDec;
++    struct vcn_ring RingEnc0;
++    struct vcn_ring RingEnc1;
++
++    BC250_VCN_SESSION Session;
++} BC250_VCN;
++
++/* ---- BAR5 register callbacks for pure-C vcn_hw.c ------------------------- */
++
++static uint32_t VcnBar5Read32(void* ctx, uint32_t off)
++{
++    BC250_DEVICE* dev = (BC250_DEVICE*)ctx;
++    if (!dev || !dev->Mmio || off >= BC250_VCN_BAR5_LEN || (off & 3u) != 0u) {
++        return 0xFFFFFFFFu;
++    }
++    return READ_REGISTER_ULONG((PULONG)&dev->Mmio[off / 4u]);
++}
++
++static void VcnBar5Write32(void* ctx, uint32_t off, uint32_t val)
++{
++    BC250_DEVICE* dev = (BC250_DEVICE*)ctx;
++    if (!dev || !dev->Mmio || off >= BC250_VCN_BAR5_LEN || (off & 3u) != 0u) {
++        return;
++    }
++    WRITE_REGISTER_ULONG((PULONG)&dev->Mmio[off / 4u], val);
++}
++
++static void VcnDelayUs(void* ctx, uint32_t us)
++{
++    (void)ctx;
++    KeStallExecutionProcessor(us);
++}
++
++static void VcnDelayMs(void* ctx, uint32_t ms)
++{
++    LARGE_INTEGER interval;
++    (void)ctx;
++    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
++        interval.QuadPart = -(LONGLONG)ms * 10000ll;
++        KeDelayExecutionThread(KernelMode, FALSE, &interval);
++    } else {
++        KeStallExecutionProcessor(ms * 1000u);
++    }
++}
++
++static void VcnMemoryBarrier(void* ctx)
++{
++    (void)ctx;
++    KeMemoryBarrier();
++}
++
++static const struct vcn_reg_ops g_VcnRegOps = {
++    VcnBar5Read32,
++    VcnBar5Write32,
++    VcnDelayUs,
++    VcnDelayMs,
++    VcnMemoryBarrier
++};
++
++/* ---- MDL + MMHUB0 GART buffer helpers ------------------------------------ */
++
++static void VcnFreeBo(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_VCN_BO* Bo)
++{
++    if (Bo->Bound && Bo->PageCount > 0) {
++        GartVcnUnbindPages(Device, Bo->GartOffset, Bo->PageCount);
++        Bo->Bound = FALSE;
++    }
++    if (Bo->Mdl != NULL) {
++        /* Unmap system PTEs before releasing MDL pages (prevents bugcheck 0xC4/0xD4). */
++        if (Bo->Cpu != NULL) {
++            MmUnmapLockedPages(Bo->Cpu, Bo->Mdl);
++            Bo->Cpu = NULL;
++        }
++        MmFreePagesFromMdl(Bo->Mdl);
++        IoFreeMdl(Bo->Mdl);
++        Bo->Mdl = NULL;
++    }
++    RtlZeroMemory(Bo, sizeof(*Bo));
++}
++
++static NTSTATUS VcnAllocBo(_Inout_ BC250_DEVICE* Device,
++                           ULONGLONG GartOffset,
++                           ULONG SizeBytes,
++                           BOOLEAN ZeroFill,
++                           _Out_ BC250_VCN_BO* Bo)
++{
++    PHYSICAL_ADDRESS low, high, skip;
++    ULONG rounded, pages, i;
++    const PFN_NUMBER* pfns;
++    ULONGLONG* phys = NULL;
++    NTSTATUS status;
++
++    RtlZeroMemory(Bo, sizeof(*Bo));
++    rounded = (SizeBytes + PAGE_SIZE - 1u) & ~(ULONG)(PAGE_SIZE - 1u);
++    pages = rounded / PAGE_SIZE;
++    if (pages == 0 ||
++        GartOffset < BC250_VCN_GTT_BASE ||
++        GartOffset >= BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE ||
++        (ULONGLONG)rounded > (BC250_VCN_GTT_BASE + BC250_VCN_GTT_SIZE) - GartOffset) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    low.QuadPart = 0;
++    high.QuadPart = 0xFFFFFFFFFFFll; /* 44-bit DMA mask */
++    skip.QuadPart = 0;
++
++    Bo->Mdl = MmAllocatePagesForMdlEx(low, high, skip, rounded, MmCached,
++                                      MM_ALLOCATE_FULLY_REQUIRED | (ZeroFill ? MM_DONT_ZERO_ALLOCATION : 0));
++    if (Bo->Mdl == NULL) {
++        /* Fallback without flags if MM_DONT_ZERO_ALLOCATION is disallowed */
++        Bo->Mdl = MmAllocatePagesForMdlEx(low, high, skip, rounded, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
++    }
++    if (Bo->Mdl == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    Bo->Cpu = MmGetSystemAddressForMdlSafe(Bo->Mdl, NormalPagePriority | MdlMappingNoExecute);
++    if (Bo->Cpu == NULL) {
++        MmFreePagesFromMdl(Bo->Mdl);
++        IoFreeMdl(Bo->Mdl);
++        RtlZeroMemory(Bo, sizeof(*Bo));
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    if (ZeroFill) {
++        RtlZeroMemory(Bo->Cpu, rounded);
++    }
++
++    phys = (ULONGLONG*)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)pages * sizeof(ULONGLONG), BC250_VCN_TAG);
++    if (phys == NULL) {
++        VcnFreeBo(Device, Bo);
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    pfns = MmGetMdlPfnArray(Bo->Mdl);
++    for (i = 0; i < pages; i++) {
++        phys[i] = ((ULONGLONG)pfns[i]) << PAGE_SHIFT;
++    }
++
++    Bo->GartOffset = GartOffset;
++    Bo->Size = rounded;
++    Bo->PageCount = pages;
++    status = GartVcnBindPages(Device, GartOffset, pages, phys, &Bo->Mc);
++    ExFreePoolWithTag(phys, BC250_VCN_TAG);
++    if (!NT_SUCCESS(status)) {
++        VcnFreeBo(Device, Bo);
++        return status;
++    }
++    Bo->Bound = TRUE;
++    return STATUS_SUCCESS;
++}
++
++/* ---- Session teardown / allocation --------------------------------------- */
++
++static void VcnCloseSessionLocked(_Inout_ BC250_VCN* Vcn, BOOLEAN SendDestroyIb)
++{
++    BC250_VCN_SESSION* s = &Vcn->Session;
++    int ndw;
++
++    if (!s->Active) {
++        return;
++    }
++    if (SendDestroyIb && Vcn->HwReady && s->IbBo.Cpu && s->SiBo.Mc && Vcn->FenceBo.Cpu) {
++        volatile uint32_t* fence = (volatile uint32_t*)Vcn->FenceBo.Cpu;
++        uint32_t seq = ++Vcn->FenceSeq;
++        if (seq == 0) seq = ++Vcn->FenceSeq;
++        ndw = vcn_enc_build_destroy_ib((uint32_t*)s->IbBo.Cpu, RENCODE_IB_MAX_DWORDS,
++                                       Vcn->FwInfo.enc_interface_version,
++                                       s->SiBo.Mc, ++s->TaskSeq);
++        if (ndw > 0) {
++            *fence = 0u;
++            (void)vcn_hw_enc_ring_submit_ib(&g_VcnRegOps, Vcn->Device, &Vcn->RingEnc1,
++                                            s->IbBo.Mc, (uint32_t)ndw,
++                                            Vcn->FenceBo.Mc, fence, seq, 100u);
++        }
++    }
++    VcnFreeBo(Vcn->Device, &s->IbBo);
++    VcnFreeBo(Vcn->Device, &s->FbBo);
++    VcnFreeBo(Vcn->Device, &s->SiBo);
++    VcnFreeBo(Vcn->Device, &s->BitstreamBo);
++    VcnFreeBo(Vcn->Device, &s->DpbBo);
++    VcnFreeBo(Vcn->Device, &s->InputBo);
++    RtlZeroMemory(s, sizeof(*s));
++}
++
++static void VcnTeardownHwLocked(_Inout_ BC250_VCN* Vcn)
++{
++    VcnCloseSessionLocked(Vcn, FALSE);
++    if (Vcn->HwReady) {
++        (void)vcn_hw_stop(&g_VcnRegOps, Vcn->Device, 200u);
++        Vcn->HwReady = FALSE;
++    }
++    VcnFreeBo(Vcn->Device, &Vcn->FenceBo);
++    VcnFreeBo(Vcn->Device, &Vcn->Enc1RingBo);
++    VcnFreeBo(Vcn->Device, &Vcn->Enc0RingBo);
++    VcnFreeBo(Vcn->Device, &Vcn->DecRingBo);
++    VcnFreeBo(Vcn->Device, &Vcn->FwSharedBo);
++    VcnFreeBo(Vcn->Device, &Vcn->VcpuBo);
++    Vcn->SessionArenaOffset = 0;
++}
++
++/* ---- Lazy hardware bring-up ---------------------------------------------- */
++
++static NTSTATUS VcnEnsureHwReadyLocked(_Inout_ BC250_VCN* Vcn)
++{
++    BC250_DEVICE* dev = Vcn->Device;
++    PUCHAR fwData = NULL;
++    ULONG fwSize = 0;
++    ULONGLONG cursor;
++    struct vcn_hw_config cfg;
++    volatile struct vcn_fw_shared* fwShared;
++    volatile uint32_t* fence;
++    NTSTATUS status;
++    int r;
++
++    if (Vcn->HwReady) {
++        return STATUS_SUCCESS;
++    }
++    if (!Vcn->Supported) {
++        return STATUS_NOT_SUPPORTED;
++    }
++    if (!Vcn->Enabled || Vcn->Failed) {
++        return STATUS_DEVICE_NOT_READY;
++    }
++    if (!dev->FullWddm || dev->Mmio == NULL || dev->Gart == NULL || dev->GpuMem == NULL) {
++        return STATUS_DEVICE_NOT_READY;
++    }
++
++    status = PspReadFirmwareFile(BC250_VCN_FW_NAME, &fwData, &fwSize);
++    if (!NT_SUCCESS(status)) {
++        GuardLog("vcn: failed to read %s (0x%08X); disabling VCN for this boot", BC250_VCN_FW_NAME, status);
++        Vcn->Failed = TRUE;
++        return status;
++    }
++
++    r = vcn_fw_validate(fwData, fwSize, &Vcn->FwInfo);
++    if (r != VCN_OK) {
++        GuardLog("vcn: %s failed header/CRC validation (%d)", BC250_VCN_FW_NAME, r);
++        PspFreeFirmwareFile(fwData);
++        Vcn->Failed = TRUE;
++        return STATUS_INVALID_IMAGE_FORMAT;
++    }
++
++    /* Lay out permanent VCN BOs from BC250_VCN_GTT_BASE */
++    cursor = BC250_VCN_GTT_BASE;
++    status = VcnAllocBo(dev, cursor, Vcn->FwInfo.aligned_bo_size, TRUE, &Vcn->VcpuBo);
++    if (NT_SUCCESS(status)) {
++        cursor += Vcn->VcpuBo.Size;
++        status = VcnAllocBo(dev, cursor, VCN_FW_SHARED_SIZE, TRUE, &Vcn->FwSharedBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += Vcn->FwSharedBo.Size;
++        status = VcnAllocBo(dev, cursor, VCN_DEC_RING_SIZE, TRUE, &Vcn->DecRingBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += Vcn->DecRingBo.Size;
++        status = VcnAllocBo(dev, cursor, PAGE_SIZE, TRUE, &Vcn->Enc0RingBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += Vcn->Enc0RingBo.Size;
++        status = VcnAllocBo(dev, cursor, PAGE_SIZE, TRUE, &Vcn->Enc1RingBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += Vcn->Enc1RingBo.Size;
++        status = VcnAllocBo(dev, cursor, PAGE_SIZE, TRUE, &Vcn->FenceBo);
++    }
++    if (!NT_SUCCESS(status)) {
++        GuardLog("vcn: GART arena allocation failed (0x%08X)", status);
++        PspFreeFirmwareFile(fwData);
++        VcnTeardownHwLocked(Vcn);
++        Vcn->Failed = TRUE;
++        return status;
++    }
++    cursor += Vcn->FenceBo.Size;
++    Vcn->SessionArenaOffset = cursor;
++
++    /* Copy VCN microcode payload (past 256-byte common header) into vcpu_bo + 0 */
++    RtlCopyMemory(Vcn->VcpuBo.Cpu, fwData + Vcn->FwInfo.ucode_offset, Vcn->FwInfo.ucode_size);
++    PspFreeFirmwareFile(fwData);
++    fwData = NULL;
++
++    /* Setup fw_shared multi-queue flag and ring descriptors */
++    fwShared = (volatile struct vcn_fw_shared*)Vcn->FwSharedBo.Cpu;
++    fwShared->present_flag_0 = VCN_MULTI_QUEUE_FLAG;
++    vcn_ring_init(&Vcn->RingDec, (uint32_t*)Vcn->DecRingBo.Cpu, Vcn->DecRingBo.Mc, VCN_DEC_RING_SIZE, 0, 0);
++    vcn_ring_init(&Vcn->RingEnc0, (uint32_t*)Vcn->Enc0RingBo.Cpu, Vcn->Enc0RingBo.Mc, VCN_ENC_RING_SIZE, 1, 0);
++    vcn_ring_init(&Vcn->RingEnc1, (uint32_t*)Vcn->Enc1RingBo.Cpu, Vcn->Enc1RingBo.Mc, VCN_ENC_RING_SIZE, 1, 1);
++
++    RtlZeroMemory(&cfg, sizeof(cfg));
++    cfg.vcpu_gpu_addr = Vcn->VcpuBo.Mc;
++    cfg.fw_file_size = fwSize;
++    cfg.fw_shared_gpu_addr = Vcn->FwSharedBo.Mc;
++    cfg.gb_addr_config = VCN_CYAN_SKILLFISH_GB_ADDR_CONFIG;
++    cfg.boot_timeout_ms = 1000u;
++    cfg.ring_dec = &Vcn->RingDec;
++    cfg.ring_enc0 = &Vcn->RingEnc0;
++    cfg.ring_enc1 = &Vcn->RingEnc1;
++
++    KeMemoryBarrier();
++    r = vcn_hw_start(&g_VcnRegOps, dev, &cfg, fwShared);
++    if (r != VCN_OK) {
++        GuardLog("vcn: vcn_hw_start failed (%d); latching disabled", r);
++        VcnTeardownHwLocked(Vcn);
++        Vcn->Failed = TRUE;
++        return STATUS_IO_TIMEOUT;
++    }
++
++    r = vcn_hw_dec_ring_test(&g_VcnRegOps, dev, &Vcn->RingDec, 200000u);
++    if (r != VCN_OK) {
++        GuardLog("vcn: DEC ring test fail (%d): st=0x%X lmi=0x%X cntl=0x%X r=%u w=%u sc9=0x%X db=0x%X",
++                 r,
++                 VcnBar5Read32(dev, VCN_REG_UVD_STATUS),
++                 VcnBar5Read32(dev, VCN_REG_UVD_LMI_STATUS),
++                 VcnBar5Read32(dev, VCN_REG_UVD_RBC_RB_CNTL),
++                 VcnBar5Read32(dev, VCN_REG_UVD_RBC_RB_RPTR),
++                 VcnBar5Read32(dev, VCN_REG_UVD_RBC_RB_WPTR),
++                 VcnBar5Read32(dev, VCN_REG_UVD_SCRATCH9),
++                 VcnBar5Read32(dev, VCN_REG_BIF_MMSCH0_DOORBELL_RANGE));
++        (void)vcn_hw_stop(&g_VcnRegOps, dev, 200u);
++        VcnTeardownHwLocked(Vcn);
++        Vcn->Failed = TRUE;
++        return STATUS_IO_DEVICE_ERROR;
++    }
++
++    fence = (volatile uint32_t*)Vcn->FenceBo.Cpu;
++    Vcn->FenceSeq = 1u;
++    r = vcn_hw_enc_ring_test(&g_VcnRegOps, dev, &Vcn->RingEnc1, Vcn->FenceBo.Mc, fence, Vcn->FenceSeq, 200000u);
++    if (r != VCN_OK) {
++        GuardLog("vcn: ENC1 ring test fail (%d): st=0x%X lmi=0x%X r2=%u w2=%u f=%u db=0x%X",
++                 r,
++                 VcnBar5Read32(dev, VCN_REG_UVD_STATUS),
++                 VcnBar5Read32(dev, VCN_REG_UVD_LMI_STATUS),
++                 VcnBar5Read32(dev, VCN_REG_UVD_RB_RPTR2),
++                 VcnBar5Read32(dev, VCN_REG_UVD_RB_WPTR2),
++                 (ULONG)*fence,
++                 VcnBar5Read32(dev, VCN_REG_BIF_MMSCH0_DOORBELL_RANGE));
++        (void)vcn_hw_stop(&g_VcnRegOps, dev, 200u);
++        VcnTeardownHwLocked(Vcn);
++        Vcn->Failed = TRUE;
++        return STATUS_IO_DEVICE_ERROR;
++    }
++
++    Vcn->HwReady = TRUE;
++    GuardLog("vcn: VCN 2.0.3 ready (pci=0x%04X, enc=%u.%u, iface=0x%08X, arena=0x%llX)",
++             Vcn->PciDeviceId, Vcn->FwInfo.enc_major, Vcn->FwInfo.enc_minor,
++             Vcn->FwInfo.enc_interface_version, Vcn->SessionArenaOffset);
++    return STATUS_SUCCESS;
++}
++
++/* ---- Session init & encode ----------------------------------------------- */
++
++static NTSTATUS VcnHandleSessionInitLocked(_Inout_ BC250_VCN* Vcn, _Inout_ BC250_ESCAPE_VCN* Data)
++{
++    struct vcn_enc_layout layout;
++    struct vcn_enc_session_params sp;
++    BC250_VCN_SESSION* s = &Vcn->Session;
++    ULONGLONG cursor;
++    NTSTATUS status;
++    volatile uint32_t* fence;
++    uint32_t seq;
++    int r, ndw;
++
++    status = VcnEnsureHwReadyLocked(Vcn);
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
++
++    r = vcn_enc_calc_layout(Data->Width, Data->Height, &layout);
++    if (r != 0) {
++        return (r == -28) ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_PARAMETER;
++    }
++
++    /* Replace any prior session cleanly (guarantees <= 34 MiB inside 47 MiB arena) */
++    if (s->Active) {
++        VcnCloseSessionLocked(Vcn, TRUE);
++    }
++
++    cursor = Vcn->SessionArenaOffset;
++    status = VcnAllocBo(Vcn->Device, cursor, layout.input_bytes, TRUE, &s->InputBo);
++    if (NT_SUCCESS(status)) {
++        cursor += s->InputBo.Size;
++        status = VcnAllocBo(Vcn->Device, cursor, layout.dpb_total_bytes, TRUE, &s->DpbBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += s->DpbBo.Size;
++        status = VcnAllocBo(Vcn->Device, cursor, layout.bitstream_bytes, FALSE, &s->BitstreamBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += s->BitstreamBo.Size;
++        status = VcnAllocBo(Vcn->Device, cursor, layout.si_bytes, TRUE, &s->SiBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += s->SiBo.Size;
++        status = VcnAllocBo(Vcn->Device, cursor, layout.fb_bytes, TRUE, &s->FbBo);
++    }
++    if (NT_SUCCESS(status)) {
++        cursor += s->FbBo.Size;
++        status = VcnAllocBo(Vcn->Device, cursor, layout.ib_bytes, TRUE, &s->IbBo);
++    }
++    if (!NT_SUCCESS(status)) {
++        VcnCloseSessionLocked(Vcn, FALSE);
++        return status;
++    }
++
++    RtlZeroMemory(&sp, sizeof(sp));
++    sp.interface_version = Vcn->FwInfo.enc_interface_version;
++    sp.width = Data->Width;
++    sp.height = Data->Height;
++    sp.fps_num = Data->FpsNum ? Data->FpsNum : 60u;
++    sp.fps_den = Data->FpsDen ? Data->FpsDen : 1u;
++    sp.mean_bitrate = Data->MeanBitRate ? Data->MeanBitRate : 20000000u;
++    sp.max_bitrate = Data->MaxBitRate ? Data->MaxBitRate : sp.mean_bitrate;
++    if (Data->RateControl == 3u) sp.rc_method = RENCODE_RATE_CONTROL_NONE;
++    else if (Data->RateControl == 1u || Data->RateControl == 2u) sp.rc_method = RENCODE_RATE_CONTROL_PEAK_VBR;
++    else sp.rc_method = RENCODE_RATE_CONTROL_CBR;
++    sp.qp_init = Data->QpInit ? Data->QpInit : 26u;
++    sp.qp_min = Data->QpMin ? Data->QpMin : 14u;
++    sp.qp_max = Data->QpMax ? Data->QpMax : 46u;
++    sp.level_idc = Data->LevelIdc ? Data->LevelIdc : 51u;
++    sp.low_latency = Data->LowLatency ? 1u : 0u;
++    sp.deblocking = Data->Deblocking ? 1u : 0u;
++
++    s->Active = TRUE;
++    s->SessionId = ++Vcn->NextSessionId;
++    if (s->SessionId == 0) s->SessionId = ++Vcn->NextSessionId;
++    s->OwnerPid = PsGetCurrentProcessId();
++    s->Layout = layout;
++    s->Params = sp;
++    s->TaskSeq = 1u;
++    s->ReconSlot = 0u;
++    s->HasRef = FALSE;
++
++    ndw = vcn_enc_build_begin_ib((uint32_t*)s->IbBo.Cpu, RENCODE_IB_MAX_DWORDS,
++                                 &s->Layout, &s->Params, s->SiBo.Mc, s->TaskSeq);
++    if (ndw <= 0) {
++        VcnCloseSessionLocked(Vcn, FALSE);
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    fence = (volatile uint32_t*)Vcn->FenceBo.Cpu;
++    seq = ++Vcn->FenceSeq;
++    if (seq == 0) seq = ++Vcn->FenceSeq;
++    *fence = 0u;
++    r = vcn_hw_enc_ring_submit_ib(&g_VcnRegOps, Vcn->Device, &Vcn->RingEnc1,
++                                  s->IbBo.Mc, (uint32_t)ndw,
++                                  Vcn->FenceBo.Mc, fence, seq, 500u);
++    if (r != VCN_OK) {
++        GuardLog("vcn: session begin IB timed out (%d); stopping VCN", r);
++        VcnTeardownHwLocked(Vcn);
++        Vcn->Failed = TRUE;
++        return STATUS_IO_TIMEOUT;
++    }
++
++    Data->SessionId = s->SessionId;
++    Data->FwVersion = Vcn->FwInfo.ucode_version;
++    Data->InterfaceVersion = Vcn->FwInfo.enc_interface_version;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS VcnHandleEncodeLocked(_Inout_ BC250_VCN* Vcn, _Inout_ BC250_ESCAPE_VCN* Data)
++{
++    BC250_VCN_SESSION* s = &Vcn->Session;
++    struct vcn_enc_frame_params fp;
++    ULONG row, hY, hUv, copyW;
++    PUCHAR dstY, dstUv;
++    volatile uint32_t* fence;
++    uint32_t seq, outBytes = 0;
++    int ndw, r;
++
++    if (!Vcn->HwReady || !s->Active || s->SessionId != Data->SessionId) {
++        return STATUS_INVALID_HANDLE;
++    }
++    if (s->OwnerPid != PsGetCurrentProcessId()) {
++        return STATUS_ACCESS_DENIED;
++    }
++    if (Data->InputYPtr == 0 || Data->InputUvPtr == 0 || Data->OutputPtr == 0 ||
++        Data->OutputCapacity == 0 || Data->InputYPitch < s->Layout.width ||
++        Data->InputUvPitch < s->Layout.width ||
++        Data->InputYPitch > 65536u || Data->InputUvPitch > 65536u) {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    hY = s->Layout.height;
++    hUv = s->Layout.height / 2u;
++    copyW = s->Layout.width;
++    dstY = (PUCHAR)s->InputBo.Cpu;
++    dstUv = dstY + s->Layout.luma_size;
++
++    __try {
++        const UCHAR* srcY = (const UCHAR*)(ULONG_PTR)Data->InputYPtr;
++        const UCHAR* srcUv = (const UCHAR*)(ULONG_PTR)Data->InputUvPtr;
++        SIZE_T lenY = (SIZE_T)Data->InputYPitch * (SIZE_T)(hY - 1u) + copyW;
++        SIZE_T lenUv = (SIZE_T)Data->InputUvPitch * (SIZE_T)(hUv - 1u) + copyW;
++        ProbeForRead((PVOID)srcY, lenY, 1);
++        ProbeForRead((PVOID)srcUv, lenUv, 1);
++        ProbeForWrite((PVOID)(ULONG_PTR)Data->OutputPtr, Data->OutputCapacity, 1);
++
++        for (row = 0; row < hY; row++) {
++            RtlCopyMemory(dstY + (SIZE_T)row * s->Layout.pitch,
++                          srcY + (SIZE_T)row * Data->InputYPitch,
++                          copyW);
++        }
++        for (row = hY; row < s->Layout.aligned_h; row++) {
++            RtlCopyMemory(dstY + (SIZE_T)row * s->Layout.pitch,
++                          dstY + (SIZE_T)(hY - 1u) * s->Layout.pitch,
++                          copyW);
++        }
++        for (row = 0; row < hUv; row++) {
++            RtlCopyMemory(dstUv + (SIZE_T)row * s->Layout.pitch,
++                          srcUv + (SIZE_T)row * Data->InputUvPitch,
++                          copyW);
++        }
++        for (row = hUv; row < s->Layout.aligned_h / 2u; row++) {
++            RtlCopyMemory(dstUv + (SIZE_T)row * s->Layout.pitch,
++                          dstUv + (SIZE_T)(hUv - 1u) * s->Layout.pitch,
++                          copyW);
++        }
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return GetExceptionCode();
++    }
++
++    RtlZeroMemory(s->FbBo.Cpu, 64);
++    RtlZeroMemory(&fp, sizeof(fp));
++    fp.is_idr = ((Data->EncodeFlags & BC250_VCN_ENC_FLAG_IDR) != 0u || !s->HasRef) ? 1u : 0u;
++    fp.frame_num = fp.is_idr ? 0u : (Data->FrameNum & 0xFFu);
++    fp.idr_pic_id = Data->IdrPicId & 1u;
++    fp.qp = (Data->FrameQp >= 6u && Data->FrameQp <= 51u) ? Data->FrameQp : s->Params.qp_init;
++    fp.mean_bitrate = Data->FrameBitRate ? Data->FrameBitRate : s->Params.mean_bitrate;
++    fp.max_bitrate = s->Params.max_bitrate;
++    fp.rec_slot = s->ReconSlot & 1u;
++    fp.ref_slot = (s->ReconSlot ^ 1u) & 1u;
++    fp.task_id = ++s->TaskSeq;
++    fp.si_gpu_addr = s->SiBo.Mc;
++    fp.input_y_gpu_addr = s->InputBo.Mc;
++    fp.input_uv_gpu_addr = s->InputBo.Mc + s->Layout.luma_size;
++    fp.dpb_gpu_addr = s->DpbBo.Mc;
++    fp.bitstream_gpu_addr = s->BitstreamBo.Mc;
++    fp.feedback_gpu_addr = s->FbBo.Mc;
++
++    ndw = vcn_enc_build_encode_ib((uint32_t*)s->IbBo.Cpu, RENCODE_IB_MAX_DWORDS,
++                                  &s->Layout, &s->Params, &fp);
++    if (ndw <= 0) {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    KeMemoryBarrier();
++    fence = (volatile uint32_t*)Vcn->FenceBo.Cpu;
++    seq = ++Vcn->FenceSeq;
++    if (seq == 0) seq = ++Vcn->FenceSeq;
++    *fence = 0u;
++    r = vcn_hw_enc_ring_submit_ib(&g_VcnRegOps, Vcn->Device, &Vcn->RingEnc1,
++                                  s->IbBo.Mc, (uint32_t)ndw,
++                                  Vcn->FenceBo.Mc, fence, seq, 500u);
++    if (r != VCN_OK) {
++        GuardLog("vcn: encode IB timed out (%d); stopping VCN", r);
++        VcnTeardownHwLocked(Vcn);
++        Vcn->Failed = TRUE;
++        return STATUS_IO_TIMEOUT;
++    }
++
++    KeMemoryBarrier();
++    r = vcn_enc_parse_feedback((const uint32_t*)s->FbBo.Cpu, s->Layout.bitstream_bytes, &outBytes);
++    if (r != 0 || outBytes > Data->OutputCapacity) {
++        return (outBytes > Data->OutputCapacity) ? STATUS_BUFFER_TOO_SMALL : STATUS_DEVICE_DATA_ERROR;
++    }
++
++    __try {
++        RtlCopyMemory((PVOID)(ULONG_PTR)Data->OutputPtr, s->BitstreamBo.Cpu, outBytes);
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return GetExceptionCode();
++    }
++
++    s->ReconSlot ^= 1u;
++    s->HasRef = TRUE;
++    Data->OutputBytes = outBytes;
++    return STATUS_SUCCESS;
++}
++
++/* ---- Public lifecycle & escape entry ------------------------------------- */
++
++static BOOLEAN VcnReadEnableSetting(void)
++{
++    static const WCHAR kPath[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\bc250kmd\\Parameters";
++    union {
++        KEY_VALUE_PARTIAL_INFORMATION Info;
++        UCHAR Bytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
++    } buf;
++    UNICODE_STRING keyName, valName;
++    OBJECT_ATTRIBUTES attr;
++    HANDLE key = NULL;
++    ULONG len = 0;
++    BOOLEAN enabled = TRUE;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        return TRUE;
++    }
++    RtlInitUnicodeString(&keyName, kPath);
++    InitializeObjectAttributes(&attr, &keyName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
++    if (NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &attr))) {
++        RtlInitUnicodeString(&valName, L"VcnEncodeEnable");
++        if (NT_SUCCESS(ZwQueryValueKey(key, &valName, KeyValuePartialInformation, &buf.Info, sizeof(buf), &len)) &&
++            buf.Info.Type == REG_DWORD && buf.Info.DataLength == sizeof(ULONG)) {
++            ULONG v = 0;
++            RtlCopyMemory(&v, buf.Info.Data, sizeof(v));
++            enabled = (v != 0);
++        }
++        ZwClose(key);
++    }
++    return enabled;
++}
++
++NTSTATUS VcnStart(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_VCN* vcn;
++    UCHAR pci[2] = { 0, 0 };
++    ULONG pciBytes = 0;
++    USHORT devId = 0;
++
++    if (!Device) {
++        return STATUS_SUCCESS;
++    }
++    Device->Vcn = NULL;
++    Device->VcnEncodeEnabled = FALSE;
++
++    if (Device->Dxgk.DxgkCbReadDeviceSpace &&
++        NT_SUCCESS(Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle,
++                   DXGK_WHICHSPACE_CONFIG, pci, 2, 2, &pciBytes)) &&
++        pciBytes == 2) {
++        devId = (USHORT)pci[0] | ((USHORT)pci[1] << 8);
++    }
++
++    vcn = (BC250_VCN*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*vcn), BC250_VCN_TAG);
++    if (vcn == NULL) {
++        return STATUS_SUCCESS;
++    }
++    vcn->Device = Device;
++    vcn->PciDeviceId = devId;
++    vcn->Supported = (vcn_pci_id_supported(devId) != 0);
++    vcn->Enabled = vcn->Supported && VcnReadEnableSetting();
++    Device->Vcn = vcn;
++    Device->VcnEncodeEnabled = vcn->Enabled;
++
++    /* ZERO VCN MMIO at boot — hardware bring-up is strictly lazy on first encode escape. */
++    GuardLog("vcn: pci=0x%04X supported=%u enabled=%u (lazy init, 0 boot MMIO)",
++             devId, vcn->Supported ? 1u : 0u, vcn->Enabled ? 1u : 0u);
++    return STATUS_SUCCESS;
++}
++
++void VcnPowerSuspend(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_VCN* vcn;
++    if (!Device || KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        return;
++    }
++    KeWaitForSingleObject(&Device->VcnLock, Executive, KernelMode, FALSE, NULL);
++    vcn = (BC250_VCN*)Device->Vcn;
++    if (vcn != NULL && (vcn->HwReady || vcn->Session.Active)) {
++        VcnTeardownHwLocked(vcn);
++    }
++    KeReleaseMutex(&Device->VcnLock, FALSE);
++}
++
++void VcnStop(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_VCN* vcn;
++    if (!Device || KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        return;
++    }
++    KeWaitForSingleObject(&Device->VcnLock, Executive, KernelMode, FALSE, NULL);
++    vcn = (BC250_VCN*)Device->Vcn;
++    if (vcn != NULL) {
++        VcnTeardownHwLocked(vcn);
++        Device->Vcn = NULL;
++    }
++    Device->VcnEncodeEnabled = FALSE;
++    KeReleaseMutex(&Device->VcnLock, FALSE);
++    if (vcn != NULL) {
++        ExFreePoolWithTag(vcn, BC250_VCN_TAG);
++    }
++}
++
++void VcnEscape(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAPE_VCN* Data, ULONG EscapeFlags)
++{
++    BC250_VCN* vcn;
++    NTSTATUS status = STATUS_SUCCESS;
++    (void)EscapeFlags;
++
++    Data->Version = BC250_KMD_VERSION;
++    Data->OutputBytes = 0;
++
++    if (Data->AbiVersion != BC250_VCN_ABI) {
++        Data->NtStatus = (unsigned long)STATUS_INVALID_PARAMETER;
++        Data->Status = BC250_ESCAPE_STATUS_REFUSED;
++        return;
++    }
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        Data->NtStatus = (unsigned long)STATUS_INVALID_DEVICE_STATE;
++        Data->Status = BC250_ESCAPE_STATUS_REFUSED;
++        return;
++    }
++
++    KeWaitForSingleObject(&Device->VcnLock, Executive, KernelMode, FALSE, NULL);
++    vcn = (BC250_VCN*)Device->Vcn;
++    if (vcn == NULL) {
++        status = STATUS_NOT_SUPPORTED;
++        goto Done;
++    }
++
++    switch (Data->Op) {
++    case BC250_VCN_OP_QUERY:
++        Data->Flags = 0u;
++        if (vcn->Supported) Data->Flags |= BC250_VCN_CAP_SUPPORTED;
++        if (vcn->Enabled) Data->Flags |= BC250_VCN_CAP_ENABLED;
++        if (vcn->Failed) Data->Flags |= BC250_VCN_CAP_FAILED;
++        if (vcn->HwReady) Data->Flags |= BC250_VCN_CAP_HW_READY;
++        Data->PciDeviceId = vcn->PciDeviceId;
++        Data->FwVersion = vcn->FwInfo.ucode_version;
++        Data->InterfaceVersion = vcn->FwInfo.enc_interface_version;
++        status = (vcn->Supported && vcn->Enabled && !vcn->Failed)
++            ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++        break;
++
++    case BC250_VCN_OP_SESSION_INIT:
++        status = VcnHandleSessionInitLocked(vcn, Data);
++        break;
++
++    case BC250_VCN_OP_ENCODE:
++        status = VcnHandleEncodeLocked(vcn, Data);
++        break;
++
++    case BC250_VCN_OP_SESSION_CLOSE:
++        if (vcn->Session.Active &&
++            (Data->SessionId == 0 || vcn->Session.SessionId == Data->SessionId) &&
++            vcn->Session.OwnerPid == PsGetCurrentProcessId()) {
++            VcnCloseSessionLocked(vcn, TRUE);
++        }
++        status = STATUS_SUCCESS;
++        break;
++
++    default:
++        status = STATUS_INVALID_PARAMETER;
++        break;
++    }
++
++Done:
++    KeReleaseMutex(&Device->VcnLock, FALSE);
++    Data->NtStatus = (unsigned long)status;
++    Data->Status = NT_SUCCESS(status) ? BC250_ESCAPE_STATUS_DONE : BC250_ESCAPE_STATUS_REFUSED;
++}
+diff --git a/driver/kmd/vcn.h b/driver/kmd/vcn.h
+new file mode 100644
+index 000000000..885e02457
+--- /dev/null
++++ b/driver/kmd/vcn.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Windows kernel wrapper for PS5 Oberon / Oberon Plus VCN 2.0.3 hardware
++ * H.264 video encode.
++ */
++#pragma once
++
++#include "bc250kmd.h"
++#include "bc250kmd_escape.h"
++
++/* Dedicated reusable GART range inside the 64 MiB private driver GTT (16 MiB .. 63 MiB = 47 MiB). */
++#define BC250_VCN_GTT_BASE  0x1000000ull
++#define BC250_VCN_GTT_SIZE  0x2F00000ull
++
++NTSTATUS VcnStart(_Inout_ BC250_DEVICE* Device);
++void VcnStop(_Inout_ BC250_DEVICE* Device);
++void VcnPowerSuspend(_Inout_ BC250_DEVICE* Device);
++void VcnEscape(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAPE_VCN* Data, ULONG EscapeFlags);
+diff --git a/driver/kmd/vcn_enc_ib.c b/driver/kmd/vcn_enc_ib.c
+new file mode 100644
+index 000000000..b3c08ced9
+--- /dev/null
++++ b/driver/kmd/vcn_enc_ib.c
+@@ -0,0 +1,760 @@
++/* SPDX-License-Identifier: MIT */
++#include "vcn_enc_ib.h"
++
++static uint32_t align_up(uint32_t v, uint32_t a)
++{
++    return (v + a - 1u) & ~(a - 1u);
++}
++
++static uint32_t per_frame_int(uint32_t bitrate, uint32_t den, uint32_t num)
++{
++    uint64_t rate_den = (uint64_t)bitrate * (uint64_t)den;
++    return (uint32_t)(rate_den / num);
++}
++
++static uint32_t per_frame_frac(uint32_t bitrate, uint32_t den, uint32_t num)
++{
++    uint64_t rate_den = (uint64_t)bitrate * (uint64_t)den;
++    uint64_t rem = rate_den % num;
++    return (uint32_t)((rem << 32) / num);
++}
++
++/* ---- IB writer helpers -------------------------------------------------- */
++
++static void ib_init(struct vcn_ib_writer* w, uint32_t* buf, uint32_t cap_dw)
++{
++    w->buf = buf;
++    w->capacity_dw = cap_dw;
++    w->cdw = 0u;
++    w->task_size = 0u;
++    w->p_task_size = 0;
++    w->overflow = 0;
++}
++
++static void ib_put(struct vcn_ib_writer* w, uint32_t val)
++{
++    if (w->cdw >= w->capacity_dw) {
++        w->overflow = 1;
++        return;
++    }
++    w->buf[w->cdw++] = val;
++}
++
++/* VCN encode IB buffer addresses are ALWAYS HI first, then LO (radeon_enc_add_buffer). */
++static void ib_put_addr(struct vcn_ib_writer* w, uint64_t addr)
++{
++    ib_put(w, (uint32_t)(addr >> 32));
++    ib_put(w, (uint32_t)(addr & 0xFFFFFFFFu));
++}
++
++static uint32_t ib_pkg_begin(struct vcn_ib_writer* w, uint32_t cmd_id)
++{
++    uint32_t start = w->cdw;
++    ib_put(w, 0u);     /* byte size placeholder */
++    ib_put(w, cmd_id);
++    return start;
++}
++
++static void ib_pkg_end(struct vcn_ib_writer* w, uint32_t start)
++{
++    uint32_t bytes;
++    if (w->overflow || start >= w->capacity_dw) {
++        w->overflow = 1;
++        return;
++    }
++    bytes = (w->cdw - start) * 4u;
++    w->buf[start] = bytes;
++    w->task_size += bytes;
++}
++
++/* ---- Bitstream writer matching Mesa radeon_bitstream.c verbatim (no EPB) - */
++/*
++ * Bytes are packed MSB-first into BIG-ENDIAN 32-bit words (index_to_shifts = {24,16,8,0}).
++ * Each flush emits any partial byte and advances to the next DWORD boundary so every
++ * RENCODE_HEADER_INSTRUCTION_COPY segment starts on a fresh DWORD, exactly as the
++ * VCN 2.0 firmware expects (radeon_bitstream.c:9-28, 66-82).
++ */
++struct tpl_mesa_bs {
++    uint32_t words[RENCODE_SLICE_HEADER_TEMPLATE_MAX_DWORDS];
++    uint32_t cdw;
++    uint32_t byte_index;
++    uint32_t shifter;
++    uint32_t bits_in_shifter;
++    uint32_t bits_output;
++    int overflow;
++};
++
++static void tmb_init(struct tpl_mesa_bs* b)
++{
++    uint32_t i;
++    for (i = 0; i < RENCODE_SLICE_HEADER_TEMPLATE_MAX_DWORDS; i++) {
++        b->words[i] = 0u;
++    }
++    b->cdw = 0u;
++    b->byte_index = 0u;
++    b->shifter = 0u;
++    b->bits_in_shifter = 0u;
++    b->bits_output = 0u;
++    b->overflow = 0;
++}
++
++static void tmb_output_byte(struct tpl_mesa_bs* b, uint8_t byte)
++{
++    static const uint32_t shifts[4] = { 24u, 16u, 8u, 0u };
++    if (b->cdw >= RENCODE_SLICE_HEADER_TEMPLATE_MAX_DWORDS) {
++        b->overflow = 1;
++        return;
++    }
++    if (b->byte_index == 0u) {
++        b->words[b->cdw] = 0u;
++    }
++    b->words[b->cdw] |= ((uint32_t)byte << shifts[b->byte_index]);
++    b->byte_index++;
++    if (b->byte_index >= 4u) {
++        b->byte_index = 0u;
++        b->cdw++;
++    }
++}
++
++static void tmb_put_bits(struct tpl_mesa_bs* b, uint32_t value, uint32_t num_bits)
++{
++    while (num_bits > 0u) {
++        uint32_t mask = (num_bits >= 32u) ? 0xFFFFFFFFu : (0xFFFFFFFFu >> (32u - num_bits));
++        uint32_t val_pack = value & mask;
++        uint32_t space = 32u - b->bits_in_shifter;
++        uint32_t take = (num_bits > space) ? space : num_bits;
++        if (take < num_bits) {
++            val_pack >>= (num_bits - take);
++        }
++        b->shifter |= (val_pack << (32u - b->bits_in_shifter - take));
++        num_bits -= take;
++        b->bits_in_shifter += take;
++        while (b->bits_in_shifter >= 8u) {
++            uint8_t out_b = (uint8_t)(b->shifter >> 24);
++            b->shifter <<= 8;
++            tmb_output_byte(b, out_b);
++            b->bits_in_shifter -= 8u;
++            b->bits_output += 8u;
++        }
++    }
++}
++
++static void tmb_put_ue(struct tpl_mesa_bs* b, uint32_t value)
++{
++    uint32_t code = value + 1u;
++    uint32_t tmp = code;
++    uint32_t x = 0u;
++    while (tmp) {
++        tmp >>= 1;
++        x++;
++    }
++    if (x > 1u) {
++        tmb_put_bits(b, 0u, x - 1u);
++    }
++    tmb_put_bits(b, code, x);
++}
++
++static void tmb_put_se(struct tpl_mesa_bs* b, int32_t value)
++{
++    uint32_t v = 0u;
++    if (value != 0) {
++        v = (value < 0) ? ((uint32_t)(-value) << 1) : (((uint32_t)value << 1) - 1u);
++    }
++    tmb_put_ue(b, v);
++}
++
++static void tmb_flush_headers(struct tpl_mesa_bs* b)
++{
++    if (b->bits_in_shifter != 0u) {
++        uint8_t out_b = (uint8_t)(b->shifter >> 24);
++        tmb_output_byte(b, out_b);
++        b->bits_output += b->bits_in_shifter;
++        b->shifter = 0u;
++        b->bits_in_shifter = 0u;
++    }
++    if (b->byte_index > 0u) {
++        b->cdw++;
++        b->byte_index = 0u;
++    }
++}
++
++static void write_session_info(struct vcn_ib_writer* w, uint32_t iface_ver, uint64_t si_gpu_addr)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_SESSION_INFO);
++    ib_put(w, iface_ver);
++    ib_put_addr(w, si_gpu_addr);
++    ib_put(w, RENCODE_ENGINE_TYPE_ENCODE);
++    ib_pkg_end(w, s);
++}
++
++static void write_task_info(struct vcn_ib_writer* w, uint32_t task_id, uint32_t need_feedback)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_TASK_INFO);
++    if (w->cdw < w->capacity_dw) {
++        w->p_task_size = &w->buf[w->cdw];
++    }
++    ib_put(w, 0u); /* backpatched with w->task_size at end */
++    ib_put(w, task_id);
++    ib_put(w, need_feedback ? 1u : 0u);
++    ib_pkg_end(w, s);
++}
++
++static void write_layer_control(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_LAYER_CONTROL);
++    ib_put(w, 1u); /* max_num_temporal_layers */
++    ib_put(w, 1u); /* num_temporal_layers */
++    ib_pkg_end(w, s);
++}
++
++static void write_layer_select(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_LAYER_SELECT);
++    ib_put(w, 0u);
++    ib_pkg_end(w, s);
++}
++
++static void write_rc_session_init(struct vcn_ib_writer* w, uint32_t rc_method, uint32_t vbv_level)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_RATE_CONTROL_SESSION_INIT);
++    ib_put(w, rc_method);
++    ib_put(w, vbv_level);
++    ib_pkg_end(w, s);
++}
++
++static void write_rc_layer_init(struct vcn_ib_writer* w,
++                                uint32_t target_br, uint32_t peak_br,
++                                uint32_t fps_num, uint32_t fps_den,
++                                uint32_t vbv_size)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_RATE_CONTROL_LAYER_INIT);
++    ib_put(w, target_br);
++    ib_put(w, peak_br);
++    ib_put(w, fps_num);
++    ib_put(w, fps_den);
++    ib_put(w, vbv_size);
++    ib_put(w, per_frame_int(target_br, fps_den, fps_num));
++    ib_put(w, per_frame_int(peak_br, fps_den, fps_num));
++    ib_put(w, per_frame_frac(peak_br, fps_den, fps_num));
++    ib_pkg_end(w, s);
++}
++
++static void write_rc_per_pic_ex(struct vcn_ib_writer* w,
++                                uint32_t qp_i, uint32_t qp_p,
++                                uint32_t qp_min, uint32_t qp_max)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_RATE_CONTROL_PER_PICTURE_EX);
++    ib_put(w, qp_i);
++    ib_put(w, qp_p);
++    ib_put(w, qp_p);   /* qp_b */
++    ib_put(w, qp_min);
++    ib_put(w, qp_max);
++    ib_put(w, qp_min);
++    ib_put(w, qp_max);
++    ib_put(w, qp_min);
++    ib_put(w, qp_max);
++    ib_put(w, 0u);     /* max_au_size_i */
++    ib_put(w, 0u);     /* max_au_size_p */
++    ib_put(w, 0u);     /* max_au_size_b */
++    ib_put(w, 0u);     /* enabled_filler_data */
++    ib_put(w, 0u);     /* skip_frame_enable */
++    ib_put(w, 0u);     /* enforce_hrd */
++    ib_pkg_end(w, s);
++}
++
++static void write_quality_params_v2(struct vcn_ib_writer* w)
++{
++    /* VCN 2.0 adds trailing vbaq_strength (radeon_vcn_enc_2_0.c:17-26) */
++    uint32_t s = ib_pkg_begin(w, RENCODE_IB_PARAM_QUALITY_PARAMS);
++    ib_put(w, 0u); /* vbaq_mode = NONE */
++    ib_put(w, 0u); /* scene_change_sensitivity */
++    ib_put(w, 0u); /* scene_change_min_idr_interval */
++    ib_put(w, 0u); /* two_pass_search_center_map_mode */
++    ib_put(w, 0u); /* vbaq_strength */
++    ib_pkg_end(w, s);
++}
++
++static void write_slice_control_h264(struct vcn_ib_writer* w, const struct vcn_enc_layout* layout)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_H264_IB_PARAM_SLICE_CONTROL);
++    ib_put(w, 0u); /* RENCODE_H264_SLICE_CONTROL_MODE_FIXED_MBS */
++    ib_put(w, layout->width_mb * layout->height_mb);
++    ib_pkg_end(w, s);
++}
++
++static void write_spec_misc_h264(struct vcn_ib_writer* w, uint32_t level_idc)
++{
++    /* Constrained Baseline (profile_idc=66, CAVLC) matching mft-h264 SPS/PPS */
++    uint32_t s = ib_pkg_begin(w, RENCODE_H264_IB_PARAM_SPEC_MISC);
++    ib_put(w, 0u);        /* constrained_intra_pred_flag */
++    ib_put(w, 0u);        /* cabac_enable = 0 (CAVLC) */
++    ib_put(w, 0u);        /* cabac_init_idc */
++    ib_put(w, 1u);        /* half_pel_enabled */
++    ib_put(w, 1u);        /* quarter_pel_enabled */
++    ib_put(w, 66u);       /* profile_idc = Constrained Baseline */
++    ib_put(w, level_idc ? level_idc : 41u);
++    ib_pkg_end(w, s);
++}
++
++static void write_deblocking_h264(struct vcn_ib_writer* w, uint32_t deblocking)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_H264_IB_PARAM_DEBLOCKING_FILTER);
++    ib_put(w, deblocking ? 0u : 1u); /* disable_deblocking_filter_idc */
++    ib_put(w, 0u); /* alpha_c0_offset_div2 */
++    ib_put(w, 0u); /* beta_offset_div2 */
++    ib_put(w, 0u); /* cb_qp_offset */
++    ib_put(w, 0u); /* cr_qp_offset */
++    ib_pkg_end(w, s);
++}
++
++static void write_slice_header_h264(struct vcn_ib_writer* w,
++                                    const struct vcn_enc_session_params* sess,
++                                    const struct vcn_enc_frame_params* frame)
++{
++    struct tpl_mesa_bs bs;
++    uint32_t inst[RENCODE_SLICE_HEADER_TEMPLATE_MAX_INSTRUCTIONS];
++    uint32_t nbits[RENCODE_SLICE_HEADER_TEMPLATE_MAX_INSTRUCTIONS];
++    uint32_t ii = 0u, bits_copied = 0u, i, s;
++
++    for (i = 0; i < RENCODE_SLICE_HEADER_TEMPLATE_MAX_INSTRUCTIONS; i++) {
++        inst[i] = 0u;
++        nbits[i] = 0u;
++    }
++
++    tmb_init(&bs);
++    s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_SLICE_HEADER);
++
++    /* NAL header: forbidden(0), nal_ref_idc(3 for IDR, 2 for P), nal_unit_type(5 for IDR, 1 for P) */
++    tmb_put_bits(&bs, 0u, 1u);
++    tmb_put_bits(&bs, frame->is_idr ? 3u : 2u, 2u);
++    tmb_put_bits(&bs, frame->is_idr ? 5u : 1u, 5u);
++    tmb_flush_headers(&bs);
++    inst[ii] = RENCODE_HEADER_INSTRUCTION_COPY;
++    nbits[ii] = bs.bits_output - bits_copied;
++    bits_copied = bs.bits_output;
++    ii++;
++
++    inst[ii++] = RENCODE_H264_HEADER_INSTRUCTION_FIRST_MB;
++
++    /* slice_type: 7 (I_ALL = 0b0001000, 7 bits) or 5 (P_ALL = 0b00110, 5 bits) */
++    if (frame->is_idr) {
++        tmb_put_ue(&bs, 7u);
++    } else {
++        tmb_put_ue(&bs, 5u);
++    }
++    tmb_put_ue(&bs, 0u); /* pic_parameter_set_id */
++    tmb_put_bits(&bs, frame->frame_num & 0xFFu, 8u); /* log2_max_frame_num_minus4 = 4 => 8 bits */
++
++    if (frame->is_idr) {
++        tmb_put_ue(&bs, frame->idr_pic_id & 1u);
++    }
++    /* pic_order_cnt_type == 2, redundant_pic_cnt_present == 0 => nothing here */
++    if (!frame->is_idr) {
++        tmb_put_bits(&bs, 0u, 1u); /* num_ref_idx_active_override_flag = 0 */
++        tmb_put_bits(&bs, 0u, 1u); /* ref_pic_list_modification_flag_l0 = 0 */
++    }
++    /* dec_ref_pic_marking (nal_ref_idc != 0) */
++    if (frame->is_idr) {
++        tmb_put_bits(&bs, 0u, 1u); /* no_output_of_prior_pics_flag */
++        tmb_put_bits(&bs, 0u, 1u); /* long_term_reference_flag */
++    } else {
++        tmb_put_bits(&bs, 0u, 1u); /* adaptive_ref_pic_marking_mode_flag */
++    }
++    /* entropy_coding_mode_flag == 0 => no cabac_init_idc */
++    tmb_flush_headers(&bs);
++    inst[ii] = RENCODE_HEADER_INSTRUCTION_COPY;
++    nbits[ii] = bs.bits_output - bits_copied;
++    bits_copied = bs.bits_output;
++    ii++;
++
++    inst[ii++] = RENCODE_H264_HEADER_INSTRUCTION_SLICE_QP_DELTA;
++
++    /* deblocking_filter_control_present_flag == 1 */
++    if (sess->deblocking) {
++        tmb_put_ue(&bs, 0u); /* disable_deblocking_filter_idc = 0 (enabled) */
++        tmb_put_se(&bs, 0);  /* slice_alpha_c0_offset_div2 */
++        tmb_put_se(&bs, 0);  /* slice_beta_offset_div2 */
++    } else {
++        tmb_put_ue(&bs, 1u); /* disable_deblocking_filter_idc = 1 (disabled) */
++    }
++    tmb_flush_headers(&bs);
++    inst[ii] = RENCODE_HEADER_INSTRUCTION_COPY;
++    nbits[ii] = bs.bits_output - bits_copied;
++    bits_copied = bs.bits_output;
++    ii++;
++
++    inst[ii] = RENCODE_HEADER_INSTRUCTION_END;
++
++    if (bs.overflow) {
++        w->overflow = 1;
++    }
++
++    /* Emit 16 template DWORDs directly (big-endian bytes inside each 32-bit word) */
++    for (i = 0; i < RENCODE_SLICE_HEADER_TEMPLATE_MAX_DWORDS; i++) {
++        ib_put(w, bs.words[i]);
++    }
++
++    for (i = 0; i < RENCODE_SLICE_HEADER_TEMPLATE_MAX_INSTRUCTIONS; i++) {
++        ib_put(w, inst[i]);
++        ib_put(w, nbits[i]);
++    }
++    ib_pkg_end(w, s);
++}
++
++static void write_encode_params(struct vcn_ib_writer* w,
++                                const struct vcn_enc_layout* layout,
++                                const struct vcn_enc_frame_params* frame)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_ENCODE_PARAMS);
++    ib_put(w, frame->is_idr ? RENCODE_PICTURE_TYPE_I : RENCODE_PICTURE_TYPE_P);
++    ib_put(w, layout->bitstream_bytes);
++    ib_put_addr(w, frame->input_y_gpu_addr);
++    ib_put_addr(w, frame->input_uv_gpu_addr);
++    ib_put(w, layout->pitch);
++    ib_put(w, layout->pitch);
++    ib_put(w, RENCODE_INPUT_SWIZZLE_LINEAR);
++    ib_put(w, frame->is_idr ? 0xFFFFFFFFu : (frame->ref_slot & 1u));
++    ib_put(w, frame->rec_slot & 1u);
++    ib_pkg_end(w, s);
++}
++
++static void write_encode_params_h264(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_H264_IB_PARAM_ENCODE_PARAMS);
++    ib_put(w, 0u);          /* input_picture_structure = FRAME */
++    ib_put(w, 0u);          /* interlaced_mode = PROGRESSIVE */
++    ib_put(w, 0u);          /* reference_picture_structure = FRAME */
++    ib_put(w, 0xFFFFFFFFu); /* reference_picture1_index = none */
++    ib_pkg_end(w, s);
++}
++
++static void write_ctx_v2(struct vcn_ib_writer* w,
++                         const struct vcn_enc_layout* layout,
++                         uint64_t dpb_gpu_addr)
++{
++    uint32_t i;
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_ENCODE_CONTEXT_BUFFER);
++    ib_put_addr(w, dpb_gpu_addr);
++    ib_put(w, RENCODE_REC_SWIZZLE_LINEAR);
++    ib_put(w, layout->pitch);
++    ib_put(w, layout->pitch);
++    ib_put(w, 2u); /* num_reconstructed_pictures */
++
++    for (i = 0; i < RENCODE_MAX_NUM_RECONSTRUCTED_PICTURES; i++) {
++        if (i < 2u) {
++            uint32_t base = i * layout->dpb_slot_bytes;
++            ib_put(w, base);
++            ib_put(w, base + layout->luma_size);
++        } else {
++            ib_put(w, 0u);
++            ib_put(w, 0u);
++        }
++    }
++
++    ib_put(w, 0u); /* pre_encode_picture_luma_pitch */
++    ib_put(w, 0u); /* pre_encode_picture_chroma_pitch */
++    for (i = 0; i < RENCODE_MAX_NUM_RECONSTRUCTED_PICTURES; i++) {
++        ib_put(w, 0u);
++        ib_put(w, 0u);
++    }
++
++    ib_put(w, 0u); /* pre_encode_input_picture.yuv.luma_offset */
++    ib_put(w, 0u); /* pre_encode_input_picture.yuv.chroma_offset */
++    ib_put(w, 0u); /* two_pass_search_center_map_offset */
++    /* VCN 2.0 trailing RGB pre-encode offsets (radeon_vcn_enc_2_0.c:101-103) */
++    ib_put(w, 0u); /* red_offset */
++    ib_put(w, 0u); /* green_offset */
++    ib_put(w, 0u); /* blue_offset */
++    ib_pkg_end(w, s);
++}
++
++static void write_bitstream(struct vcn_ib_writer* w,
++                            const struct vcn_enc_layout* layout,
++                            uint64_t bs_gpu_addr)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_VIDEO_BITSTREAM_BUFFER);
++    ib_put(w, RENCODE_BITSTREAM_MODE_LINEAR);
++    ib_put_addr(w, bs_gpu_addr);
++    ib_put(w, layout->bitstream_bytes);
++    ib_put(w, 0u); /* data offset */
++    ib_pkg_end(w, s);
++}
++
++static void write_feedback(struct vcn_ib_writer* w, uint64_t fb_gpu_addr)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_FEEDBACK_BUFFER);
++    ib_put(w, RENCODE_FEEDBACK_MODE_LINEAR);
++    ib_put_addr(w, fb_gpu_addr);
++    ib_put(w, 16u); /* feedback_buffer_size */
++    ib_put(w, 40u); /* feedback_data_size */
++    ib_pkg_end(w, s);
++}
++
++static void write_intra_refresh(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_INTRA_REFRESH);
++    ib_put(w, 0u); /* NONE */
++    ib_put(w, 0u);
++    ib_put(w, 0u);
++    ib_pkg_end(w, s);
++}
++
++static void write_qp_map(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_QP_MAP);
++    ib_put(w, 0u); /* NONE */
++    ib_put(w, 0u); /* addr hi */
++    ib_put(w, 0u); /* addr lo */
++    ib_put(w, 0u); /* pitch */
++    ib_pkg_end(w, s);
++}
++
++static void write_input_format(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_INPUT_FORMAT);
++    ib_put(w, 0u); /* BT.709 */
++    ib_put(w, 0u); /* YUV */
++    ib_put(w, 1u); /* STUDIO range */
++    ib_put(w, 0u); /* 4:2:0 */
++    ib_put(w, 0u); /* interstitial */
++    ib_put(w, 0u); /* 8-bit */
++    ib_put(w, 0u); /* NV12 */
++    ib_pkg_end(w, s);
++}
++
++static void write_output_format(struct vcn_ib_writer* w)
++{
++    uint32_t s = ib_pkg_begin(w, RENCODE_V2_IB_PARAM_OUTPUT_FORMAT);
++    ib_put(w, 0u); /* BT.709 */
++    ib_put(w, 1u); /* STUDIO range */
++    ib_put(w, 0u); /* interstitial */
++    ib_put(w, 0u); /* 8-bit */
++    ib_pkg_end(w, s);
++}
++
++static void write_op(struct vcn_ib_writer* w, uint32_t op)
++{
++    uint32_t s = ib_pkg_begin(w, op);
++    ib_pkg_end(w, s);
++}
++
++/* ---- Public API --------------------------------------------------------- */
++
++int vcn_enc_calc_layout(uint32_t width, uint32_t height, struct vcn_enc_layout* out)
++{
++    uint32_t aligned_w, aligned_h, pitch, luma, chroma, slot, input, bs;
++    uint64_t total;
++
++    if (!out || width < 16u || height < 16u || width > 4096u || height > 4096u) {
++        return -22;
++    }
++    if ((width & 1u) != 0u || (height & 1u) != 0u) {
++        return -22;
++    }
++
++    aligned_w = align_up(width, 16u);
++    aligned_h = align_up(height, 16u);
++    pitch = align_up(aligned_w, 256u);
++    luma = pitch * aligned_h;
++    chroma = pitch * (aligned_h / 2u);
++    slot = align_up(luma + chroma, 4096u);
++    input = slot;
++    bs = 4u * 1024u * 1024u;
++
++    total = (uint64_t)input + (uint64_t)slot * 2u + (uint64_t)bs +
++            (uint64_t)RENCODE_SI_BUFFER_SIZE + (uint64_t)RENCODE_FB_BUFFER_SIZE +
++            (uint64_t)align_up(RENCODE_IB_MAX_DWORDS * 4u, 4096u);
++    if (total > VCN_ENC_MAX_SESSION_BYTES) {
++        return -28;
++    }
++
++    out->width = width;
++    out->height = height;
++    out->aligned_w = aligned_w;
++    out->aligned_h = aligned_h;
++    out->pad_w = aligned_w - width;
++    out->pad_h = aligned_h - height;
++    out->width_mb = aligned_w / 16u;
++    out->height_mb = aligned_h / 16u;
++    out->pitch = pitch;
++    out->luma_size = luma;
++    out->chroma_size = chroma;
++    out->input_bytes = input;
++    out->dpb_slot_bytes = slot;
++    out->dpb_total_bytes = slot * 2u;
++    out->bitstream_bytes = bs;
++    out->si_bytes = RENCODE_SI_BUFFER_SIZE;
++    out->fb_bytes = RENCODE_FB_BUFFER_SIZE;
++    out->ib_bytes = align_up(RENCODE_IB_MAX_DWORDS * 4u, 4096u);
++    out->total_bytes = (uint32_t)total;
++    return 0;
++}
++
++int vcn_enc_build_begin_ib(uint32_t* ib_buf, uint32_t cap_dw,
++                           const struct vcn_enc_layout* layout,
++                           const struct vcn_enc_session_params* sess,
++                           uint64_t si_gpu_addr, uint32_t task_id)
++{
++    struct vcn_ib_writer w;
++    uint32_t s, fps_num, fps_den, target_br, peak_br, vbv_size, qp;
++
++    if (!ib_buf || !layout || !sess || !si_gpu_addr) {
++        return -22;
++    }
++    fps_num = sess->fps_num ? sess->fps_num : 60u;
++    fps_den = sess->fps_den ? sess->fps_den : 1u;
++    target_br = sess->mean_bitrate ? sess->mean_bitrate : 20000000u;
++    peak_br = (sess->max_bitrate > target_br) ? sess->max_bitrate : target_br;
++    vbv_size = (sess->low_latency && fps_num >= fps_den)
++        ? (uint32_t)((uint64_t)peak_br * fps_den / fps_num * 2u)
++        : (peak_br / 2u);
++    if (vbv_size < 65536u) {
++        vbv_size = 65536u;
++    }
++    qp = sess->qp_init ? sess->qp_init : 26u;
++
++    ib_init(&w, ib_buf, cap_dw);
++    write_session_info(&w, sess->interface_version, si_gpu_addr);
++    w.task_size = 0u;
++    write_task_info(&w, task_id, 0u);
++    write_op(&w, RENCODE_IB_OP_INITIALIZE);
++
++    s = ib_pkg_begin(&w, RENCODE_IB_PARAM_SESSION_INIT);
++    ib_put(&w, RENCODE_ENCODE_STANDARD_H264);
++    ib_put(&w, layout->aligned_w);
++    ib_put(&w, layout->aligned_h);
++    ib_put(&w, layout->pad_w);
++    ib_put(&w, layout->pad_h);
++    ib_put(&w, 0u); /* pre_encode_mode = NONE */
++    ib_put(&w, 0u); /* pre_encode_chroma_enabled = 0 */
++    ib_put(&w, 0u); /* display_remote = 0 */
++    ib_pkg_end(&w, s);
++
++    write_layer_control(&w);
++    write_rc_session_init(&w, sess->rc_method, vbv_size / 2u);
++
++    s = ib_pkg_begin(&w, RENCODE_V2_IB_PARAM_ENCODE_LATENCY);
++    ib_put(&w, sess->low_latency ? 1000u : 0u);
++    ib_pkg_end(&w, s);
++
++    write_layer_select(&w);
++    write_rc_layer_init(&w, target_br, peak_br, fps_num, fps_den, vbv_size);
++    write_layer_select(&w);
++    write_rc_per_pic_ex(&w, qp, qp, sess->qp_min ? sess->qp_min : 14u,
++                        sess->qp_max ? sess->qp_max : 46u);
++
++    write_op(&w, RENCODE_IB_OP_INIT_RC);
++    write_op(&w, RENCODE_IB_OP_INIT_RC_VBV_BUFFER_LEVEL);
++
++    if (w.overflow || !w.p_task_size) {
++        return -28;
++    }
++    *w.p_task_size = w.task_size;
++    return (int)w.cdw;
++}
++
++int vcn_enc_build_encode_ib(uint32_t* ib_buf, uint32_t cap_dw,
++                            const struct vcn_enc_layout* layout,
++                            const struct vcn_enc_session_params* sess,
++                            const struct vcn_enc_frame_params* frame)
++{
++    struct vcn_ib_writer w;
++    uint32_t fps_num, fps_den, target_br, peak_br, vbv_size;
++
++    if (!ib_buf || !layout || !sess || !frame || !frame->si_gpu_addr) {
++        return -22;
++    }
++    fps_num = sess->fps_num ? sess->fps_num : 60u;
++    fps_den = sess->fps_den ? sess->fps_den : 1u;
++    target_br = frame->mean_bitrate ? frame->mean_bitrate : (sess->mean_bitrate ? sess->mean_bitrate : 20000000u);
++    peak_br = (frame->max_bitrate > target_br) ? frame->max_bitrate
++            : ((sess->max_bitrate > target_br) ? sess->max_bitrate : target_br);
++    vbv_size = (sess->low_latency && fps_num >= fps_den)
++        ? (uint32_t)((uint64_t)peak_br * fps_den / fps_num * 2u)
++        : (peak_br / 2u);
++    if (vbv_size < 65536u) {
++        vbv_size = 65536u;
++    }
++
++    ib_init(&w, ib_buf, cap_dw);
++    write_session_info(&w, sess->interface_version, frame->si_gpu_addr);
++    w.task_size = 0u;
++    write_task_info(&w, frame->task_id, 1u);
++
++    write_slice_control_h264(&w, layout);
++    write_layer_control(&w);
++    write_layer_select(&w);
++    write_rc_layer_init(&w, target_br, peak_br, fps_num, fps_den, vbv_size);
++    write_layer_select(&w);
++    write_rc_per_pic_ex(&w, frame->qp, frame->qp,
++                        sess->qp_min ? sess->qp_min : 14u,
++                        sess->qp_max ? sess->qp_max : 46u);
++
++    write_layer_select(&w);
++    write_quality_params_v2(&w);
++    write_slice_control_h264(&w, layout);
++    write_spec_misc_h264(&w, sess->level_idc);
++    write_deblocking_h264(&w, sess->deblocking);
++    write_slice_header_h264(&w, sess, frame);
++    write_encode_params(&w, layout, frame);
++    write_encode_params_h264(&w);
++    write_ctx_v2(&w, layout, frame->dpb_gpu_addr);
++    write_bitstream(&w, layout, frame->bitstream_gpu_addr);
++    write_feedback(&w, frame->feedback_gpu_addr);
++    write_intra_refresh(&w);
++    write_qp_map(&w);
++    write_input_format(&w);
++    write_output_format(&w);
++
++    write_op(&w, sess->low_latency
++             ? RENCODE_IB_OP_SET_SPEED_ENCODING_MODE
++             : RENCODE_IB_OP_SET_BALANCE_ENCODING_MODE);
++    write_op(&w, RENCODE_IB_OP_ENCODE);
++
++    if (w.overflow || !w.p_task_size) {
++        return -28;
++    }
++    *w.p_task_size = w.task_size;
++    return (int)w.cdw;
++}
++
++int vcn_enc_build_destroy_ib(uint32_t* ib_buf, uint32_t cap_dw,
++                             uint32_t interface_version,
++                             uint64_t si_gpu_addr, uint32_t task_id)
++{
++    struct vcn_ib_writer w;
++    if (!ib_buf || !si_gpu_addr) {
++        return -22;
++    }
++    ib_init(&w, ib_buf, cap_dw);
++    write_session_info(&w, interface_version, si_gpu_addr);
++    w.task_size = 0u;
++    write_task_info(&w, task_id, 0u);
++    write_op(&w, RENCODE_IB_OP_CLOSE_SESSION);
++    if (w.overflow || !w.p_task_size) {
++        return -28;
++    }
++    *w.p_task_size = w.task_size;
++    return (int)w.cdw;
++}
++
++int vcn_enc_parse_feedback(const uint32_t* fb, uint32_t bs_capacity, uint32_t* out_bytes)
++{
++    uint32_t size;
++    if (!fb || !out_bytes) {
++        return -22;
++    }
++    *out_bytes = 0u;
++    if (fb[1] == 0u) {
++        return -74;
++    }
++    if (fb[6] < fb[8]) {
++        return -74;
++    }
++    size = fb[6] - fb[8];
++    if (size == 0u || size > bs_capacity) {
++        return -74;
++    }
++    *out_bytes = size;
++    return 0;
++}
+diff --git a/driver/kmd/vcn_enc_ib.h b/driver/kmd/vcn_enc_ib.h
+new file mode 100644
+index 000000000..1801107d3
+--- /dev/null
++++ b/driver/kmd/vcn_enc_ib.h
+@@ -0,0 +1,170 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Pure-C VCN 2.0.3 (interface 1.20) H.264 encode indirect buffer (IB) builder.
++ * Matches Mesa radeonsi/mm/radeon_vcn_enc_1_2.c + radeon_vcn_enc_2_0.c and
++ * ac_vcn_enc.{h,c} verbatim.
++ */
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* VCN 2.0 IB opcodes */
++#define RENCODE_IB_OP_INITIALIZE                        0x01000001u
++#define RENCODE_IB_OP_CLOSE_SESSION                     0x01000002u
++#define RENCODE_IB_OP_ENCODE                            0x01000003u
++#define RENCODE_IB_OP_INIT_RC                           0x01000004u
++#define RENCODE_IB_OP_INIT_RC_VBV_BUFFER_LEVEL          0x01000005u
++#define RENCODE_IB_OP_SET_SPEED_ENCODING_MODE           0x01000006u
++#define RENCODE_IB_OP_SET_BALANCE_ENCODING_MODE         0x01000007u
++
++/* VCN 2.0 IB parameter IDs (ac_vcn_enc.c:72-115) */
++#define RENCODE_IB_PARAM_SESSION_INFO                   0x00000001u
++#define RENCODE_IB_PARAM_TASK_INFO                      0x00000002u
++#define RENCODE_IB_PARAM_SESSION_INIT                   0x00000003u
++#define RENCODE_IB_PARAM_LAYER_CONTROL                  0x00000004u
++#define RENCODE_IB_PARAM_LAYER_SELECT                   0x00000005u
++#define RENCODE_IB_PARAM_RATE_CONTROL_SESSION_INIT      0x00000006u
++#define RENCODE_IB_PARAM_RATE_CONTROL_LAYER_INIT        0x00000007u
++#define RENCODE_IB_PARAM_QUALITY_PARAMS                 0x00000009u
++#define RENCODE_IB_PARAM_RATE_CONTROL_PER_PICTURE_EX    0x0000001Du
++
++#define RENCODE_V2_IB_PARAM_SLICE_HEADER                0x0000000Bu
++#define RENCODE_V2_IB_PARAM_INPUT_FORMAT                0x0000000Cu
++#define RENCODE_V2_IB_PARAM_OUTPUT_FORMAT               0x0000000Du
++#define RENCODE_V2_IB_PARAM_ENCODE_PARAMS               0x0000000Fu
++#define RENCODE_V2_IB_PARAM_INTRA_REFRESH               0x00000010u
++#define RENCODE_V2_IB_PARAM_ENCODE_CONTEXT_BUFFER       0x00000011u
++#define RENCODE_V2_IB_PARAM_VIDEO_BITSTREAM_BUFFER      0x00000012u
++#define RENCODE_V2_IB_PARAM_QP_MAP                      0x00000014u
++#define RENCODE_V2_IB_PARAM_FEEDBACK_BUFFER             0x00000015u
++#define RENCODE_V2_IB_PARAM_ENCODE_LATENCY              0x00000018u
++
++#define RENCODE_H264_IB_PARAM_SLICE_CONTROL             0x00200001u
++#define RENCODE_H264_IB_PARAM_SPEC_MISC                 0x00200002u
++#define RENCODE_H264_IB_PARAM_ENCODE_PARAMS             0x00200003u
++#define RENCODE_H264_IB_PARAM_DEBLOCKING_FILTER         0x00200004u
++
++/* Header instructions */
++#define RENCODE_HEADER_INSTRUCTION_END                  0x00000000u
++#define RENCODE_HEADER_INSTRUCTION_COPY                 0x00000001u
++#define RENCODE_H264_HEADER_INSTRUCTION_FIRST_MB        0x00020000u
++#define RENCODE_H264_HEADER_INSTRUCTION_SLICE_QP_DELTA  0x00020001u
++
++#define RENCODE_SLICE_HEADER_TEMPLATE_MAX_DWORDS        16u
++#define RENCODE_SLICE_HEADER_TEMPLATE_MAX_INSTRUCTIONS  16u
++#define RENCODE_MAX_NUM_RECONSTRUCTED_PICTURES          34u
++
++#define RENCODE_ENGINE_TYPE_ENCODE                      1u
++#define RENCODE_ENCODE_STANDARD_H264                    1u
++
++#define RENCODE_RATE_CONTROL_NONE                       0u
++#define RENCODE_RATE_CONTROL_PEAK_VBR                   2u
++#define RENCODE_RATE_CONTROL_CBR                        3u
++
++#define RENCODE_PICTURE_TYPE_P                          1u
++#define RENCODE_PICTURE_TYPE_I                          2u
++
++#define RENCODE_REC_SWIZZLE_LINEAR                      0u
++#define RENCODE_INPUT_SWIZZLE_LINEAR                    0u
++#define RENCODE_FEEDBACK_MODE_LINEAR                    0u
++#define RENCODE_BITSTREAM_MODE_LINEAR                   0u
++
++#define RENCODE_SI_BUFFER_SIZE                          (128u * 1024u)
++#define RENCODE_IB_MAX_DWORDS                           1024u
++#define RENCODE_FB_BUFFER_SIZE                          4096u
++
++/* Session buffer budget inside the 47 MiB VCN GART arena (leave 2 MiB for FW + rings) */
++#define VCN_ENC_MAX_SESSION_BYTES                       (45u * 1024u * 1024u)
++
++struct vcn_enc_layout {
++    uint32_t width;
++    uint32_t height;
++    uint32_t aligned_w;
++    uint32_t aligned_h;
++    uint32_t pad_w;
++    uint32_t pad_h;
++    uint32_t width_mb;
++    uint32_t height_mb;
++    uint32_t pitch;          /* 256-byte aligned */
++    uint32_t luma_size;
++    uint32_t chroma_size;
++    uint32_t input_bytes;    /* page-aligned NV12 */
++    uint32_t dpb_slot_bytes; /* page-aligned single recon slot */
++    uint32_t dpb_total_bytes;/* 2 slots */
++    uint32_t bitstream_bytes;
++    uint32_t si_bytes;
++    uint32_t fb_bytes;
++    uint32_t ib_bytes;
++    uint32_t total_bytes;
++};
++
++struct vcn_enc_session_params {
++    uint32_t interface_version; /* 0x00010014 for VCN 2.0 */
++    uint32_t width;
++    uint32_t height;
++    uint32_t fps_num;
++    uint32_t fps_den;
++    uint32_t mean_bitrate;
++    uint32_t max_bitrate;
++    uint32_t rc_method;         /* RENCODE_RATE_CONTROL_* */
++    uint32_t qp_init;
++    uint32_t qp_min;
++    uint32_t qp_max;
++    uint32_t level_idc;
++    uint32_t low_latency;
++    uint32_t deblocking;
++};
++
++struct vcn_enc_frame_params {
++    uint32_t is_idr;
++    uint32_t frame_num;
++    uint32_t idr_pic_id;
++    uint32_t qp;
++    uint32_t mean_bitrate;
++    uint32_t max_bitrate;
++    uint32_t rec_slot;          /* 0 or 1 */
++    uint32_t ref_slot;          /* 0 or 1, ignored for IDR */
++    uint32_t task_id;
++    uint64_t si_gpu_addr;
++    uint64_t input_y_gpu_addr;
++    uint64_t input_uv_gpu_addr;
++    uint64_t dpb_gpu_addr;
++    uint64_t bitstream_gpu_addr;
++    uint64_t feedback_gpu_addr;
++};
++
++struct vcn_ib_writer {
++    uint32_t* buf;
++    uint32_t capacity_dw;
++    uint32_t cdw;
++    uint32_t task_size;
++    uint32_t* p_task_size;
++    int overflow;
++};
++
++int vcn_enc_calc_layout(uint32_t width, uint32_t height, struct vcn_enc_layout* out);
++
++/* Returns number of dwords written, or negative error code on invalid input / overflow. */
++int vcn_enc_build_begin_ib(uint32_t* ib_buf, uint32_t cap_dw,
++                           const struct vcn_enc_layout* layout,
++                           const struct vcn_enc_session_params* sess,
++                           uint64_t si_gpu_addr, uint32_t task_id);
++
++int vcn_enc_build_encode_ib(uint32_t* ib_buf, uint32_t cap_dw,
++                            const struct vcn_enc_layout* layout,
++                            const struct vcn_enc_session_params* sess,
++                            const struct vcn_enc_frame_params* frame);
++
++int vcn_enc_build_destroy_ib(uint32_t* ib_buf, uint32_t cap_dw,
++                             uint32_t interface_version,
++                             uint64_t si_gpu_addr, uint32_t task_id);
++
++int vcn_enc_parse_feedback(const uint32_t* fb, uint32_t bs_capacity, uint32_t* out_bytes);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/driver/kmd/vcn_hw.c b/driver/kmd/vcn_hw.c
+new file mode 100644
+index 000000000..bb73f6831
+--- /dev/null
++++ b/driver/kmd/vcn_hw.c
+@@ -0,0 +1,585 @@
++/* SPDX-License-Identifier: MIT */
++#include "vcn_hw.h"
++
++static uint32_t rd_le32(const uint8_t* p)
++{
++    return (uint32_t)p[0] |
++           ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) |
++           ((uint32_t)p[3] << 24);
++}
++
++static uint32_t align_up_u32(uint32_t val, uint32_t align)
++{
++    return (val + align - 1u) & ~(align - 1u);
++}
++
++static uint32_t log2_pow2(uint32_t v)
++{
++    uint32_t n = 0u;
++    while ((1u << n) < v && n < 31u) {
++        n++;
++    }
++    return n;
++}
++
++static void wreg_p(const struct vcn_reg_ops* ops, void* ctx,
++                   uint32_t off, uint32_t val, uint32_t mask)
++{
++    uint32_t tmp = ops->read32(ctx, off);
++    tmp &= mask;
++    tmp |= (val & ~mask);
++    ops->write32(ctx, off, tmp);
++}
++
++static void mb_call(const struct vcn_reg_ops* ops, void* ctx)
++{
++    if (ops->memory_barrier) {
++        ops->memory_barrier(ctx);
++    }
++}
++
++int vcn_pci_id_supported(uint16_t pci_dev_id)
++{
++    switch (pci_dev_id) {
++    case 0x13FCu: /* Oberon retail (Fat / early) */
++    case 0x13DBu: /* Oberon Plus (Slim / D-chassis) */
++    case 0x13F9u: /* Oberon variant */
++    case 0x13FAu: /* Oberon variant */
++    case 0x13FBu: /* Oberon variant (Linux vcn_v2_0_is_ps5) */
++        return 1;
++    default:
++        /* Strictly refuse BC-250 (0x13F8, 0x13FE), Viola (0x13DA, 0x13DC), and unknown IDs */
++        return 0;
++    }
++}
++
++uint32_t vcn_crc32(const uint8_t* data, uint32_t len)
++{
++    uint32_t crc = 0xFFFFFFFFu;
++    uint32_t i, b;
++    for (i = 0; i < len; i++) {
++        crc ^= (uint32_t)data[i];
++        for (b = 0; b < 8u; b++) {
++            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
++            crc = (crc >> 1) ^ (0xEDB88320u & mask);
++        }
++    }
++    return ~crc;
++}
++
++int vcn_fw_validate(const uint8_t* data, uint32_t size, struct vcn_fw_info* out)
++{
++    uint32_t hdr_size, crc_hdr, ucode_size, ucode_off, ucode_ver;
++    uint32_t ip_major, ip_minor;
++    uint32_t enc_major, enc_minor;
++    uint32_t calc_crc;
++    uint32_t fw_aligned;
++
++    if (!data || !out || size < VCN_UVD_FIRMWARE_OFFSET + 4u) {
++        return VCN_EINVAL;
++    }
++
++    /* AMD common_firmware_header (little-endian):
++     *   0x00 size_bytes
++     *   0x04 header_size_bytes
++     *   0x08 header_version_major (u16), 0x0A minor (u16)
++     *   0x0C ip_version_major (u16), 0x0E ip_version_minor (u16)
++     *   0x10 ucode_version
++     *   0x14 ucode_size_bytes
++     *   0x18 ucode_array_offset_bytes
++     *   0x1C crc32
++     */
++    hdr_size   = rd_le32(data + 0x04u);
++    ip_major   = (uint32_t)data[0x0Cu] | ((uint32_t)data[0x0Du] << 8);
++    ip_minor   = (uint32_t)data[0x0Eu] | ((uint32_t)data[0x0Fu] << 8);
++    ucode_ver  = rd_le32(data + 0x10u);
++    ucode_size = rd_le32(data + 0x14u);
++    ucode_off  = rd_le32(data + 0x18u);
++    crc_hdr    = rd_le32(data + 0x1Cu);
++
++    if (hdr_size < 32u || ip_major != 2u || ip_minor != 0u) {
++        return VCN_EBADMSG;
++    }
++    if (ucode_off != VCN_UVD_FIRMWARE_OFFSET || ucode_size == 0u) {
++        return VCN_EBADMSG;
++    }
++    if (ucode_off > size || ucode_size > size - ucode_off) {
++        return VCN_EBADMSG;
++    }
++    calc_crc = vcn_crc32(data + ucode_off, ucode_size);
++    if (calc_crc != crc_hdr) {
++        return VCN_EBADMSG;
++    }
++
++    enc_major = (ucode_ver >> 20) & 0xFu;
++    enc_minor = (ucode_ver >> 12) & 0xFFu;
++    if (enc_major == 0u) {
++        return VCN_EBADMSG;
++    }
++
++    /* Check overflow on aligned_bo_size = ALIGN(size + 4, 4096) + STACK + CONTEXT */
++    if (size > 0x08000000u) {
++        return VCN_ENOSPC;
++    }
++    fw_aligned = align_up_u32(size + 4u, 4096u);
++
++    out->header_size = hdr_size;
++    out->ip_major = ip_major;
++    out->ip_minor = ip_minor;
++    out->ucode_version = ucode_ver;
++    out->ucode_offset = ucode_off;
++    out->ucode_size = ucode_size;
++    out->crc32 = crc_hdr;
++    out->dec_ver = (ucode_ver >> 24) & 0xFu;
++    out->enc_major = enc_major;
++    out->enc_minor = enc_minor;
++    out->fw_rev = ucode_ver & 0xFFFu;
++    out->enc_interface_version = (enc_major << 16) | (enc_minor > 20u ? 20u : enc_minor);
++    out->aligned_bo_size = fw_aligned + VCN_STACK_SIZE + VCN_CONTEXT_SIZE;
++    return VCN_OK;
++}
++
++void vcn_ring_init(struct vcn_ring* r, uint32_t* cpu, uint64_t gpu_addr,
++                   uint32_t size_bytes, uint32_t is_enc, uint32_t enc_index)
++{
++    r->cpu = cpu;
++    r->gpu_addr = gpu_addr;
++    r->size_bytes = size_bytes;
++    r->size_dwords = size_bytes / 4u;
++    r->ptr_mask = r->size_dwords - 1u;
++    r->wptr = 0u;
++    r->is_enc = is_enc;
++    r->enc_index = enc_index;
++}
++
++void vcn_ring_write(struct vcn_ring* r, uint32_t dw)
++{
++    r->cpu[r->wptr & r->ptr_mask] = dw;
++    r->wptr = (r->wptr + 1u) & r->ptr_mask;
++}
++
++static void vcn_ps5_reset(const struct vcn_reg_ops* ops, void* ctx)
++{
++    ops->write32(ctx, VCN_REG_UVD_SOFT_RESET, VCN_UVD_SOFT_RESET_PS5_ALL);
++    ops->delay_us(ctx, 20u);
++    ops->write32(ctx, VCN_REG_UVD_SOFT_RESET2, 1u);
++    ops->delay_us(ctx, 10u);
++    ops->write32(ctx, VCN_REG_UVD_SOFT_RESET2, 0u);
++    ops->write32(ctx, VCN_REG_UVD_SOFT_RESET, VCN_UVD_SOFT_RESET_VCPU_MASK);
++    ops->delay_us(ctx, 20u);
++    ops->write32(ctx, VCN_REG_UVD_SCRATCH2, 0u);
++    ops->write32(ctx, VCN_REG_UVD_STATUS, 0u);
++}
++
++static void vcn_disable_clock_gating(const struct vcn_reg_ops* ops, void* ctx)
++{
++    uint32_t data;
++
++    data = ops->read32(ctx, VCN_REG_UVD_CGC_CTRL);
++    data &= ~VCN_UVD_CGC_CTRL_DYN_CLOCK_MODE_MASK;
++    data |= (1u << VCN_UVD_CGC_CTRL_CLK_GATE_DLY_SHIFT);
++    data |= (4u << VCN_UVD_CGC_CTRL_CLK_OFF_DELAY_SHIFT);
++    ops->write32(ctx, VCN_REG_UVD_CGC_CTRL, data);
++
++    data = ops->read32(ctx, VCN_REG_UVD_CGC_GATE);
++    data &= ~VCN_UVD_CGC_GATE_DISABLE_MASK;
++    ops->write32(ctx, VCN_REG_UVD_CGC_GATE, data);
++
++    data = ops->read32(ctx, VCN_REG_UVD_CGC_CTRL);
++    data &= ~VCN_UVD_CGC_CTRL_SW_MODE_BITS;
++    ops->write32(ctx, VCN_REG_UVD_CGC_CTRL, data);
++
++    data = ops->read32(ctx, VCN_REG_UVD_SUVD_CGC_GATE);
++    data |= VCN_UVD_SUVD_CGC_GATE_ON_MASK;
++    ops->write32(ctx, VCN_REG_UVD_SUVD_CGC_GATE, data);
++
++    data = ops->read32(ctx, VCN_REG_UVD_SUVD_CGC_CTRL);
++    data &= ~VCN_UVD_SUVD_CGC_CTRL_MODE_MASK;
++    ops->write32(ctx, VCN_REG_UVD_SUVD_CGC_CTRL, data);
++}
++
++static void vcn_enable_clock_gating(const struct vcn_reg_ops* ops, void* ctx)
++{
++    uint32_t data;
++
++    data = ops->read32(ctx, VCN_REG_UVD_CGC_CTRL);
++    data |= (1u << VCN_UVD_CGC_CTRL_CLK_GATE_DLY_SHIFT);
++    data |= (4u << VCN_UVD_CGC_CTRL_CLK_OFF_DELAY_SHIFT);
++    ops->write32(ctx, VCN_REG_UVD_CGC_CTRL, data);
++
++    data = ops->read32(ctx, VCN_REG_UVD_CGC_CTRL);
++    data |= VCN_UVD_CGC_CTRL_SW_MODE_BITS;
++    ops->write32(ctx, VCN_REG_UVD_CGC_CTRL, data);
++
++    data = ops->read32(ctx, VCN_REG_UVD_SUVD_CGC_CTRL);
++    data |= VCN_UVD_SUVD_CGC_CTRL_MODE_MASK;
++    ops->write32(ctx, VCN_REG_UVD_SUVD_CGC_CTRL, data);
++}
++
++static void vcn_mc_resume(const struct vcn_reg_ops* ops, void* ctx,
++                          const struct vcn_hw_config* cfg)
++{
++    uint32_t size = align_up_u32(cfg->fw_file_size + 4u, 4096u);
++    uint64_t stack_addr = cfg->vcpu_gpu_addr + (uint64_t)size;
++    uint64_t ctx_addr = stack_addr + (uint64_t)VCN_STACK_SIZE;
++    uint32_t gb_cfg = cfg->gb_addr_config ? cfg->gb_addr_config : VCN_CYAN_SKILLFISH_GB_ADDR_CONFIG;
++
++    /* cache window 0: firmware */
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW, (uint32_t)cfg->vcpu_gpu_addr);
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH, (uint32_t)(cfg->vcpu_gpu_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_VCPU_CACHE_OFFSET0, VCN_UVD_FIRMWARE_OFFSET >> 3);
++    ops->write32(ctx, VCN_REG_UVD_VCPU_CACHE_SIZE0, size);
++
++    /* cache window 1: stack */
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW, (uint32_t)stack_addr);
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH, (uint32_t)(stack_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_VCPU_CACHE_OFFSET1, 0u);
++    ops->write32(ctx, VCN_REG_UVD_VCPU_CACHE_SIZE1, VCN_STACK_SIZE);
++
++    /* cache window 2: context */
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW, (uint32_t)ctx_addr);
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH, (uint32_t)(ctx_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_VCPU_CACHE_OFFSET2, 0u);
++    ops->write32(ctx, VCN_REG_UVD_VCPU_CACHE_SIZE2, VCN_CONTEXT_SIZE);
++
++    /* non-cache window: fw_shared */
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_LOW, (uint32_t)cfg->fw_shared_gpu_addr);
++    ops->write32(ctx, VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_HIGH, (uint32_t)(cfg->fw_shared_gpu_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_VCPU_NONCACHE_OFFSET0, 0u);
++    ops->write32(ctx, VCN_REG_UVD_VCPU_NONCACHE_SIZE0, VCN_FW_SHARED_SIZE);
++
++    ops->write32(ctx, VCN_REG_UVD_GFX10_ADDR_CONFIG, gb_cfg);
++}
++
++int vcn_hw_start(const struct vcn_reg_ops* ops, void* ctx,
++                 const struct vcn_hw_config* cfg,
++                 volatile struct vcn_fw_shared* fw_shared)
++{
++    uint32_t tmp, rb_bufsz, polls, j, status;
++    uint32_t timeout_ms;
++
++    if (!ops || !ops->read32 || !ops->write32 || !ops->delay_us || !ops->delay_ms ||
++        !cfg || !cfg->ring_dec || !cfg->ring_enc0 || !cfg->ring_enc1 || !fw_shared) {
++        return VCN_EINVAL;
++    }
++
++    /* Disable VCN doorbell range so PS5 uses direct MMIO WPTR submission */
++    wreg_p(ops, ctx, VCN_REG_BIF_MMSCH0_DOORBELL_RANGE, 0u, ~VCN_BIF_MMSCH0_DOORBELL_SIZE_MASK);
++
++    /* PS5 cold-reset path (linux-vcn4 vcn_v2_0.c:1042-1060) */
++    ops->write32(ctx, VCN_REG_UVD_POWER_STATUS,
++                 ops->read32(ctx, VCN_REG_UVD_POWER_STATUS) & 2u);
++    wreg_p(ops, ctx, VCN_REG_UVD_SOFT_RESET,
++           VCN_UVD_SOFT_RESET_VCPU_MASK, ~VCN_UVD_SOFT_RESET_VCPU_MASK);
++    vcn_ps5_reset(ops, ctx);
++
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_CNTL,
++                 ops->read32(ctx, VCN_REG_UVD_RBC_RB_CNTL) |
++                 VCN_UVD_RBC_RB_CNTL_NO_FETCH_MASK |
++                 VCN_UVD_RBC_RB_CNTL_RPTR_WR_EN_MASK);
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_RPTR, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_WPTR, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_RPTR, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_WPTR, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_RPTR2, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_WPTR2, 0u);
++    ops->write32(ctx, VCN_REG_JPEG_SYS_INT_STATUS, 0u);
++
++    /* Mark UVD busy */
++    tmp = ops->read32(ctx, VCN_REG_UVD_STATUS) | VCN_UVD_STATUS_UVD_BUSY;
++    ops->write32(ctx, VCN_REG_UVD_STATUS, tmp);
++
++    /* Disable clock gating, enable VCPU clock, disable master interrupt */
++    vcn_disable_clock_gating(ops, ctx);
++    wreg_p(ops, ctx, VCN_REG_UVD_VCPU_CNTL,
++           VCN_UVD_VCPU_CNTL_CLK_EN_MASK, ~VCN_UVD_VCPU_CNTL_CLK_EN_MASK);
++    wreg_p(ops, ctx, VCN_REG_UVD_MASTINT_EN, 0u, ~VCN_UVD_MASTINT_EN_VCPU_EN_MASK);
++
++    /* Setup LMI_CTRL and MPC muxes */
++    tmp = ops->read32(ctx, VCN_REG_UVD_LMI_CTRL);
++    ops->write32(ctx, VCN_REG_UVD_LMI_CTRL, tmp | VCN_UVD_LMI_CTRL_ENABLE_MASK);
++
++    tmp = ops->read32(ctx, VCN_REG_UVD_MPC_CNTL);
++    tmp &= ~VCN_UVD_MPC_CNTL_REPL_MODE_MASK;
++    tmp |= (2u << VCN_UVD_MPC_CNTL_REPL_MODE_SHIFT);
++    ops->write32(ctx, VCN_REG_UVD_MPC_CNTL, tmp);
++
++    ops->write32(ctx, VCN_REG_UVD_MPC_SET_MUXA0, VCN_UVD_MPC_SET_MUXA0_VAL);
++    ops->write32(ctx, VCN_REG_UVD_MPC_SET_MUXB0, VCN_UVD_MPC_SET_MUXB0_VAL);
++    ops->write32(ctx, VCN_REG_UVD_MPC_SET_MUX, VCN_UVD_MPC_SET_MUX_VAL);
++
++    /* Program cache windows and non-cache fw_shared */
++    vcn_mc_resume(ops, ctx, cfg);
++
++    /* Release VCPU reset to boot */
++    wreg_p(ops, ctx, VCN_REG_UVD_SOFT_RESET, 0u, ~VCN_UVD_SOFT_RESET_VCPU_MASK);
++
++    /* Enable LMI MC and UMC channels */
++    wreg_p(ops, ctx, VCN_REG_UVD_LMI_CTRL2, 0u, ~VCN_UVD_LMI_CTRL2_STALL_ARB_UMC_MASK);
++    tmp = ops->read32(ctx, VCN_REG_UVD_SOFT_RESET);
++    tmp &= ~(VCN_UVD_SOFT_RESET_LMI_MASK | VCN_UVD_SOFT_RESET_LMI_UMC_MASK);
++    ops->write32(ctx, VCN_REG_UVD_SOFT_RESET, tmp);
++
++    /* Little-endian: disable byte swapping */
++    ops->write32(ctx, VCN_REG_UVD_LMI_SWAP_CNTL, 0u);
++
++    /* Wait for VCPU firmware ready bit (UVD_STATUS & 2) */
++    timeout_ms = cfg->boot_timeout_ms ? cfg->boot_timeout_ms : 1000u;
++    polls = (timeout_ms + 9u) / 10u;
++    status = 0u;
++    for (j = 0; j < polls; j++) {
++        status = ops->read32(ctx, VCN_REG_UVD_STATUS);
++        if (status & VCN_UVD_STATUS_IDLE) {
++            break;
++        }
++        ops->delay_ms(ctx, 10u);
++    }
++    if (!(status & VCN_UVD_STATUS_IDLE)) {
++        wreg_p(ops, ctx, VCN_REG_UVD_SOFT_RESET,
++               VCN_UVD_SOFT_RESET_VCPU_MASK, ~VCN_UVD_SOFT_RESET_VCPU_MASK);
++        return VCN_ETIMEDOUT;
++    }
++
++    /* Enable master interrupt and clear VCPU report bit */
++    wreg_p(ops, ctx, VCN_REG_UVD_MASTINT_EN,
++           VCN_UVD_MASTINT_EN_VCPU_EN_MASK, ~VCN_UVD_MASTINT_EN_VCPU_EN_MASK);
++    wreg_p(ops, ctx, VCN_REG_UVD_STATUS, 0u, ~(2u << VCN_UVD_STATUS_VCPU_REPORT_SHIFT));
++
++    ops->write32(ctx, VCN_REG_UVD_LMI_RBC_RB_VMID, 0u);
++
++    /* Force RBC idle and program DEC ring */
++    rb_bufsz = log2_pow2(cfg->ring_dec->size_bytes);
++    tmp = (rb_bufsz << VCN_UVD_RBC_RB_CNTL_BUFSZ_SHIFT) |
++          (1u << VCN_UVD_RBC_RB_CNTL_BLKSZ_SHIFT) |
++          VCN_UVD_RBC_RB_CNTL_NO_FETCH_MASK |
++          VCN_UVD_RBC_RB_CNTL_NO_UPDATE_MASK |
++          VCN_UVD_RBC_RB_CNTL_RPTR_WR_EN_MASK;
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_CNTL, tmp);
++
++    fw_shared->multi_queue.decode_queue_mode |= VCN_FW_QUEUE_RING_RESET;
++    mb_call(ops, ctx);
++    ops->write32(ctx, VCN_REG_UVD_LMI_RBC_RB_64BIT_BAR_LOW, (uint32_t)cfg->ring_dec->gpu_addr);
++    ops->write32(ctx, VCN_REG_UVD_LMI_RBC_RB_64BIT_BAR_HIGH, (uint32_t)(cfg->ring_dec->gpu_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_RPTR, 0u);
++    cfg->ring_dec->wptr = ops->read32(ctx, VCN_REG_UVD_RBC_RB_RPTR);
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_WPTR, cfg->ring_dec->wptr);
++    fw_shared->multi_queue.decode_queue_mode &= (uint8_t)(~VCN_FW_QUEUE_RING_RESET);
++    mb_call(ops, ctx);
++
++    /* Program ENC general-purpose ring 0 */
++    fw_shared->multi_queue.encode_generalpurpose_queue_mode |= VCN_FW_QUEUE_RING_RESET;
++    mb_call(ops, ctx);
++    cfg->ring_enc0->wptr = 0u;
++    ops->write32(ctx, VCN_REG_UVD_RB_RPTR, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_WPTR, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_BASE_LO, (uint32_t)cfg->ring_enc0->gpu_addr);
++    ops->write32(ctx, VCN_REG_UVD_RB_BASE_HI, (uint32_t)(cfg->ring_enc0->gpu_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_RB_SIZE, cfg->ring_enc0->size_dwords);
++    fw_shared->multi_queue.encode_generalpurpose_queue_mode &= (uint8_t)(~VCN_FW_QUEUE_RING_RESET);
++    mb_call(ops, ctx);
++
++    /* Program ENC low-latency ring 1 */
++    fw_shared->multi_queue.encode_lowlatency_queue_mode |= VCN_FW_QUEUE_RING_RESET;
++    mb_call(ops, ctx);
++    cfg->ring_enc1->wptr = 0u;
++    ops->write32(ctx, VCN_REG_UVD_RB_RPTR2, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_WPTR2, 0u);
++    ops->write32(ctx, VCN_REG_UVD_RB_BASE_LO2, (uint32_t)cfg->ring_enc1->gpu_addr);
++    ops->write32(ctx, VCN_REG_UVD_RB_BASE_HI2, (uint32_t)(cfg->ring_enc1->gpu_addr >> 32));
++    ops->write32(ctx, VCN_REG_UVD_RB_SIZE2, cfg->ring_enc1->size_dwords);
++    fw_shared->multi_queue.encode_lowlatency_queue_mode &= (uint8_t)(~VCN_FW_QUEUE_RING_RESET);
++    mb_call(ops, ctx);
++
++    /* Flush posted writes */
++    (void)ops->read32(ctx, VCN_REG_UVD_STATUS);
++    return VCN_OK;
++}
++
++static int vcn_wait_reg(const struct vcn_reg_ops* ops, void* ctx,
++                        uint32_t off, uint32_t val, uint32_t mask, uint32_t max_us)
++{
++    uint32_t elapsed = 0u;
++    while (elapsed < max_us) {
++        if ((ops->read32(ctx, off) & mask) == (val & mask)) {
++            return VCN_OK;
++        }
++        ops->delay_us(ctx, 10u);
++        elapsed += 10u;
++    }
++    return VCN_ETIMEDOUT;
++}
++
++int vcn_hw_stop(const struct vcn_reg_ops* ops, void* ctx, uint32_t timeout_ms)
++{
++    uint32_t max_us = (timeout_ms ? timeout_ms : 200u) * 1000u;
++    uint32_t tmp;
++    int r;
++
++    if (!ops || !ops->read32 || !ops->write32 || !ops->delay_us) {
++        return VCN_EINVAL;
++    }
++
++    r = vcn_wait_reg(ops, ctx, VCN_REG_UVD_STATUS, VCN_UVD_STATUS_IDLE,
++                     VCN_UVD_STATUS_IDLE_MASK, max_us);
++    if (r != VCN_OK) {
++        goto ps5_reset;
++    }
++
++    r = vcn_wait_reg(ops, ctx, VCN_REG_UVD_LMI_STATUS,
++                     VCN_UVD_LMI_STATUS_CLEAN_ALL,
++                     VCN_UVD_LMI_STATUS_CLEAN_ALL, max_us);
++    if (r != VCN_OK) {
++        goto ps5_reset;
++    }
++
++    tmp = ops->read32(ctx, VCN_REG_UVD_LMI_CTRL2) | VCN_UVD_LMI_CTRL2_STALL_ARB_UMC_MASK;
++    ops->write32(ctx, VCN_REG_UVD_LMI_CTRL2, tmp);
++
++    r = vcn_wait_reg(ops, ctx, VCN_REG_UVD_LMI_STATUS,
++                     VCN_UVD_LMI_STATUS_UMC_CLEAN_ALL,
++                     VCN_UVD_LMI_STATUS_UMC_CLEAN_ALL, max_us);
++    if (r != VCN_OK) {
++        goto ps5_reset;
++    }
++
++    wreg_p(ops, ctx, VCN_REG_UVD_VCPU_CNTL, 0u, ~VCN_UVD_VCPU_CNTL_CLK_EN_MASK);
++    wreg_p(ops, ctx, VCN_REG_UVD_SOFT_RESET,
++           VCN_UVD_SOFT_RESET_LMI_UMC_MASK, ~VCN_UVD_SOFT_RESET_LMI_UMC_MASK);
++    wreg_p(ops, ctx, VCN_REG_UVD_SOFT_RESET,
++           VCN_UVD_SOFT_RESET_LMI_MASK, ~VCN_UVD_SOFT_RESET_LMI_MASK);
++    wreg_p(ops, ctx, VCN_REG_UVD_SOFT_RESET,
++           VCN_UVD_SOFT_RESET_VCPU_MASK, ~VCN_UVD_SOFT_RESET_VCPU_MASK);
++    ops->write32(ctx, VCN_REG_UVD_STATUS, 0u);
++    goto finish;
++
++ps5_reset:
++    wreg_p(ops, ctx, VCN_REG_UVD_VCPU_CNTL, 0u, ~VCN_UVD_VCPU_CNTL_CLK_EN_MASK);
++    vcn_ps5_reset(ops, ctx);
++
++finish:
++    vcn_enable_clock_gating(ops, ctx);
++    (void)ops->read32(ctx, VCN_REG_UVD_STATUS);
++    return VCN_OK;
++}
++
++static void vcn_enc_commit(const struct vcn_reg_ops* ops, void* ctx,
++                           struct vcn_ring* enc_ring)
++{
++    uint32_t wptr_reg = enc_ring->enc_index ? VCN_REG_UVD_RB_WPTR2 : VCN_REG_UVD_RB_WPTR;
++    while ((enc_ring->wptr & 0x3Fu) != 0u) {
++        vcn_ring_write(enc_ring, VCN_ENC_CMD_NO_OP);
++    }
++    mb_call(ops, ctx);
++    ops->write32(ctx, wptr_reg, enc_ring->wptr);
++}
++
++int vcn_hw_dec_ring_test(const struct vcn_reg_ops* ops, void* ctx,
++                         struct vcn_ring* dec_ring, uint32_t timeout_us)
++{
++    uint32_t elapsed = 0u;
++    uint32_t max_us = timeout_us ? timeout_us : 100000u;
++
++    if (!ops || !dec_ring || !dec_ring->cpu) {
++        return VCN_EINVAL;
++    }
++
++    ops->write32(ctx, VCN_REG_UVD_SCRATCH9, 0xCAFEDEADu);
++    vcn_ring_write(dec_ring, VCN_PACKET0(VCN_INT_REG_UVD_GPCOM_VCPU_CMD, 0));
++    vcn_ring_write(dec_ring, VCN_DEC_KMD_CMD | (VCN_DEC_CMD_PACKET_START << 1));
++    vcn_ring_write(dec_ring, VCN_PACKET0(VCN_INT_REG_UVD_SCRATCH9, 0));
++    vcn_ring_write(dec_ring, 0xDEADBEEFu);
++    while ((dec_ring->wptr & 0x0Fu) != 0u) {
++        vcn_ring_write(dec_ring, VCN_PACKET0(VCN_INT_REG_UVD_NO_OP, 0));
++        vcn_ring_write(dec_ring, 0u);
++    }
++    mb_call(ops, ctx);
++    ops->write32(ctx, VCN_REG_UVD_RBC_RB_WPTR, dec_ring->wptr);
++
++    while (elapsed < max_us) {
++        if (ops->read32(ctx, VCN_REG_UVD_SCRATCH9) == 0xDEADBEEFu) {
++            return VCN_OK;
++        }
++        ops->delay_us(ctx, 10u);
++        elapsed += 10u;
++    }
++    return VCN_ETIMEDOUT;
++}
++
++int vcn_hw_enc_ring_test(const struct vcn_reg_ops* ops, void* ctx,
++                         struct vcn_ring* enc_ring,
++                         uint64_t fence_gpu_addr, volatile uint32_t* fence_cpu,
++                         uint32_t seq, uint32_t timeout_us)
++{
++    uint32_t rptr_reg, start_rptr;
++    uint32_t elapsed = 0u;
++    uint32_t max_us = timeout_us ? timeout_us : 100000u;
++
++    if (!ops || !enc_ring || !enc_ring->cpu || !fence_cpu) {
++        return VCN_EINVAL;
++    }
++
++    rptr_reg = enc_ring->enc_index ? VCN_REG_UVD_RB_RPTR2 : VCN_REG_UVD_RB_RPTR;
++    start_rptr = ops->read32(ctx, rptr_reg);
++    *fence_cpu = 0u;
++    mb_call(ops, ctx);
++
++    /* VCN encode ring: FENCE (lo, hi, seq), TRAP, END */
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_FENCE);
++    vcn_ring_write(enc_ring, (uint32_t)fence_gpu_addr);
++    vcn_ring_write(enc_ring, (uint32_t)(fence_gpu_addr >> 32));
++    vcn_ring_write(enc_ring, seq);
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_TRAP);
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_END);
++    vcn_enc_commit(ops, ctx, enc_ring);
++
++    while (elapsed < max_us) {
++        if (*fence_cpu == seq && ops->read32(ctx, rptr_reg) != start_rptr) {
++            return VCN_OK;
++        }
++        ops->delay_us(ctx, 10u);
++        elapsed += 10u;
++    }
++    return VCN_ETIMEDOUT;
++}
++
++int vcn_hw_enc_ring_submit_ib(const struct vcn_reg_ops* ops, void* ctx,
++                              struct vcn_ring* enc_ring,
++                              uint64_t ib_gpu_addr, uint32_t ib_dwords,
++                              uint64_t fence_gpu_addr, volatile uint32_t* fence_cpu,
++                              uint32_t seq, uint32_t timeout_ms)
++{
++    uint32_t elapsed = 0u;
++    uint32_t max_us = (timeout_ms ? timeout_ms : 200u) * 1000u;
++
++    if (!ops || !enc_ring || !enc_ring->cpu || !fence_cpu || ib_dwords == 0u) {
++        return VCN_EINVAL;
++    }
++
++    /* Emit IB (vmid 0, lo, hi, length_dw) + FENCE (lo, hi, seq) + TRAP + END.
++     * Note: Ring commands use LO then HI; encode IB packages use HI then LO.
++     */
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_IB);
++    vcn_ring_write(enc_ring, 0u); /* VMID 0 (MMHUB0 GART) */
++    vcn_ring_write(enc_ring, (uint32_t)ib_gpu_addr);
++    vcn_ring_write(enc_ring, (uint32_t)(ib_gpu_addr >> 32));
++    vcn_ring_write(enc_ring, ib_dwords);
++
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_FENCE);
++    vcn_ring_write(enc_ring, (uint32_t)fence_gpu_addr);
++    vcn_ring_write(enc_ring, (uint32_t)(fence_gpu_addr >> 32));
++    vcn_ring_write(enc_ring, seq);
++
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_TRAP);
++    vcn_ring_write(enc_ring, VCN_ENC_CMD_END);
++    vcn_enc_commit(ops, ctx, enc_ring);
++
++    while (elapsed < max_us) {
++        if (*fence_cpu == seq) {
++            return VCN_OK;
++        }
++        ops->delay_us(ctx, 25u);
++        elapsed += 25u;
++    }
++    return VCN_ETIMEDOUT;
++}
+diff --git a/driver/kmd/vcn_hw.h b/driver/kmd/vcn_hw.h
+new file mode 100644
+index 000000000..14b2fa55c
+--- /dev/null
++++ b/driver/kmd/vcn_hw.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Pure-C VCN 2.0.3 (PS5 Oberon / Oberon Plus) hardware bring-up, firmware
++ * validation, ring management, and safety gates.
++ */
++#pragma once
++
++#include <stdint.h>
++#include "vcn_regs.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Return codes (negative POSIX-style) */
++#define VCN_OK                  0
++#define VCN_EINVAL              (-22)
++#define VCN_ETIMEDOUT           (-110)
++#define VCN_ENODEV              (-19)
++#define VCN_EBADMSG             (-74)
++#define VCN_ENOSPC              (-28)
++
++struct vcn_reg_ops {
++    uint32_t (*read32)(void* ctx, uint32_t bar5_offset);
++    void (*write32)(void* ctx, uint32_t bar5_offset, uint32_t value);
++    void (*delay_us)(void* ctx, uint32_t us);
++    void (*delay_ms)(void* ctx, uint32_t ms);
++    void (*memory_barrier)(void* ctx);
++};
++
++struct vcn_fw_info {
++    uint32_t header_size;
++    uint32_t ip_major;
++    uint32_t ip_minor;
++    uint32_t ucode_version;
++    uint32_t ucode_offset;
++    uint32_t ucode_size;
++    uint32_t crc32;
++    uint32_t dec_ver;
++    uint32_t enc_major;
++    uint32_t enc_minor;
++    uint32_t fw_rev;
++    uint32_t enc_interface_version;
++    uint32_t aligned_bo_size;
++};
++
++struct vcn_ring {
++    uint32_t* cpu;
++    uint64_t gpu_addr;
++    uint32_t size_bytes;     /* power of two */
++    uint32_t size_dwords;
++    uint32_t ptr_mask;       /* size_dwords - 1 */
++    uint32_t wptr;           /* dword index */
++    uint32_t is_enc;
++    uint32_t enc_index;      /* 0 = general purpose, 1 = low-latency */
++};
++
++struct vcn_hw_config {
++    uint64_t vcpu_gpu_addr;
++    uint32_t fw_file_size;   /* full ps5_vcn.bin byte size */
++    uint64_t fw_shared_gpu_addr;
++    uint32_t gb_addr_config; /* 0 => VCN_CYAN_SKILLFISH_GB_ADDR_CONFIG */
++    uint32_t boot_timeout_ms;
++    struct vcn_ring* ring_dec;
++    struct vcn_ring* ring_enc0;
++    struct vcn_ring* ring_enc1;
++};
++
++/*
++ * Strict Retail PS5 Oberon / Oberon Plus PCI ID gate.
++ * Explicitly excludes BC-250 (0x13F8, 0x13FE) and PS5 Pro Viola (0x13DA, 0x13DC).
++ */
++int vcn_pci_id_supported(uint16_t pci_dev_id);
++
++uint32_t vcn_crc32(const uint8_t* data, uint32_t len);
++int vcn_fw_validate(const uint8_t* data, uint32_t size, struct vcn_fw_info* out);
++
++void vcn_ring_init(struct vcn_ring* r, uint32_t* cpu, uint64_t gpu_addr,
++                   uint32_t size_bytes, uint32_t is_enc, uint32_t enc_index);
++void vcn_ring_write(struct vcn_ring* r, uint32_t dw);
++
++int vcn_hw_start(const struct vcn_reg_ops* ops, void* ctx,
++                 const struct vcn_hw_config* cfg,
++                 volatile struct vcn_fw_shared* fw_shared);
++int vcn_hw_stop(const struct vcn_reg_ops* ops, void* ctx, uint32_t timeout_ms);
++
++int vcn_hw_dec_ring_test(const struct vcn_reg_ops* ops, void* ctx,
++                         struct vcn_ring* dec_ring, uint32_t timeout_us);
++int vcn_hw_enc_ring_test(const struct vcn_reg_ops* ops, void* ctx,
++                         struct vcn_ring* enc_ring,
++                         uint64_t fence_gpu_addr, volatile uint32_t* fence_cpu,
++                         uint32_t seq, uint32_t timeout_us);
++int vcn_hw_enc_ring_submit_ib(const struct vcn_reg_ops* ops, void* ctx,
++                              struct vcn_ring* enc_ring,
++                              uint64_t ib_gpu_addr, uint32_t ib_dwords,
++                              uint64_t fence_gpu_addr, volatile uint32_t* fence_cpu,
++                              uint32_t seq, uint32_t timeout_ms);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/driver/kmd/vcn_regs.h b/driver/kmd/vcn_regs.h
+new file mode 100644
+index 000000000..07e59327e
+--- /dev/null
++++ b/driver/kmd/vcn_regs.h
+@@ -0,0 +1,253 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * VCN 2.0.3 (PS5 Oberon / Oberon Plus) BAR5 register offsets, masks, and
++ * shared firmware structures.
++ *
++ * Every offset and mask is taken from AMD's public vcn_2_0_0_offset.h,
++ * vcn_2_0_0_sh_mask.h, cyan_skillfish_ip_offset.h, and Linux amdgpu vcn_v2_0.c.
++ *
++ * Note: UVD0_BASE__INST0_SEG0 = 0x7800 dwords (0x1E000 bytes)
++ *       UVD0_BASE__INST0_SEG1 = 0x7E00 dwords (0x1F800 bytes)
++ */
++#pragma once
++
++#include <stdint.h>
++
++#define VCN_UVD0_SEG0_BASE_DW                   0x7800u
++#define VCN_UVD0_SEG1_BASE_DW                   0x7E00u
++
++#define VCN_SEG0_OFF(reg_dw)                    (((VCN_UVD0_SEG0_BASE_DW) + (reg_dw)) * 4u)
++#define VCN_SEG1_OFF(reg_dw)                    (((VCN_UVD0_SEG1_BASE_DW) + (reg_dw)) * 4u)
++
++/* NBIO 2.3 (SEG2 = 0x0D20) doorbell range: disable for PS5 direct MMIO WPTR */
++#define VCN_REG_BIF_MMSCH0_DOORBELL_RANGE       0x3BCCu /* (NBIO_SEG2 0x0D20 + 0x01D3) * 4 */
++#define VCN_BIF_MMSCH0_DOORBELL_SIZE_MASK       0x001F0000u
++
++/* BASE_IDX 0 (SEG0) */
++#define VCN_REG_JPEG_SYS_INT_STATUS             VCN_SEG0_OFF(0x01C2u) /* 0x1E708 */
++
++/* BASE_IDX 1 (SEG1) */
++#define VCN_REG_UVD_POWER_STATUS                VCN_SEG1_OFF(0x0004u) /* 0x1F810 */
++#define VCN_REG_UVD_SCRATCH2                    VCN_SEG1_OFF(0x0016u) /* 0x1F858 */
++#define VCN_REG_UVD_SCRATCH9                    VCN_SEG1_OFF(0x001Du) /* 0x1F874 */
++#define VCN_REG_UVD_GFX10_ADDR_CONFIG           VCN_SEG1_OFF(0x004Au) /* 0x1F928 */
++#define VCN_REG_UVD_SOFT_RESET2                 VCN_SEG1_OFF(0x01E6u) /* 0x1FF98 */
++#define VCN_REG_UVD_CGC_GATE                    VCN_SEG1_OFF(0x01EAu) /* 0x1FFA8 */
++#define VCN_REG_UVD_CGC_CTRL                    VCN_SEG1_OFF(0x01ECu) /* 0x1FFB0 */
++#define VCN_REG_UVD_LMI_CTRL2                   VCN_SEG1_OFF(0x01FDu) /* 0x1FFF4 */
++#define VCN_REG_UVD_MASTINT_EN                  VCN_SEG1_OFF(0x0200u) /* 0x20000 */
++#define VCN_REG_UVD_LMI_CTRL                    VCN_SEG1_OFF(0x0226u) /* 0x20098 */
++#define VCN_REG_UVD_LMI_STATUS                  VCN_SEG1_OFF(0x0227u) /* 0x2009C */
++#define VCN_REG_UVD_LMI_SWAP_CNTL               VCN_SEG1_OFF(0x022Du) /* 0x200B4 */
++#define VCN_REG_UVD_MPC_CNTL                    VCN_SEG1_OFF(0x0237u) /* 0x200DC */
++#define VCN_REG_UVD_MPC_SET_MUXA0               VCN_SEG1_OFF(0x0239u) /* 0x200E4 */
++#define VCN_REG_UVD_MPC_SET_MUXB0               VCN_SEG1_OFF(0x023Bu) /* 0x200EC */
++#define VCN_REG_UVD_MPC_SET_MUX                 VCN_SEG1_OFF(0x023Du) /* 0x200F4 */
++#define VCN_REG_UVD_VCPU_CACHE_OFFSET0          VCN_SEG1_OFF(0x0242u) /* 0x20108 */
++#define VCN_REG_UVD_VCPU_CACHE_SIZE0            VCN_SEG1_OFF(0x0243u) /* 0x2010C */
++#define VCN_REG_UVD_VCPU_CACHE_OFFSET1          VCN_SEG1_OFF(0x0244u) /* 0x20110 */
++#define VCN_REG_UVD_VCPU_CACHE_SIZE1            VCN_SEG1_OFF(0x0245u) /* 0x20114 */
++#define VCN_REG_UVD_VCPU_CACHE_OFFSET2          VCN_SEG1_OFF(0x0246u) /* 0x20118 */
++#define VCN_REG_UVD_VCPU_CACHE_SIZE2            VCN_SEG1_OFF(0x0247u) /* 0x2011C */
++#define VCN_REG_UVD_VCPU_NONCACHE_OFFSET0       VCN_SEG1_OFF(0x0254u) /* 0x20150 */
++#define VCN_REG_UVD_VCPU_NONCACHE_SIZE0         VCN_SEG1_OFF(0x0255u) /* 0x20154 */
++#define VCN_REG_UVD_VCPU_CNTL                   VCN_SEG1_OFF(0x0258u) /* 0x20160 */
++#define VCN_REG_UVD_SOFT_RESET                  VCN_SEG1_OFF(0x0260u) /* 0x20180 */
++#define VCN_REG_UVD_LMI_RBC_RB_VMID             VCN_SEG1_OFF(0x0263u) /* 0x2018C */
++#define VCN_REG_UVD_RBC_RB_RPTR                 VCN_SEG1_OFF(0x0264u) /* 0x20190 */
++#define VCN_REG_UVD_RBC_RB_WPTR                 VCN_SEG1_OFF(0x0265u) /* 0x20194 */
++#define VCN_REG_UVD_RBC_RB_CNTL                 VCN_SEG1_OFF(0x0269u) /* 0x201A4 */
++#define VCN_REG_UVD_STATUS                      VCN_SEG1_OFF(0x026Fu) /* 0x201BC */
++#define VCN_REG_UVD_GPCOM_VCPU_CMD              VCN_SEG1_OFF(0x0583u) /* 0x20E0C */
++#define VCN_REG_UVD_GPCOM_VCPU_DATA0            VCN_SEG1_OFF(0x0584u) /* 0x20E10 */
++#define VCN_REG_UVD_SUVD_CGC_GATE               VCN_SEG1_OFF(0x05A4u) /* 0x20E90 */
++#define VCN_REG_UVD_SUVD_CGC_CTRL               VCN_SEG1_OFF(0x05A6u) /* 0x20E98 */
++#define VCN_REG_UVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW  VCN_SEG1_OFF(0x05ACu) /* 0x20EB0 */
++#define VCN_REG_UVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH VCN_SEG1_OFF(0x05ADu) /* 0x20EB4 */
++#define VCN_REG_UVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW  VCN_SEG1_OFF(0x05B0u) /* 0x20EC0 */
++#define VCN_REG_UVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH VCN_SEG1_OFF(0x05B1u) /* 0x20EC4 */
++#define VCN_REG_UVD_NO_OP                       VCN_SEG1_OFF(0x05BFu) /* 0x20EFC */
++#define VCN_REG_UVD_RB_BASE_LO2                 VCN_SEG1_OFF(0x05E1u) /* 0x20F84 */
++#define VCN_REG_UVD_RB_BASE_HI2                 VCN_SEG1_OFF(0x05E2u) /* 0x20F88 */
++#define VCN_REG_UVD_RB_SIZE2                    VCN_SEG1_OFF(0x05E3u) /* 0x20F8C */
++#define VCN_REG_UVD_RB_RPTR2                    VCN_SEG1_OFF(0x05E4u) /* 0x20F90 */
++#define VCN_REG_UVD_RB_WPTR2                    VCN_SEG1_OFF(0x05E5u) /* 0x20F94 */
++#define VCN_REG_UVD_RB_BASE_LO                  VCN_SEG1_OFF(0x05E6u) /* 0x20F98 */
++#define VCN_REG_UVD_RB_BASE_HI                  VCN_SEG1_OFF(0x05E7u) /* 0x20F9C */
++#define VCN_REG_UVD_RB_SIZE                     VCN_SEG1_OFF(0x05E8u) /* 0x20FA0 */
++#define VCN_REG_UVD_RB_RPTR                     VCN_SEG1_OFF(0x05E9u) /* 0x20FA4 */
++#define VCN_REG_UVD_RB_WPTR                     VCN_SEG1_OFF(0x05EAu) /* 0x20FA8 */
++#define VCN_REG_UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH  VCN_SEG1_OFF(0x061Eu) /* 0x21078 */
++#define VCN_REG_UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW   VCN_SEG1_OFF(0x061Fu) /* 0x2107C */
++#define VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_HIGH    VCN_SEG1_OFF(0x0622u) /* 0x21088 */
++#define VCN_REG_UVD_LMI_VCPU_NC0_64BIT_BAR_LOW     VCN_SEG1_OFF(0x0623u) /* 0x2108C */
++#define VCN_REG_UVD_LMI_RBC_RB_64BIT_BAR_HIGH      VCN_SEG1_OFF(0x0628u) /* 0x210A0 */
++#define VCN_REG_UVD_LMI_RBC_RB_64BIT_BAR_LOW       VCN_SEG1_OFF(0x0629u) /* 0x210A4 */
++
++/* VCN 2.0 internal ring register offsets (for DEC ring PACKET0) */
++#define VCN_INT_REG_UVD_GPCOM_VCPU_CMD          0x0503u
++#define VCN_INT_REG_UVD_GPCOM_VCPU_DATA0        0x0504u
++#define VCN_INT_REG_UVD_GPCOM_VCPU_DATA1        0x0505u
++#define VCN_INT_REG_UVD_NO_OP                   0x053Fu
++#define VCN_INT_REG_UVD_SCRATCH9                0xC01Du
++
++/* Field masks and shifts (vcn_2_0_0_sh_mask.h) */
++#define VCN_UVD_SOFT_RESET_LMI_MASK             0x00000004u
++#define VCN_UVD_SOFT_RESET_VCPU_MASK            0x00000008u
++#define VCN_UVD_SOFT_RESET_LMI_UMC_MASK         0x00002000u
++#define VCN_UVD_SOFT_RESET_PS5_ALL              0x0003FFFFu
++
++#define VCN_UVD_STATUS_IDLE                     0x00000002u
++#define VCN_UVD_STATUS_UVD_BUSY                 0x00000004u
++#define VCN_UVD_STATUS_VCPU_REPORT_SHIFT        1u
++#define VCN_UVD_STATUS_IDLE_MASK                0x00000007u
++
++#define VCN_UVD_VCPU_CNTL_CLK_EN_MASK           0x00000200u
++#define VCN_UVD_MASTINT_EN_VCPU_EN_MASK         0x00000002u
++
++#define VCN_UVD_LMI_CTRL_WRITE_CLEAN_TIMER_EN   0x00000100u
++#define VCN_UVD_LMI_CTRL_MASK_MC_URGENT         0x00001000u
++#define VCN_UVD_LMI_CTRL_DATA_COHERENCY_EN      0x00002000u
++#define VCN_UVD_LMI_CTRL_VCPU_DATA_COHERENCY_EN 0x00200000u
++#define VCN_UVD_LMI_CTRL_ENABLE_MASK (          \
++    VCN_UVD_LMI_CTRL_WRITE_CLEAN_TIMER_EN |     \
++    VCN_UVD_LMI_CTRL_MASK_MC_URGENT |           \
++    VCN_UVD_LMI_CTRL_DATA_COHERENCY_EN |        \
++    VCN_UVD_LMI_CTRL_VCPU_DATA_COHERENCY_EN)
++
++#define VCN_UVD_LMI_CTRL2_STALL_ARB_UMC_MASK    0x00000100u
++
++#define VCN_UVD_LMI_STATUS_READ_CLEAN           0x00000001u
++#define VCN_UVD_LMI_STATUS_WRITE_CLEAN          0x00000002u
++#define VCN_UVD_LMI_STATUS_WRITE_CLEAN_RAW      0x00000004u
++#define VCN_UVD_LMI_STATUS_VCPU_LMI_WRITE_CLEAN 0x00000008u
++#define VCN_UVD_LMI_STATUS_UMC_WRITE_CLEAN_RAW  0x00000040u
++#define VCN_UVD_LMI_STATUS_UMC_READ_CLEAN_RAW   0x00000200u
++
++#define VCN_UVD_LMI_STATUS_CLEAN_ALL (          \
++    VCN_UVD_LMI_STATUS_VCPU_LMI_WRITE_CLEAN |   \
++    VCN_UVD_LMI_STATUS_READ_CLEAN |             \
++    VCN_UVD_LMI_STATUS_WRITE_CLEAN |            \
++    VCN_UVD_LMI_STATUS_WRITE_CLEAN_RAW)
++
++#define VCN_UVD_LMI_STATUS_UMC_CLEAN_ALL (      \
++    VCN_UVD_LMI_STATUS_UMC_READ_CLEAN_RAW |     \
++    VCN_UVD_LMI_STATUS_UMC_WRITE_CLEAN_RAW)
++
++#define VCN_UVD_MPC_CNTL_REPL_MODE_MASK         0x00000038u
++#define VCN_UVD_MPC_CNTL_REPL_MODE_SHIFT        3u
++#define VCN_UVD_MPC_SET_MUXA0_VAL               ((1u << 6) | (2u << 12) | (3u << 18) | (4u << 24))
++#define VCN_UVD_MPC_SET_MUXB0_VAL               ((1u << 6) | (2u << 12) | (3u << 18) | (4u << 24))
++#define VCN_UVD_MPC_SET_MUX_VAL                 ((0u << 0) | (1u << 3) | (2u << 6))
++
++#define VCN_UVD_RBC_RB_CNTL_BUFSZ_SHIFT         0u
++#define VCN_UVD_RBC_RB_CNTL_BLKSZ_SHIFT         8u
++#define VCN_UVD_RBC_RB_CNTL_NO_FETCH_MASK       0x00010000u
++#define VCN_UVD_RBC_RB_CNTL_NO_UPDATE_MASK      0x01000000u
++#define VCN_UVD_RBC_RB_CNTL_RPTR_WR_EN_MASK     0x10000000u
++
++/* CGC masks (vcn_v2_0_disable_clock_gating / enable_clock_gating) */
++#define VCN_UVD_CGC_CTRL_DYN_CLOCK_MODE_MASK    0x00000001u
++#define VCN_UVD_CGC_CTRL_CLK_GATE_DLY_SHIFT     2u
++#define VCN_UVD_CGC_CTRL_CLK_OFF_DELAY_SHIFT    6u
++/* Exact UVD_CGC_CTRL SW mode bits (SYS..SCPU, bits 11..30) from vcn_2_0_0_sh_mask.h */
++#define VCN_UVD_CGC_CTRL_SW_MODE_BITS           0x7FFFF800u
++
++/* Exact UVD_CGC_GATE bits from vcn_2_0_0_sh_mask.h */
++#define VCN_UVD_CGC_GATE_DISABLE_MASK (         \
++    0x00000001u | /* SYS       */               \
++    0x00000002u | /* UDEC      */               \
++    0x00000004u | /* MPEG2     */               \
++    0x00000008u | /* REGS      */               \
++    0x00000010u | /* RBC       */               \
++    0x00000020u | /* LMI_MC    */               \
++    0x00000040u | /* LMI_UMC   */               \
++    0x00000080u | /* IDCT      */               \
++    0x00000100u | /* MPRD      */               \
++    0x00000200u | /* MPC       */               \
++    0x00000400u | /* LBSI      */               \
++    0x00000800u | /* LRBBM     */               \
++    0x00001000u | /* UDEC_RE   */               \
++    0x00002000u | /* UDEC_CM   */               \
++    0x00004000u | /* UDEC_IT   */               \
++    0x00008000u | /* UDEC_DB   */               \
++    0x00010000u | /* UDEC_MP   */               \
++    0x00020000u | /* WCB       */               \
++    0x00040000u | /* VCPU      */               \
++    0x00080000u)  /* SCPU      */
++
++#define VCN_UVD_SUVD_CGC_GATE_ON_MASK (         \
++    0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x00000010u | \
++    0x00000020u | 0x00000040u | 0x00000080u | 0x00000100u | 0x00000200u | \
++    0x00000400u | 0x00000800u | 0x00001000u | 0x00002000u | 0x00004000u | \
++    0x00008000u | 0x00020000u | 0x00040000u | 0x00080000u | 0x00100000u | \
++    0x00200000u | 0x00400000u | 0x00800000u | 0x01000000u)
++
++#define VCN_UVD_SUVD_CGC_CTRL_MODE_MASK         0x000003FFu /* bits 0..9: SRE..SITE */
++
++/* Firmware & memory constants */
++#define VCN_UVD_FIRMWARE_OFFSET                 256u
++#define VCN_STACK_SIZE                          (128u * 1024u)
++#define VCN_CONTEXT_SIZE                        (512u * 1024u)
++#define VCN_FW_SHARED_SIZE                      4096u
++#define VCN_MULTI_QUEUE_FLAG                    (1u << 8)
++#define VCN_FW_QUEUE_RING_RESET                 (1u << 0)
++#define VCN_CYAN_SKILLFISH_GB_ADDR_CONFIG       0x00100044u
++
++/* Ring sizes (bytes, power of two) */
++#define VCN_DEC_RING_SIZE                       4096u
++#define VCN_ENC_RING_SIZE                       2048u
++
++/* Ring commands */
++#define VCN_DEC_KMD_CMD                         0x80000000u
++#define VCN_DEC_CMD_PACKET_START                0x0000000Au
++#define VCN_DEC_CMD_PACKET_END                  0x0000000Bu
++#define VCN_PACKET0(reg, n)                     (((reg) & 0xFFFFu) | (((n) & 0x3FFFu) << 16))
++
++#define VCN_ENC_CMD_NO_OP                       0x00000000u
++#define VCN_ENC_CMD_END                         0x00000001u
++#define VCN_ENC_CMD_IB                          0x00000002u
++#define VCN_ENC_CMD_FENCE                       0x00000003u
++#define VCN_ENC_CMD_TRAP                        0x00000004u
++
++/* Match Linux struct amdgpu_fw_shared layout byte-for-byte */
++struct vcn_fw_shared_rb_ptrs {
++    uint32_t rptr;
++    uint32_t wptr;
++};
++
++struct vcn_fw_shared_multi_queue {
++    uint8_t decode_queue_mode;
++    uint8_t encode_generalpurpose_queue_mode;
++    uint8_t encode_lowlatency_queue_mode;
++    uint8_t encode_realtime_queue_mode;
++    uint8_t padding[4];
++};
++
++struct vcn_fw_shared_sw_ring {
++    uint8_t is_enabled;
++    uint8_t padding[3];
++};
++
++struct vcn_fw_shared_fw_logging {
++    uint8_t is_enabled;
++    uint32_t addr_lo;
++    uint32_t addr_hi;
++    uint32_t size;
++};
++
++struct vcn_fw_shared_smu_info {
++    uint8_t smu_interface_type;
++    uint8_t padding[3];
++};
++
++struct vcn_fw_shared {
++    uint32_t present_flag_0;
++    uint8_t pad[44];
++    struct vcn_fw_shared_rb_ptrs rb;
++    uint8_t pad1[1];
++    struct vcn_fw_shared_multi_queue multi_queue;
++    struct vcn_fw_shared_sw_ring sw_ring;
++    struct vcn_fw_shared_fw_logging fw_log;
++    struct vcn_fw_shared_smu_info smu_interface_info;
++};

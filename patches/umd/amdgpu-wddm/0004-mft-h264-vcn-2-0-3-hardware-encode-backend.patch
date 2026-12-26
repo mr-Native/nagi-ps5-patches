@@ -1,0 +1,796 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PSWloader <noreply@github.com>
+Date: Thu, 25 Dec 2026 19:55:00 +0100
+Subject: [PATCH] mft-h264: VCN 2.0.3 hardware encode backend with automatic
+ compute fallback
+
+Dynamically loads D3DKMTOpenAdapterFromLuid/D3DKMTEscape/D3DKMTCloseAdapter
+from gdi32.dll (zero new static imports), queries BC250_ESCAPE_RUN_VCN (41)
+for Oberon/Oberon+ VCN 2.0.3 availability, and falls back silently to the
+multi-slice compute encoder on unsupported hardware, disabled kill-switch
+(BC250_MFT_DISABLE_VCN=1), init failure, or runtime encode failure.
+---
+diff --git a/driver/umd/mft-h264/src/encoder.cpp b/driver/umd/mft-h264/src/encoder.cpp
+index 378d74eaa..9fa6a82ae 100644
+--- a/driver/umd/mft-h264/src/encoder.cpp
++++ b/driver/umd/mft-h264/src/encoder.cpp
+@@ -245,15 +245,7 @@ HRESULT Encoder::Initialize(ID3D11Device* device, const EncoderConfig& cfg)
+     if (m_cfg.gopSize == 0) { m_cfg.gopSize = 1; }
+     if (m_cfg.meanBitRate == 0) { m_cfg.meanBitRate = 1; }
+ 
+-    HRESULT hr = m_gpu.Initialize(device, m_cfg.width, m_cfg.height);
+-    if (FAILED(hr)) {
+-        return hr;
+-    }
+-
+     MakeSequenceParams(m_cfg, &m_sps, &m_pps);
+-    if (m_sps.widthMb != m_gpu.WidthMb() || m_sps.heightMb != m_gpu.HeightMb()) {
+-        return E_UNEXPECTED;
+-    }
+     m_parameterSets.clear();
+     BuildParameterSetNals(m_parameterSets, m_sps, m_pps);
+ 
+@@ -264,12 +256,35 @@ HRESULT Encoder::Initialize(ID3D11Device* device, const EncoderConfig& cfg)
+         m_qp = ClampQp(q);
+     }
+     m_pending.clear();
++    m_vcnPending.clear();
+     m_frameIndex = 0;
+     m_framesSinceIdr = 0;
+     m_frameNum = 0;
+     m_idrPicId = 0;
+     m_virtualBuffer = 0;
+     m_complexity = 0.0;
++    m_device.CopyFrom(device);
++
++    // Prefer native VCN 2.0.3 hardware encode on Retail PS5 Oberon / Oberon Plus.
++    // Falls back silently and instantaneously to the multi-slice compute encoder on
++    // BC-250, PS5 Pro Viola, disabled registry flag, missing ps5_vcn.bin, or error.
++    if (m_vcn.TryInitialize(device, m_cfg, m_sps, m_pps)) {
++        m_useVcn = true;
++        m_initialized = true;
++        return S_OK;
++    }
++    m_useVcn = false;
++
++    HRESULT hr = m_gpu.Initialize(device, m_cfg.width, m_cfg.height);
++    if (FAILED(hr)) {
++        m_device.Reset();
++        return hr;
++    }
++    if (m_sps.widthMb != m_gpu.WidthMb() || m_sps.heightMb != m_gpu.HeightMb()) {
++        m_gpu.Shutdown();
++        m_device.Reset();
++        return E_UNEXPECTED;
++    }
+     StartWorkers();
+     m_initialized = true;
+     return S_OK;
+@@ -277,6 +292,7 @@ HRESULT Encoder::Initialize(ID3D11Device* device, const EncoderConfig& cfg)
+ 
+ void Encoder::DiscardPending()
+ {
++    m_vcnPending.clear();
+     while (!m_pending.empty()) {
+         const HRESULT hr = m_gpu.Collect(m_levels, m_info);
+         m_pending.erase(m_pending.begin());
+@@ -296,7 +312,11 @@ void Encoder::Shutdown()
+         DiscardPending();
+     }
+     m_pending.clear();
++    m_vcnPending.clear();
++    m_vcn.Shutdown();
++    m_useVcn = false;
+     m_gpu.Shutdown();
++    m_device.Reset();
+     m_initialized = false;
+ }
+ 
+@@ -305,7 +325,11 @@ void Encoder::Abandon()
+     StopWorkers();
+     // No DiscardPending: that collects, and collecting maps a staging buffer on the client's device.
+     m_pending.clear();
++    m_vcnPending.clear();
++    m_vcn.Shutdown();
++    m_useVcn = false;
+     m_gpu.Shutdown();
++    m_device.Reset();
+     m_initialized = false;
+ }
+ 
+@@ -398,6 +422,47 @@ HRESULT Encoder::SubmitFrame(const GpuFrameInput& in, bool forceKeyFrame)
+     const bool idr = (m_frameIndex == 0) || forceKeyFrame ||
+                      (m_framesSinceIdr >= m_cfg.gopSize);
+ 
++    if (m_useVcn) {
++        const uint32_t qp = idr ? ClampQp(static_cast<int32_t>(m_qp) - 3) : m_qp;
++        const uint32_t fn = idr ? 0u : m_frameNum;
++        const uint32_t idrId = m_idrPicId & 1u;
++        VcnPending vp = {};
++        double vcnMs = 0.0;
++        const HRESULT vhr = m_vcn.EncodeFrame(in, idr, fn, idrId, qp, m_cfg.meanBitRate,
++                                              m_parameterSets, vp.data, &vcnMs);
++        if (SUCCEEDED(vhr)) {
++            vp.stats.keyFrame = idr;
++            vp.stats.qp = qp;
++            vp.stats.bytes = static_cast<uint32_t>(vp.data.size());
++            vp.stats.gpuMs = vcnMs;
++            vp.stats.gpuTimingValid = true;
++            vp.stats.gpuWallMs = vcnMs;
++            m_vcnPending.push_back(static_cast<VcnPending&&>(vp));
++            if (idr) {
++                m_framesSinceIdr = 1;
++                m_frameNum = 1;
++                ++m_idrPicId;
++            } else {
++                ++m_framesSinceIdr;
++                m_frameNum = (m_frameNum + 1u) & 0xFFu;
++            }
++            ++m_frameIndex;
++            return S_OK;
++        }
++        // Runtime VCN failure: tear down cleanly and fall back seamlessly to Compute Encoder (force IDR).
++        MftTrace("vcn: runtime encode failed (0x%08lX); falling back to compute encoder",
++                 static_cast<unsigned long>(vhr));
++        m_vcn.Shutdown();
++        m_useVcn = false;
++        const HRESULT ghr = m_gpu.Initialize(m_device.Get(), m_cfg.width, m_cfg.height);
++        if (FAILED(ghr)) {
++            return ghr;
++        }
++        StartWorkers();
++        forceKeyFrame = true;
++        return SubmitFrame(in, true);
++    }
++
+     GpuFrameParams gp;
+     gp.intra = idr;
+     // An I picture carries the whole group, so it gets a lower quantiser than the P pictures after it.
+@@ -450,6 +515,19 @@ HRESULT Encoder::RetireFrame(std::vector<uint8_t>& out, FrameStats* stats)
+     if (!m_initialized) {
+         return E_UNEXPECTED;
+     }
++    if (m_useVcn) {
++        if (m_vcnPending.empty()) {
++            return E_NOT_VALID_STATE;
++        }
++        VcnPending vp = static_cast<VcnPending&&>(m_vcnPending.front());
++        m_vcnPending.erase(m_vcnPending.begin());
++        out.swap(vp.data);
++        if (stats != nullptr) {
++            *stats = vp.stats;
++        }
++        UpdateRateControl(static_cast<uint32_t>(out.size()), vp.stats.qp, vp.stats.keyFrame);
++        return S_OK;
++    }
+     if (m_pending.empty()) {
+         return E_NOT_VALID_STATE;
+     }
+diff --git a/driver/umd/mft-h264/src/encoder.h b/driver/umd/mft-h264/src/encoder.h
+index 99f70eeb9..b8a6cc3dc 100644
+--- a/driver/umd/mft-h264/src/encoder.h
++++ b/driver/umd/mft-h264/src/encoder.h
+@@ -6,6 +6,7 @@
+ #include <stdint.h>
+ #include <vector>
+ #include "gpu_pipeline.h"
++#include "vcn_encoder.h"
+ #include "h264_syntax.h"
+ #include "h264_cavlc.h"
+ 
+@@ -171,10 +172,12 @@ public:
+     // depths produce different bytes at a rate controlled setting. At a fixed quantiser - RateControl
+     // ::Quality, which is what the host test's --qp uses - the bytes are identical, and that identity
+     // is the pipeline's correctness gate.
+-    HRESULT SetPipelineDepth(uint32_t depth) { return m_gpu.SetPipelineDepth(depth); }
+-    uint32_t PipelineDepth() const { return m_gpu.PipelineDepth(); }
++    HRESULT SetPipelineDepth(uint32_t depth) { return m_useVcn ? S_OK : m_gpu.SetPipelineDepth(depth); }
++    uint32_t PipelineDepth() const { return m_useVcn ? 1u : m_gpu.PipelineDepth(); }
+     // Pictures submitted and not yet retired.
+-    uint32_t Pending() const { return static_cast<uint32_t>(m_pending.size()); }
++    uint32_t Pending() const { return m_useVcn ? static_cast<uint32_t>(m_vcnPending.size()) : static_cast<uint32_t>(m_pending.size()); }
++    ID3D11Device* Device() const { return m_useVcn ? m_device.Get() : m_gpu.Device(); }
++    bool UsingVcn() const { return m_useVcn; }
+ 
+     // Records one picture's GPU work and returns without waiting for it. Refuses with
+     // E_NOT_VALID_STATE when PipelineDepth() pictures are already in flight.
+@@ -255,8 +258,17 @@ private:
+                           const MbInfo* info);
+     static unsigned long __stdcall WorkerProc(void* param);
+ 
++    struct VcnPending {
++        std::vector<uint8_t> data;
++        FrameStats stats;
++    };
++
+     EncoderConfig m_cfg;
+     GpuEncoder m_gpu;
++    VcnEncoder m_vcn;
++    ComPtr<ID3D11Device> m_device;
++    bool m_useVcn = false;
++    std::vector<VcnPending> m_vcnPending;
+     SequenceParams m_sps;
+     PictureParams m_pps;
+     std::vector<uint8_t> m_parameterSets;
+diff --git a/driver/umd/mft-h264/src/mft_h264.cpp b/driver/umd/mft-h264/src/mft_h264.cpp
+index 88d1653b4..515be7ca5 100644
+--- a/driver/umd/mft-h264/src/mft_h264.cpp
++++ b/driver/umd/mft-h264/src/mft_h264.cpp
+@@ -260,7 +260,7 @@ ID3D11Device* Bc250H264Mft::EncoderDevice()
+         return nullptr;
+     }
+     Lock probe(&m_lock);
+-    return m_encoderReady ? m_encoder.Gpu().Device() : nullptr;
++    return m_encoderReady ? m_encoder.Device() : nullptr;
+ }
+ 
+ HRESULT Bc250H264Mft::TakeLease(DeviceLease& lease, IMFDXGIDeviceManager* manager)
+@@ -912,7 +912,7 @@ HRESULT Bc250H264Mft::EnsureEncoder()
+     if (FAILED(hr)) {
+         return hr;
+     }
+-    PublishAdapterLuid(m_encoder.Gpu().Device());
++    PublishAdapterLuid(m_encoder.Device());
+     ApplyPipelineDepth();
+     m_encoderReady = true;
+     // From here on the output type carries the encoder's own parameter sets, so the blob a file sink
+diff --git a/driver/umd/mft-h264/src/vcn_encoder.cpp b/driver/umd/mft-h264/src/vcn_encoder.cpp
+new file mode 100644
+index 000000000..1c05f60c1
+--- /dev/null
++++ b/driver/umd/mft-h264/src/vcn_encoder.cpp
+@@ -0,0 +1,476 @@
++// SPDX-License-Identifier: MIT
++#include "vcn_encoder.h"
++#include "encoder.h"
++#include <windows.h>
++#include <dxgi.h>
++#include <string.h>
++
++namespace bc250h264 {
++
++namespace {
++
++// Minimal D3DKMT ABI declarations (loaded dynamically from gdi32.dll)
++typedef LONG (APIENTRY* PFN_D3DKMTOpenAdapterFromLuid)(void*);
++typedef LONG (APIENTRY* PFN_D3DKMTEscape)(const void*);
++typedef LONG (APIENTRY* PFN_D3DKMTCloseAdapter)(const void*);
++
++struct KmtOpenAdapterFromLuid {
++    LUID AdapterLuid;
++    UINT hAdapter;
++};
++
++struct KmtCloseAdapter {
++    UINT hAdapter;
++};
++
++struct KmtEscape {
++    UINT hAdapter;
++    UINT hDevice;
++    UINT Type;       // 0 = D3DKMT_ESCAPE_DRIVERPRIVATE
++    UINT Flags;      // bit 3 (0x8) = NoAdapterSynchronization
++    void* pPrivateDriverData;
++    UINT PrivateDriverDataSize;
++    UINT hContext;
++};
++
++enum : uint32_t {
++    kBc250EscapeMagic = 0x30353242u,
++    kBc250EscapeRunVcn = 41u,
++    kBc250EscapeStatusDone = 0u,
++    kBc250VcnAbi = 1u,
++    kBc250VcnOpQuery = 1u,
++    kBc250VcnOpSessionInit = 2u,
++    kBc250VcnOpEncode = 3u,
++    kBc250VcnOpSessionClose = 4u,
++    kBc250VcnCapSupported = 1u << 0,
++    kBc250VcnCapEnabled = 1u << 1,
++    kBc250VcnCapFailed = 1u << 3,
++    kBc250VcnEncFlagIdr = 1u << 0,
++    kKmtEscapeDriverPrivate = 0u,
++    kKmtEscapeFlagNoAdapterSync = 0x8u,
++    kBitstreamCap = 4u * 1024u * 1024u,
++};
++
++struct Bc250EscapeVcn {
++    unsigned long Magic, Command, Status, Version;
++    unsigned long NtStatus, AbiVersion, Op, Flags;
++    unsigned long SessionId, PciDeviceId, FwVersion, InterfaceVersion;
++    unsigned long Width, Height, FpsNum, FpsDen;
++    unsigned long MeanBitRate, MaxBitRate, RateControl, GopSize;
++    unsigned long QpInit, QpMin, QpMax, LevelIdc;
++    unsigned long LowLatency, Deblocking, InputYPitch, InputUvPitch;
++    unsigned long long InputYPtr;
++    unsigned long long InputUvPtr;
++    unsigned long long OutputPtr;
++    unsigned long OutputCapacity, OutputBytes, EncodeFlags, FrameQp;
++    unsigned long FrameBitRate, FrameNum, IdrPicId, Reserved;
++};
++
++static_assert(sizeof(Bc250EscapeVcn) == 168, "Bc250EscapeVcn ABI size mismatch");
++
++double NowMsVcn()
++{
++    LARGE_INTEGER f, t;
++    QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&t);
++    return 1000.0 * static_cast<double>(t.QuadPart) / static_cast<double>(f.QuadPart);
++}
++
++bool EnvDisabledVcn()
++{
++    char buf[16] = {};
++    const DWORD n = GetEnvironmentVariableA("BC250_MFT_DISABLE_VCN", buf, sizeof(buf));
++    return (n > 0 && buf[0] == '1');
++}
++
++uint8_t ClampByte(int32_t v)
++{
++    if (v < 0) return 0u;
++    if (v > 255) return 255u;
++    return static_cast<uint8_t>(v);
++}
++
++} // namespace
++
++VcnEncoder::~VcnEncoder()
++{
++    Shutdown();
++}
++
++bool VcnEncoder::SubmitEscape(void* data, uint32_t size, uint32_t* ntStatusOut)
++{
++    if (!m_fnEscape || !m_adapterHandle) {
++        return false;
++    }
++    KmtEscape esc = {};
++    esc.hAdapter = m_adapterHandle;
++    esc.Type = kKmtEscapeDriverPrivate;
++    esc.Flags = kKmtEscapeFlagNoAdapterSync;
++    esc.pPrivateDriverData = data;
++    esc.PrivateDriverDataSize = size;
++    const LONG st = reinterpret_cast<PFN_D3DKMTEscape>(m_fnEscape)(&esc);
++    if (ntStatusOut) {
++        *ntStatusOut = static_cast<uint32_t>(st);
++    }
++    return st == 0;
++}
++
++bool VcnEncoder::TryInitialize(ID3D11Device* device, const EncoderConfig& cfg,
++                               const SequenceParams& sps, const PictureParams& pps)
++{
++    (void)pps;
++    Shutdown();
++
++    if (!device || EnvDisabledVcn()) {
++        return false;
++    }
++    if (cfg.width < 16u || cfg.height < 16u || cfg.width > 4096u || cfg.height > 4096u ||
++        (cfg.width & 1u) != 0u || (cfg.height & 1u) != 0u) {
++        return false;
++    }
++
++    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
++    if (!gdi) {
++        gdi = LoadLibraryW(L"gdi32.dll");
++    }
++    if (!gdi) {
++        return false;
++    }
++    m_kmtModule = gdi;
++    m_fnOpenAdapter = reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
++    m_fnEscape = reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTEscape"));
++    m_fnCloseAdapter = reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
++    if (!m_fnOpenAdapter || !m_fnEscape || !m_fnCloseAdapter) {
++        return false;
++    }
++
++    ComPtr<IDXGIDevice> dxgiDev;
++    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev)))) {
++        return false;
++    }
++    ComPtr<IDXGIAdapter> adapter;
++    if (FAILED(dxgiDev->GetAdapter(&adapter))) {
++        return false;
++    }
++    DXGI_ADAPTER_DESC desc = {};
++    if (FAILED(adapter->GetDesc(&desc)) || desc.VendorId != 0x1002u) {
++        return false;
++    }
++
++    KmtOpenAdapterFromLuid openReq = {};
++    openReq.AdapterLuid = desc.AdapterLuid;
++    if (reinterpret_cast<PFN_D3DKMTOpenAdapterFromLuid>(m_fnOpenAdapter)(&openReq) != 0 ||
++        openReq.hAdapter == 0) {
++        return false;
++    }
++    m_adapterHandle = openReq.hAdapter;
++
++    // 1. Query capability (never faults on old KMD or BC-250 / Viola)
++    Bc250EscapeVcn q = {};
++    q.Magic = kBc250EscapeMagic;
++    q.Command = kBc250EscapeRunVcn;
++    q.AbiVersion = kBc250VcnAbi;
++    q.Op = kBc250VcnOpQuery;
++    uint32_t kmtSt = 0;
++    if (!SubmitEscape(&q, sizeof(q), &kmtSt) ||
++        q.Status != kBc250EscapeStatusDone ||
++        q.NtStatus != 0u ||
++        (q.Flags & (kBc250VcnCapSupported | kBc250VcnCapEnabled)) != (kBc250VcnCapSupported | kBc250VcnCapEnabled) ||
++        (q.Flags & kBc250VcnCapFailed) != 0u) {
++        Shutdown();
++        return false;
++    }
++
++    // 2. Initialize hardware VCN 2.0.3 encode session
++    Bc250EscapeVcn init = {};
++    init.Magic = kBc250EscapeMagic;
++    init.Command = kBc250EscapeRunVcn;
++    init.AbiVersion = kBc250VcnAbi;
++    init.Op = kBc250VcnOpSessionInit;
++    init.Width = cfg.width;
++    init.Height = cfg.height;
++    init.FpsNum = cfg.fpsNum ? cfg.fpsNum : 60u;
++    init.FpsDen = cfg.fpsDen ? cfg.fpsDen : 1u;
++    init.MeanBitRate = cfg.meanBitRate ? cfg.meanBitRate : 20000000u;
++    init.MaxBitRate = (cfg.maxBitRate > init.MeanBitRate) ? cfg.maxBitRate : init.MeanBitRate;
++    init.RateControl = static_cast<unsigned long>(cfg.rateControl);
++    init.GopSize = cfg.gopSize ? cfg.gopSize : 60u;
++    init.QpInit = cfg.qpInit ? cfg.qpInit : 26u;
++    init.QpMin = cfg.qpMin ? cfg.qpMin : 14u;
++    init.QpMax = cfg.qpMax ? cfg.qpMax : 46u;
++    init.LevelIdc = sps.levelIdc ? sps.levelIdc : 51u;
++    init.LowLatency = cfg.lowLatency ? 1u : 0u;
++    init.Deblocking = (cfg.deblocking && !cfg.lowLatency) ? 1u : 0u;
++
++    if (!SubmitEscape(&init, sizeof(init), &kmtSt) ||
++        init.Status != kBc250EscapeStatusDone ||
++        init.NtStatus != 0u ||
++        init.SessionId == 0u) {
++        Shutdown();
++        return false;
++    }
++
++    m_device.CopyFrom(device);
++    device->GetImmediateContext(&m_ctx);
++    m_sessionId = init.SessionId;
++    m_width = cfg.width;
++    m_height = cfg.height;
++    m_fpsNum = init.FpsNum;
++    m_fpsDen = init.FpsDen;
++    m_meanBitRate = init.MeanBitRate;
++    m_maxBitRate = init.MaxBitRate;
++    m_fullRange = cfg.fullRange;
++    m_bsBuf.resize(kBitstreamCap);
++    m_active = true;
++    MftTrace("vcn: hardware H.264 encode active (%ux%u @ %u/%u, pci=0x%04lX, fw=0x%08lX)",
++             m_width, m_height, m_fpsNum, m_fpsDen, q.PciDeviceId, init.FwVersion);
++    return true;
++}
++
++void VcnEncoder::Shutdown()
++{
++    if (m_active && m_sessionId != 0u && m_adapterHandle != 0u) {
++        Bc250EscapeVcn req = {};
++        req.Magic = kBc250EscapeMagic;
++        req.Command = kBc250EscapeRunVcn;
++        req.AbiVersion = kBc250VcnAbi;
++        req.Op = kBc250VcnOpSessionClose;
++        req.SessionId = m_sessionId;
++        uint32_t st = 0;
++        (void)SubmitEscape(&req, sizeof(req), &st);
++    }
++    if (m_adapterHandle != 0u && m_fnCloseAdapter != nullptr) {
++        KmtCloseAdapter closeReq = {};
++        closeReq.hAdapter = m_adapterHandle;
++        reinterpret_cast<PFN_D3DKMTCloseAdapter>(m_fnCloseAdapter)(&closeReq);
++    }
++    m_active = false;
++    m_adapterHandle = 0;
++    m_sessionId = 0;
++    m_stagingNv12.Reset();
++    m_stagingBgra.Reset();
++    m_ctx.Reset();
++    m_device.Reset();
++}
++
++bool VcnEncoder::EnsureStagingNv12()
++{
++    if (m_stagingNv12) {
++        return true;
++    }
++    if (!m_device) {
++        return false;
++    }
++    D3D11_TEXTURE2D_DESC td = {};
++    td.Width = m_width;
++    td.Height = m_height;
++    td.MipLevels = 1;
++    td.ArraySize = 1;
++    td.Format = DXGI_FORMAT_NV12;
++    td.SampleDesc.Count = 1;
++    td.Usage = D3D11_USAGE_STAGING;
++    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    return SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &m_stagingNv12));
++}
++
++bool VcnEncoder::EnsureStagingBgra()
++{
++    if (m_stagingBgra) {
++        return true;
++    }
++    if (!m_device) {
++        return false;
++    }
++    D3D11_TEXTURE2D_DESC td = {};
++    td.Width = m_width;
++    td.Height = m_height;
++    td.MipLevels = 1;
++    td.ArraySize = 1;
++    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    td.SampleDesc.Count = 1;
++    td.Usage = D3D11_USAGE_STAGING;
++    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    return SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &m_stagingBgra));
++}
++
++bool VcnEncoder::ConvertBgraToNv12(const uint8_t* bgra, uint32_t pitch)
++{
++    if (!bgra || pitch < m_width * 4u) {
++        return false;
++    }
++    m_nv12Y.resize(static_cast<size_t>(m_width) * m_height);
++    m_nv12Uv.resize(static_cast<size_t>(m_width) * (m_height / 2u));
++
++    // BT.709 studio-range fixed-point conversion matching BGRA import shader
++    for (uint32_t y = 0; y < m_height; y += 2u) {
++        const uint8_t* r0 = bgra + static_cast<size_t>(y) * pitch;
++        const uint8_t* r1 = bgra + static_cast<size_t>(y + 1u) * pitch;
++        uint8_t* y0 = m_nv12Y.data() + static_cast<size_t>(y) * m_width;
++        uint8_t* y1 = m_nv12Y.data() + static_cast<size_t>(y + 1u) * m_width;
++        uint8_t* uv = m_nv12Uv.data() + static_cast<size_t>(y / 2u) * m_width;
++        for (uint32_t x = 0; x < m_width; x += 2u) {
++            const int32_t b00 = r0[x * 4u + 0], g00 = r0[x * 4u + 1], red00 = r0[x * 4u + 2];
++            const int32_t b01 = r0[x * 4u + 4], g01 = r0[x * 4u + 5], red01 = r0[x * 4u + 6];
++            const int32_t b10 = r1[x * 4u + 0], g10 = r1[x * 4u + 1], red10 = r1[x * 4u + 2];
++            const int32_t b11 = r1[x * 4u + 4], g11 = r1[x * 4u + 5], red11 = r1[x * 4u + 6];
++
++            y0[x]      = ClampByte(((47 * red00 + 157 * g00 + 16 * b00) >> 8) + 16);
++            y0[x + 1u] = ClampByte(((47 * red01 + 157 * g01 + 16 * b01) >> 8) + 16);
++            y1[x]      = ClampByte(((47 * red10 + 157 * g10 + 16 * b10) >> 8) + 16);
++            y1[x + 1u] = ClampByte(((47 * red11 + 157 * g11 + 16 * b11) >> 8) + 16);
++
++            const int32_t ra = (red00 + red01 + red10 + red11) >> 2;
++            const int32_t ga = (g00 + g01 + g10 + g11) >> 2;
++            const int32_t ba = (b00 + b01 + b10 + b11) >> 2;
++            uv[x]      = ClampByte(((-26 * ra - 87 * ga + 112 * ba) >> 8) + 128);
++            uv[x + 1u] = ClampByte(((112 * ra - 102 * ga - 10 * ba) >> 8) + 128);
++        }
++    }
++    return true;
++}
++
++bool VcnEncoder::ConvertPlanarToNv12(const uint8_t* y, uint32_t pitchY,
++                                     const uint8_t* cb, const uint8_t* cr, uint32_t pitchC)
++{
++    if (!y || !cb || !cr || pitchY < m_width || pitchC < m_width / 2u) {
++        return false;
++    }
++    m_nv12Y.resize(static_cast<size_t>(m_width) * m_height);
++    m_nv12Uv.resize(static_cast<size_t>(m_width) * (m_height / 2u));
++    for (uint32_t r = 0; r < m_height; r++) {
++        memcpy(m_nv12Y.data() + static_cast<size_t>(r) * m_width,
++               y + static_cast<size_t>(r) * pitchY, m_width);
++    }
++    const uint32_t ch = m_height / 2u;
++    const uint32_t cw = m_width / 2u;
++    for (uint32_t r = 0; r < ch; r++) {
++        uint8_t* dst = m_nv12Uv.data() + static_cast<size_t>(r) * m_width;
++        const uint8_t* scb = cb + static_cast<size_t>(r) * pitchC;
++        const uint8_t* scr = cr + static_cast<size_t>(r) * pitchC;
++        for (uint32_t c = 0; c < cw; c++) {
++            dst[c * 2u] = scb[c];
++            dst[c * 2u + 1u] = scr[c];
++        }
++    }
++    return true;
++}
++
++HRESULT VcnEncoder::EncodeFrame(const GpuFrameInput& in, bool isIdr, uint32_t frameNum,
++                                uint32_t idrPicId, uint32_t qp, uint32_t meanBitRate,
++                                const std::vector<uint8_t>& parameterSets,
++                                std::vector<uint8_t>& out, double* outGpuMs)
++{
++    if (!m_active) {
++        return E_UNEXPECTED;
++    }
++    const double t0 = NowMsVcn();
++
++    const uint8_t* yPtr = nullptr;
++    const uint8_t* uvPtr = nullptr;
++    uint32_t yPitch = 0;
++    uint32_t uvPitch = 0;
++    ID3D11Texture2D* mappedTex = nullptr;
++
++    if (in.kind == InputKind::TextureNV12) {
++        if (!in.texture || !m_ctx || !EnsureStagingNv12()) {
++            return E_FAIL;
++        }
++        D3D11_BOX box = { 0, 0, 0, m_width, m_height, 1 };
++        m_ctx->CopySubresourceRegion(m_stagingNv12.Get(), 0, 0, 0, 0, in.texture, in.slice, &box);
++        D3D11_MAPPED_SUBRESOURCE mapped = {};
++        if (FAILED(m_ctx->Map(m_stagingNv12.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
++            return E_FAIL;
++        }
++        mappedTex = m_stagingNv12.Get();
++        yPtr = static_cast<const uint8_t*>(mapped.pData);
++        uvPtr = yPtr + static_cast<size_t>(mapped.RowPitch) * m_height;
++        yPitch = mapped.RowPitch;
++        uvPitch = mapped.RowPitch;
++    } else if (in.kind == InputKind::Nv12Sys) {
++        if (!in.planeY || !in.planeCb || in.pitchY < m_width || in.pitchC < m_width) {
++            return E_INVALIDARG;
++        }
++        yPtr = in.planeY;
++        uvPtr = in.planeCb;
++        yPitch = in.pitchY;
++        uvPitch = in.pitchC;
++    } else if (in.kind == InputKind::Planar8) {
++        if (!ConvertPlanarToNv12(in.planeY, in.pitchY, in.planeCb, in.planeCr, in.pitchC)) {
++            return E_INVALIDARG;
++        }
++        yPtr = m_nv12Y.data();
++        uvPtr = m_nv12Uv.data();
++        yPitch = m_width;
++        uvPitch = m_width;
++    } else if (in.kind == InputKind::BgraSys) {
++        if (!ConvertBgraToNv12(in.rgb, in.pitchRgb)) {
++            return E_INVALIDARG;
++        }
++        yPtr = m_nv12Y.data();
++        uvPtr = m_nv12Uv.data();
++        yPitch = m_width;
++        uvPitch = m_width;
++    } else if (in.kind == InputKind::TextureBGRA) {
++        if (!in.texture || !m_ctx || !EnsureStagingBgra()) {
++            return E_FAIL;
++        }
++        D3D11_BOX box = { 0, 0, 0, m_width, m_height, 1 };
++        m_ctx->CopySubresourceRegion(m_stagingBgra.Get(), 0, 0, 0, 0, in.texture, in.slice, &box);
++        D3D11_MAPPED_SUBRESOURCE mapped = {};
++        if (FAILED(m_ctx->Map(m_stagingBgra.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
++            return E_FAIL;
++        }
++        const bool ok = ConvertBgraToNv12(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
++        m_ctx->Unmap(m_stagingBgra.Get(), 0);
++        if (!ok) {
++            return E_FAIL;
++        }
++        yPtr = m_nv12Y.data();
++        uvPtr = m_nv12Uv.data();
++        yPitch = m_width;
++        uvPitch = m_width;
++    } else {
++        return E_INVALIDARG;
++    }
++
++    Bc250EscapeVcn req = {};
++    req.Magic = kBc250EscapeMagic;
++    req.Command = kBc250EscapeRunVcn;
++    req.AbiVersion = kBc250VcnAbi;
++    req.Op = kBc250VcnOpEncode;
++    req.SessionId = m_sessionId;
++    req.InputYPtr = reinterpret_cast<unsigned long long>(yPtr);
++    req.InputUvPtr = reinterpret_cast<unsigned long long>(uvPtr);
++    req.InputYPitch = yPitch;
++    req.InputUvPitch = uvPitch;
++    req.OutputPtr = reinterpret_cast<unsigned long long>(m_bsBuf.data());
++    req.OutputCapacity = static_cast<unsigned long>(m_bsBuf.size());
++    req.EncodeFlags = isIdr ? kBc250VcnEncFlagIdr : 0u;
++    req.FrameQp = qp;
++    req.FrameBitRate = meanBitRate ? meanBitRate : m_meanBitRate;
++    req.FrameNum = frameNum;
++    req.IdrPicId = idrPicId;
++
++    uint32_t kmtSt = 0;
++    const bool ok = SubmitEscape(&req, sizeof(req), &kmtSt);
++    if (mappedTex) {
++        m_ctx->Unmap(mappedTex, 0);
++    }
++    if (!ok || req.Status != kBc250EscapeStatusDone || req.NtStatus != 0u || req.OutputBytes == 0u) {
++        return E_FAIL;
++    }
++
++    out.clear();
++    out.reserve((isIdr ? parameterSets.size() : 0u) + req.OutputBytes);
++    if (isIdr && !parameterSets.empty()) {
++        out.insert(out.end(), parameterSets.begin(), parameterSets.end());
++    }
++    out.insert(out.end(), m_bsBuf.data(), m_bsBuf.data() + req.OutputBytes);
++
++    if (outGpuMs) {
++        *outGpuMs = NowMsVcn() - t0;
++    }
++    return S_OK;
++}
++
++} // namespace bc250h264
+diff --git a/driver/umd/mft-h264/src/vcn_encoder.h b/driver/umd/mft-h264/src/vcn_encoder.h
+new file mode 100644
+index 000000000..8dd344120
+--- /dev/null
++++ b/driver/umd/mft-h264/src/vcn_encoder.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: MIT
++// PS5 Oberon / Oberon Plus VCN 2.0.3 hardware H.264 encode client via private
++// KMD escape BC250_ESCAPE_RUN_VCN (41). Loads D3DKMT entry points dynamically
++// from gdi32.dll so zero new static DLL imports are added.
++#pragma once
++
++#include <d3d11.h>
++#include <stdint.h>
++#include <vector>
++#include "gpu_pipeline.h"
++#include "h264_syntax.h"
++
++namespace bc250h264 {
++
++struct EncoderConfig;
++
++class VcnEncoder {
++public:
++    VcnEncoder() = default;
++    ~VcnEncoder();
++    VcnEncoder(const VcnEncoder&) = delete;
++    VcnEncoder& operator=(const VcnEncoder&) = delete;
++
++    // Returns true if VCN 2.0.3 is supported, enabled, and initialized a session.
++    // Returns false silently on unsupported GPUs (BC-250 / Viola / non-AMD) or
++    // whenever BC250_MFT_DISABLE_VCN=1 or firmware/ring self-test fails.
++    bool TryInitialize(ID3D11Device* device, const EncoderConfig& cfg,
++                       const SequenceParams& sps, const PictureParams& pps);
++
++    void Shutdown();
++
++    bool IsActive() const { return m_active; }
++
++    HRESULT EncodeFrame(const GpuFrameInput& in, bool isIdr, uint32_t frameNum,
++                        uint32_t idrPicId, uint32_t qp, uint32_t meanBitRate,
++                        const std::vector<uint8_t>& parameterSets,
++                        std::vector<uint8_t>& out, double* outGpuMs);
++
++private:
++    bool EnsureStagingNv12();
++    bool EnsureStagingBgra();
++    bool ConvertBgraToNv12(const uint8_t* bgra, uint32_t pitch);
++    bool ConvertPlanarToNv12(const uint8_t* y, uint32_t pitchY,
++                             const uint8_t* cb, const uint8_t* cr, uint32_t pitchC);
++    bool SubmitEscape(void* data, uint32_t size, uint32_t* ntStatusOut);
++
++    bool m_active = false;
++    void* m_kmtModule = nullptr;
++    void* m_fnOpenAdapter = nullptr;
++    void* m_fnEscape = nullptr;
++    void* m_fnCloseAdapter = nullptr;
++    uint32_t m_adapterHandle = 0;
++    uint32_t m_sessionId = 0;
++    uint32_t m_width = 0;
++    uint32_t m_height = 0;
++    uint32_t m_fpsNum = 60;
++    uint32_t m_fpsDen = 1;
++    uint32_t m_meanBitRate = 20000000;
++    uint32_t m_maxBitRate = 20000000;
++    bool m_fullRange = false;
++
++    ComPtr<ID3D11Device> m_device;
++    ComPtr<ID3D11DeviceContext> m_ctx;
++    ComPtr<ID3D11Texture2D> m_stagingNv12;
++    ComPtr<ID3D11Texture2D> m_stagingBgra;
++
++    std::vector<uint8_t> m_nv12Y;
++    std::vector<uint8_t> m_nv12Uv;
++    std::vector<uint8_t> m_bsBuf;
++};
++
++} // namespace bc250h264

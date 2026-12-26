@@ -9,7 +9,7 @@ Everything PS5-specific in the KMD is gated behind `BC250_PS5` so stock BC-250 b
 | Component | Upstream Repo | Base Tag / Commit | Patches |
 | --- | --- | --- | --- |
 | KMD (`bc250kmd.sys`) | `D-Ogi/amdgpu-wddm` | `v0.7.216.122-tester.39v10` (`e5210d3a93f6`) | `patches/kmd/0001`–`0021` |
-| D3D12 shell & ADL | `D-Ogi/amdgpu-wddm` | `v0.7.216.122-tester.39v10` (`e5210d3a93f6`) | `patches/umd/amdgpu-wddm/0001`–`0002` |
+| D3D12 shell, ADL & H.264 MFT | `D-Ogi/amdgpu-wddm` | `v0.7.216.122-tester.39v10` (`e5210d3a93f6`) | `patches/umd/amdgpu-wddm/0001`–`0003` |
 | VKD3D-Proton (ABI 1.16) | `D-Ogi/vkd3d-proton` | `edc5fc2b7b5c` | `patches/umd/vkd3d-proton/0001`–`0003` |
 | Mesa RADV & Zink | `D-Ogi/mesa-amdgpu-wddm` | Unified RADV / System VK x64+x86 `ba70f69dac90`, Zink `761bc638b2d2` / GL `8ed290efc7e4` | `patches/umd/mesa-amdgpu-wddm/` (`0001`–`0003` + `system-vulkan-{x64,x86}/0001`) |
 | DXVK (D3D11 engine) | `D-Ogi/dxvk` | `f24e49d1fa5a` | `patches/umd/dxvk/0001` *(standalone upstream-ready)*, `optional/0002` *(PSWloader HUD)* |
@@ -24,7 +24,7 @@ Corresponding PSWloader release: **`PSWloader v1.4`** (tag `pswloader-v1.4`).
 - **Memory budget (`0005`)**: `BC250_BUDGET_DISCRETE_SPLIT` (`NonLocalBudgetGroup = 1`) for Oberon and Viola so `NonLocalBudget` does not collapse to 0 under `EnableSharedResidency = 1`.
 
 ### UMD (`patches/umd/`)
-- **`amdgpu-wddm/`**: D3D12 shell (`DENY_L0_DEMOTION`, linear shared tiled fallback, emulated VRS Tier 2 alongside `39v8` software VRS Tier 1 & SM 6.10 baseline) and ADL `RadeonSoftwareVersion` / `ReleaseVersion` reporting.
+- **`amdgpu-wddm/`**: D3D12 shell (`DENY_L0_DEMOTION`, linear shared tiled fallback, emulated VRS Tier 2 alongside `39v8` software VRS Tier 1 & SM 6.10 baseline), ADL `RadeonSoftwareVersion` / `ReleaseVersion` reporting, and `mft-h264` multi-slice parallel CAVLC + 64-bit BitWriter + zero-copy mapped readback + low-latency deblock-off.
 - **`vkd3d-proton/`**: Generic VRS Tier 2 1x1 emulation, batched threadless disk-cache flush, and GTT spillover headroom guard.
 - **`mesa-amdgpu-wddm/`**: Separate LOCAL/NON_LOCAL VRAM heaps + OS budget on `>= 2 GiB` Windows APUs (`0001` + `system-vulkan-{x64,x86}/0001`), DirectMesh preset for PS5 Oberon PCI IDs (`13FC`/`13DB`/`13F9`–`13FB`, excluding PS5 Pro Viola `13DA`/`13DC` where `CHIP_GFX1013` fallback is used, `0002`), and Zink clock-overflow wait fix (`0003`).
 - **`dxvk/`**: Device-local-only VRAM budget, Pass 6 age-gated host-swap eviction, and async CS worker with backpressure (`0001`). `optional/0002` adds the PSWloader FPS overlay compositor (skip it for upstream NAGi integration).
