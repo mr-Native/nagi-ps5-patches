@@ -1,0 +1,122 @@
+From 1f998f6868fa6b8106aa8a1d10f7ca70154ad63f Mon Sep 17 00:00:00 2001
+From: PSWloader <pswloader@local>
+Date: Sat, 26 Dec 2026 10:51:38 +0100
+Subject: [PATCH] ps5: fix dual-display 2-path commit in DisplayInheritedVidPn
+ and avoid duplicate USB-C link training
+
+---
+ driver/kmd/display.c                 | 24 +++++++++++++++++++-
+ driver/kmd/display_inherited_vidpn.h | 33 +++++++++++++++++++++++-----
+ driver/kmd/ps5_usbc_dp.c             | 10 +++++++++
+ 3 files changed, 61 insertions(+), 6 deletions(-)
+
+diff --git a/driver/kmd/display.c b/driver/kmd/display.c
+index 8ca0c730..0888269d 100644
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -2762,7 +2762,13 @@ static NTSTATUS DisplayPathCommitLocked(_Inout_ BC250_DEVICE* device, D3DKMDT_HV
+         Result->Picture = wireOff ? BC250_PATH_PICTURE_OFF : BC250_PATH_PICTURE_KEPT;
+         return STATUS_SUCCESS;                               // source detached: nothing to program
+     }
+-    if (device->Modeset.InheritedFixed && paths != 1) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++    if (device->Modeset.InheritedFixed &&
++#if defined(BC250_PS5)
++        (Ps5UsbcEnabled(device) ? paths > 2 : paths != 1)
++#else
++        paths != 1
++#endif
++       ) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+ 
+     status = SourceModeIsPinned(vidpn, VidPnHandle, 0, &pinned, &mode);
+     if (!NT_SUCCESS(status)) return status;
+@@ -2787,6 +2793,22 @@ static NTSTATUS DisplayPathCommitLocked(_Inout_ BC250_DEVICE* device, D3DKMDT_HV
+         ULONG scaling = BC250_SCALING_COUNT;            // no preference: modeset.c takes the default
+         ULONG angle = 0;                                // BD-247: no path pins nothing
+         status = topology->pfnAcquireFirstPathInfo(hTopology, &path);
++#if defined(BC250_PS5)
++        if (Ps5UsbcEnabled(device) && NT_SUCCESS(status)) {
++            while (path != NULL && path->VidPnTargetId != BC250_CHILD_UID) {
++                const D3DKMDT_VIDPN_PRESENT_PATH* next = NULL;
++                status = topology->pfnAcquireNextPathInfo(hTopology, path, &next);
++                topology->pfnReleasePathInfo(hTopology, path);
++                path = NULL;
++                if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
++                    status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++                    break;
++                }
++                if (!NT_SUCCESS(status)) break;
++                path = next;
++            }
++        }
++#endif
+         if (device->Modeset.InheritedFixed && (!NT_SUCCESS(status) || path == NULL))
+             return NT_SUCCESS(status) ? STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED : status;
+         if (NT_SUCCESS(status) && path != NULL)
+diff --git a/driver/kmd/display_inherited_vidpn.h b/driver/kmd/display_inherited_vidpn.h
+index 7c1e82c7..796931e0 100644
+--- a/driver/kmd/display_inherited_vidpn.h
++++ b/driver/kmd/display_inherited_vidpn.h
+@@ -51,11 +51,34 @@ static NTSTATUS DisplayInheritedVidPn(BC250_DEVICE* Device, D3DKMDT_HVIDPN Handl
+         if (Result) Result->Outcome = BC250_PATH_UNCHANGED;
+         goto done;
+     }
+-    if (paths != 1) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
+-    reason = "acquire-path";
+-    status = topology->pfnAcquireFirstPathInfo(hTopology, &path);
+-    if (!NT_SUCCESS(status)) goto done;
+-    if (!path) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
++#if defined(BC250_PS5)
++    if (Ps5UsbcEnabled(Device)) {
++        if (paths > 2) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
++        reason = "acquire-path";
++        status = topology->pfnAcquireFirstPathInfo(hTopology, &path);
++        if (!NT_SUCCESS(status)) goto done;
++        while (path != NULL && path->VidPnTargetId != BC250_CHILD_UID) {
++            const D3DKMDT_VIDPN_PRESENT_PATH* next = NULL;
++            status = topology->pfnAcquireNextPathInfo(hTopology, path, &next);
++            topology->pfnReleasePathInfo(hTopology, path);
++            path = NULL;
++            if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
++                status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++                break;
++            }
++            if (!NT_SUCCESS(status)) goto done;
++            path = next;
++        }
++        if (!path) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
++    } else
++#endif
++    {
++        if (paths != 1) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
++        reason = "acquire-path";
++        status = topology->pfnAcquireFirstPathInfo(hTopology, &path);
++        if (!NT_SUCCESS(status)) goto done;
++        if (!path) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
++    }
+     update = *path;
+     scaling = path->ContentTransformation.Scaling;
+     rotation = path->ContentTransformation.Rotation;
+diff --git a/driver/kmd/ps5_usbc_dp.c b/driver/kmd/ps5_usbc_dp.c
+index d7e2c340..ea333688 100644
+--- a/driver/kmd/ps5_usbc_dp.c
++++ b/driver/kmd/ps5_usbc_dp.c
+@@ -1281,6 +1281,16 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+     if (!Ps5UsbcIsConnected(Device)) return STATUS_DEVICE_NOT_CONNECTED;
+ 
+     KeWaitForSingleObject(&ctx->Lock, Executive, KernelMode, FALSE, NULL);
++    /* Avoid redundant back-to-back link training when SetTimingsFromVidPn commits a 2-path
++     * VidPn (DisplayPathCommitLocked + direct USB-C arm) with identical timing and surface. */
++    if (InterlockedCompareExchange(&ctx->Active, 0, 0) != 0 &&
++        ctx->ActiveTimingValid &&
++        RtlEqualMemory(&ctx->ActiveTiming, Timing, sizeof(*Timing)) &&
++        ctx->ActivePhysAddr == PhysAddr &&
++        ctx->ActivePitch == Pitch) {
++        KeReleaseMutex(&ctx->Lock, FALSE);
++        return STATUS_SUCCESS;
++    }
+     maxRate = ctx->MaxRateCode ? ctx->MaxRateCode : 0x14ul;
+     maxLanes = ctx->MaxLanesSink ? ctx->MaxLanesSink : ctx->MaxLanes;
+     if (!Ps5UsbcModeAllowed(Timing, maxRate, maxLanes)) {
+-- 
+2.47.3
+
