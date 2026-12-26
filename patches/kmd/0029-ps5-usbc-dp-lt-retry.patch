@@ -1,0 +1,28 @@
+diff --git a/driver/kmd/ps5_usbc_dp.c b/driver/kmd/ps5_usbc_dp.c
+index a27fcde..d578a63 100644
+--- a/driver/kmd/ps5_usbc_dp.c
++++ b/driver/kmd/ps5_usbc_dp.c
+@@ -1857,6 +1857,23 @@ NTSTATUS Ps5UsbcCommitMode(_Inout_ BC250_DEVICE* Device,
+             (void)Bc250DpTrain(&tio, ctx->Dpcd, hbr2Floor, &tres);
+         }
+     }
++    /* Transient cold-boot EQ/CR retry: many active USB-C DP sinks fail EQ once right after HPD
++     * (e.g. DELL S3422DWG HBR2 4L st=7 ph=2) and lock cleanly on the immediate retry after 150 ms. */
++    if (tres.Status == BC250_DP_TRAIN_CR_FAILED || tres.Status == BC250_DP_TRAIN_EQ_FAILED) {
++        ULONG retryTarget = Timing->PixelClockKhz;
++        if (tres.FirstRate >= 0x14ul && maxRate >= 0x14ul) {
++            ULONG hbr2Floor = Ps5UsbcLinkBandwidthKhz(0x0Aul, maxLanes) + 1ul;
++            if (retryTarget < hbr2Floor && hbr2Floor <= Ps5UsbcLinkBandwidthKhz(maxRate, maxLanes))
++                retryTarget = hbr2Floor;
++        }
++        LARGE_INTEGER retryDelay;
++        retryDelay.QuadPart = -1500000LL; /* 150 ms */
++        UsbcRecordFmt(Device, "LT-RETRY st=%lu ph=%lu r=%lu l=%lu",
++                      (ULONG)tres.Status, (ULONG)tres.Phase, (ULONG)tres.Rate, (ULONG)tres.Lanes);
++        (void)KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
++        RtlZeroMemory(&tres, sizeof(tres));
++        (void)Bc250DpTrain(&tio, ctx->Dpcd, retryTarget, &tres);
++    }
+     (void)Bc250AuxClose(&aux);
+     if (tres.Status != BC250_DP_TRAIN_OK) {
+         GuardLog("usbc: DP LT fail st=%d ph=%u first=%u rate=%u lanes=%u eqP=%u cr=%u eq=%u vs=%u pe=%u amd=%u last=%02X%02X%02X%02X%02X%02X",
