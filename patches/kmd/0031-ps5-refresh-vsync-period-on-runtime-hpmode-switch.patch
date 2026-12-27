@@ -1,0 +1,72 @@
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index fe5dc16b..fae63203 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -861,6 +861,7 @@ BOOLEAN Ps5HpRealModesOn(void);
+ NTSTATUS Ps5HpRequestMode(ULONG ModeId);
+ void Ps5HpRequestReplug(void);
+ void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device);
++void WddmVSyncRefreshPeriod(_Inout_ BC250_DEVICE* Device);
+ #endif
+ ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default);     // REG_DWORD under Parameters, PASSIVE_LEVEL
+ ULONG GuardConsumeSetting(_In_z_ PCWSTR Name, ULONG Default);  // the same, and a value of 1 is written back as 0
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index c0b2a789..c13cddc8 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -525,6 +525,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
+         InterlockedExchange(&g_Ps5HpBlack, 1);
+         ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
++        WddmVSyncRefreshPeriod(Device);
+         DpAudioStart(Device);
+         {
+             ULONG audIn = 0; LONG audRes = 0;
+@@ -565,6 +566,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
+     InterlockedExchange(&g_Ps5HpBlack, 1);                       // the replay left the firmware surface: black until a flip
+     ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++    WddmVSyncRefreshPeriod(Device);
+     if (!back) {
+         DpAudioStart(Device);
+         {
+diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
+index 9be4c057..f90b69b7 100644
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -3888,6 +3888,35 @@ static void WddmVSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
+                  wddm->VSyncLockedTicks, wddm->VSyncFallbackTicks);
+ }
+ 
++#if defined(BC250_PS5)
++// GitHub #148: recompute and re-arm the software VSync timer when a PS5 HDMI runtime mode switch
++// changes Device->InheritedSignal.VSyncFreq (e.g. 60 Hz boot mode -> 120 Hz) while VSync is active.
++void WddmVSyncRefreshPeriod(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_WDDM* wddm;
++    LONGLONG nextPeriod = 0;
++    BOOLEAN changed = FALSE;
++    KIRQL irql;
++
++    if (Device == NULL || (wddm = (BC250_WDDM*)Device->Wddm) == NULL || Device->VidPnFlipEnabled) return;
++    KeAcquireSpinLock(&wddm->Lock, &irql);
++    nextPeriod = WddmVSyncPeriod100ns(Device);
++    if (nextPeriod != wddm->VSyncPeriod100ns) {
++        wddm->VSyncPeriod100ns = nextPeriod;
++        changed = TRUE;
++        if (wddm->VSyncArmed && !wddm->Stopping) {
++            WddmVSyncTimerCancel(wddm);
++            WddmVSyncTimerArm(wddm, Device);
++        }
++    }
++    KeReleaseSpinLock(&wddm->Lock, irql);
++    if (changed) {
++        GuardLog("wddm: software vsync period updated to %lu.%04lu ms",
++                 (ULONG)(nextPeriod / 10000), (ULONG)(nextPeriod % 10000));
++    }
++}
++#endif
++
+ #if defined(BC250_PS5)
+ static LONGLONG WddmSource1VSyncPeriod100ns(_In_ const BC250_DEVICE* Device)
+ {
