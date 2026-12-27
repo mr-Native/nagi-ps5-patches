@@ -1,4 +1,4 @@
-From c7511ff36d76adec3db4dae3b5556ec2bb9714b9 Mon Sep 17 00:00:00 2001
+From 9b1190b9a3e76c39740060d2a1866801a223fd72 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk(optional): add WDDM PSWloader FPS overlay compositor
@@ -353,7 +353,7 @@ index e6e0126e..0277ebd0 100644
      const DxvkPagedResource&                Resource,
            uint64_t                          SequenceNumber,
 diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
-index 2e2877e1..bb56a2d4 100644
+index 55ade2fe..2ea12e2a 100644
 --- a/src/d3d11/d3d11_context_imm.h
 +++ b/src/d3d11/d3d11_context_imm.h
 @@ -8,6 +8,10 @@
@@ -367,7 +367,7 @@ index 2e2877e1..bb56a2d4 100644
  namespace dxvk {
  
    class D3D11Buffer;
-@@ -214,6 +218,15 @@ namespace dxvk {
+@@ -221,6 +225,15 @@ namespace dxvk {
        const Rc<hud::Hud>&               Hud,
        const Rc<DxvkImageView>&          DstView);
  
@@ -383,7 +383,7 @@ index 2e2877e1..bb56a2d4 100644
      bool HasPendingCommands() {
        D3D10DeviceLock lock = LockContext();
        return GetPendingCsChunks() != 0u;
-@@ -345,6 +358,13 @@ namespace dxvk {
+@@ -352,6 +365,13 @@ namespace dxvk {
              D3D11Device*    pParent,
        const Rc<DxvkDevice>& Device);
  
@@ -894,3 +894,6 @@ index 00000000..e840b8ab
 +	0x0003003e,0x00000069,0x0000006a,0x000200f9,0x00000038,0x000200f8,0x00000038,0x0004003d,
 +	0x00000007,0x0000006d,0x00000009,0x0003003e,0x0000006c,0x0000006d,0x000100fd,0x00010038
 +};
+-- 
+2.47.3
+

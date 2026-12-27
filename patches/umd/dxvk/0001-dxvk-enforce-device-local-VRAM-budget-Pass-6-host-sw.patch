@@ -1,4 +1,4 @@
-From 5eaca12be4265ece982147544b7ac84931cff0b6 Mon Sep 17 00:00:00 2001
+From 235e925d3ed18206b63b3c410aaa1be2e210a412 Mon Sep 17 00:00:00 2001
 From: PSWloader Contributors <noreply@pswloader.local>
 Date: Sat, 19 Dec 2026 22:29:14 +0100
 Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
@@ -7,31 +7,31 @@ Subject: [PATCH] dxvk: enforce device-local VRAM budget, Pass 6 host-swap
 ---
  src/d3d11/d3d11_context.cpp     |  92 +++--
  src/d3d11/d3d11_context_def.h   |   2 +
- src/d3d11/d3d11_context_imm.cpp | 165 ++++++++-
- src/d3d11/d3d11_context_imm.h   |  16 +
+ src/d3d11/d3d11_context_imm.cpp | 165 +++++++-
+ src/d3d11/d3d11_context_imm.h   |  23 ++
  src/d3d11/d3d11_device.cpp      | 177 +++++++--
  src/d3d11/d3d11_device.h        |  17 +
- src/d3d11/d3d11_initializer.cpp |  10 +-
+ src/d3d11/d3d11_initializer.cpp |  11 +-
  src/d3d11/d3d11_initializer.h   |  12 +-
  src/ddi/ddi_device.cpp          |   4 +-
  src/ddi/ddi_memory_report.cpp   |  21 +-
  src/ddi/ddi_memory_report.h     |   5 +
  src/dxvk/dxvk_context.cpp       | 533 +++++++++++++++++++++++++-
  src/dxvk/dxvk_context.h         |  20 +
- src/dxvk/dxvk_cs.cpp            |  60 ++-
+ src/dxvk/dxvk_cs.cpp            |  69 +++-
  src/dxvk/dxvk_cs.h              |   4 +
- src/dxvk/dxvk_device.cpp        |  64 +++-
- src/dxvk/dxvk_device.h          |  42 +++
+ src/dxvk/dxvk_device.cpp        |  70 +++-
+ src/dxvk/dxvk_device.h          |  54 ++-
  src/dxvk/dxvk_device_info.cpp   |  15 +-
  src/dxvk/dxvk_image.cpp         |  84 ++++-
  src/dxvk/dxvk_image.h           |  27 ++
- src/dxvk/dxvk_memory.cpp        | 638 +++++++++++++++++++++++++++-----
+ src/dxvk/dxvk_memory.cpp        | 641 +++++++++++++++++++++++++++-----
  src/dxvk/dxvk_memory.h          |  92 +++++
- src/dxvk/dxvk_queue.cpp         |  59 ++-
- src/dxvk/dxvk_queue.h           |  29 ++
+ src/dxvk/dxvk_queue.cpp         | 291 ++++++++++++++-
+ src/dxvk/dxvk_queue.h           |  56 ++-
  src/dxvk/dxvk_sparse.cpp        |  24 ++
  src/dxvk/dxvk_sparse.h          |  30 ++
- 26 files changed, 2050 insertions(+), 192 deletions(-)
+ 26 files changed, 2330 insertions(+), 209 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
 index 4fea58b3..f6c3950b 100644
@@ -381,10 +381,24 @@ index 85e387d9..e6e0126e 100644
  
  
 diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
-index 94db979a..2e2877e1 100644
+index 94db979a..55ade2fe 100644
 --- a/src/d3d11/d3d11_context_imm.h
 +++ b/src/d3d11/d3d11_context_imm.h
-@@ -214,6 +214,22 @@ namespace dxvk {
+@@ -93,6 +93,13 @@ namespace dxvk {
+     void SynchronizeCsThread(
+             uint64_t                          SequenceNumber);
+ 
++    void SynchronizeCsWorkerForInit() {
++      if (m_device->useCsWorkerThread()) {
++        m_csThread.synchronize(DxvkCsThread::SynchronizeAll);
++        m_device->flushPendingWorkerSubmits();
++      }
++    }
++
+     void ExecuteFlush(
+             GpuFlushType                FlushType,
+             HANDLE                      hEvent,
+@@ -214,6 +221,22 @@ namespace dxvk {
        const Rc<hud::Hud>&               Hud,
        const Rc<DxvkImageView>&          DstView);
  
@@ -668,7 +682,7 @@ index 152539eb..968a4538 100644
        const Rc<DxvkDevice>&             Device,
        const D3D11Options&               Options);
 diff --git a/src/d3d11/d3d11_initializer.cpp b/src/d3d11/d3d11_initializer.cpp
-index 21046b6d..15323940 100644
+index 21046b6d..23a9e861 100644
 --- a/src/d3d11/d3d11_initializer.cpp
 +++ b/src/d3d11/d3d11_initializer.cpp
 @@ -134,11 +134,12 @@ namespace dxvk {
@@ -713,7 +727,15 @@ index 21046b6d..15323940 100644
    }
  
  
-@@ -426,6 +429,7 @@ namespace dxvk {
+@@ -387,6 +390,7 @@ namespace dxvk {
+         uint64_t targetValue = m_memoryRecorded + alignedSize - maxPending;
+ 
+         lock.unlock();
++        m_parent->GetContext()->SynchronizeCsWorkerForInit();
+         // Through the device: with inline execution no finish thread exists, so a
+         // plain wait on the signal never returns (a game creating many initialized
+         // textures at load hung here); waitForFence retires submissions itself.
+@@ -426,6 +430,7 @@ namespace dxvk {
    void D3D11Initializer::NotifyContextFlushLocked() {
      m_csCommands = 0u;
      m_memorySignaled = m_memoryRecorded;
@@ -1614,7 +1636,7 @@ index c0fb8226..0b53c189 100644
      
      Rc<DxvkDevice>          m_device;
 diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
-index 3e0c2270..2f0fcb5f 100644
+index 3e0c2270..45679260 100644
 --- a/src/dxvk/dxvk_cs.cpp
 +++ b/src/dxvk/dxvk_cs.cpp
 @@ -131,7 +131,7 @@ namespace dxvk {
@@ -1626,7 +1648,17 @@ index 3e0c2270..2f0fcb5f 100644
      if (!m_inline)
        m_thread = dxvk::thread([this] { threadFunc(); });
    }
-@@ -246,7 +246,8 @@ namespace dxvk {
+@@ -195,6 +195,9 @@ namespace dxvk {
+     } catch (const DxvkError& e) {
+       Logger::err("Exception executing CS chunk inline!");
+       Logger::err(e.message());
++      dxvkWriteFaultBreadcrumb("cs.executeInline", VK_ERROR_UNKNOWN,
++        seq, 0ull, 0ull, m_device->isInlineExecution(), m_device->useCsWorkerThread(),
++        e.message().c_str());
+ 
+       // Neither this chunk nor any chunk deferred behind it will execute,
+       // but their sequence numbers were handed out already. Advance the
+@@ -246,7 +249,8 @@ namespace dxvk {
  
      if (seq >= MaxQueuedCsChunks)
        synchronize(seq - MaxQueuedCsChunks);
@@ -1636,17 +1668,18 @@ index 3e0c2270..2f0fcb5f 100644
      return seq;
    }
  
-@@ -279,12 +280,25 @@ namespace dxvk {
+@@ -279,12 +283,26 @@ namespace dxvk {
      }
  
      if (synchronize) {
 -      std::unique_lock<dxvk::mutex> lock(m_counterMutex);
 +      if (m_device->useCsWorkerThread()) {
-+        while (getCounter(queue).load() < timeline) {
++        while (getCounter(queue).load() < timeline && !m_stopped.load()) {
 +          m_device->flushPendingWorkerSubmits();
 +          std::unique_lock<dxvk::mutex> lock(m_counterMutex);
 +          m_condOnSync.wait_for(lock, std::chrono::milliseconds(1), [this, queue, timeline] {
-+            return getCounter(queue).load() >= timeline;
++            return getCounter(queue).load() >= timeline
++                || m_stopped.load();
 +          });
 +        }
 +        m_device->flushPendingWorkerSubmits();
@@ -1667,17 +1700,18 @@ index 3e0c2270..2f0fcb5f 100644
      }
    }
  
-@@ -307,7 +321,16 @@ namespace dxvk {
+@@ -307,7 +325,17 @@ namespace dxvk {
  
        auto t0 = dxvk::high_resolution_clock::now();
  
 -      { std::unique_lock<dxvk::mutex> lock(m_counterMutex);
 +      if (m_device->useCsWorkerThread()) {
-+        while (m_seqOrdered.load() < seq) {
++        while (m_seqOrdered.load() < seq && !m_stopped.load()) {
 +          m_device->flushPendingWorkerSubmits();
 +          std::unique_lock<dxvk::mutex> lock(m_counterMutex);
 +          m_condOnSync.wait_for(lock, std::chrono::milliseconds(1), [this, seq] {
-+            return m_seqOrdered.load() >= seq;
++            return m_seqOrdered.load() >= seq
++                || m_stopped.load();
 +          });
 +        }
 +      } else {
@@ -1685,7 +1719,7 @@ index 3e0c2270..2f0fcb5f 100644
          m_condOnSync.wait(lock, [this, seq] {
            return m_seqOrdered.load() >= seq
                || m_stopped.load();
-@@ -320,12 +343,33 @@ namespace dxvk {
+@@ -320,12 +348,33 @@ namespace dxvk {
        m_device->addStatCtr(DxvkStatCounter::CsSyncCount, 1);
        m_device->addStatCtr(DxvkStatCounter::CsSyncTicks, ticks.count());
      }
@@ -1719,6 +1753,17 @@ index 3e0c2270..2f0fcb5f 100644
      // Local chunk queues, we use two queues and swap between
      // them in order to potentially reduce lock contention.
      std::vector<DxvkCsQueuedChunk> ordered;
+@@ -404,6 +453,10 @@ namespace dxvk {
+     } catch (const DxvkError& e) {
+       Logger::err("Exception on CS thread!");
+       Logger::err(e.message());
++      dxvkWriteFaultBreadcrumb("cs.threadFunc", VK_ERROR_UNKNOWN,
++        m_seqOrdered.load(), m_seqHighPrio.load(), 0ull,
++        m_device->isInlineExecution(), m_device->useCsWorkerThread(),
++        e.message().c_str());
+       m_device->setDeferredError(DxvkDeferredError::Failed);
+ 
+       // The thread executes no further chunk, so the sequence counters
 diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
 index 3dfed4b7..82bd79a7 100644
 --- a/src/dxvk/dxvk_cs.h
@@ -1735,7 +1780,7 @@ index 3dfed4b7..82bd79a7 100644
  
      Rc<DxvkDevice>              m_device;
 diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
-index 8937fcc4..6ebdb013 100644
+index 8937fcc4..e64168ea 100644
 --- a/src/dxvk/dxvk_device.cpp
 +++ b/src/dxvk/dxvk_device.cpp
 @@ -4,7 +4,29 @@
@@ -1799,7 +1844,7 @@ index 8937fcc4..6ebdb013 100644
      auto t0 = dxvk::high_resolution_clock::now();
  
      if (m_hostOptions.inlineExecution) {
-+      if (isCsWorkerThread())
++      if (isWorkerScopeThread())
 +        return;
 +
 +      flushPendingWorkerSubmits();
@@ -1807,16 +1852,19 @@ index 8937fcc4..6ebdb013 100644
        // Nothing else completes submissions, so retire them here
        // until the fence reaches the value or nothing is left.
        while (fence.value() < value && m_submissionQueue.finishInline(true))
-@@ -683,13 +715,41 @@ namespace dxvk {
+@@ -682,14 +714,43 @@ namespace dxvk {
+   }
  
  
-   void DxvkDevice::retireCompletedSubmissions() {
+-  void DxvkDevice::retireCompletedSubmissions() {
 -    if (m_hostOptions.inlineExecution) {
-+    if (isCsWorkerThread())
++  void DxvkDevice::retireCompletedSubmissions(bool flushWorker) {
++    if (isWorkerScopeThread())
 +      return;
 +
 +    if (m_hostOptions.inlineExecution && m_submissionQueueReady.load(std::memory_order_acquire)) {
-+      m_submissionQueue.flushWorkerSubmits();
++      if (flushWorker)
++        m_submissionQueue.flushWorkerSubmits();
        while (m_submissionQueue.finishInline(false))
          continue;
      }
@@ -1824,7 +1872,7 @@ index 8937fcc4..6ebdb013 100644
  
  
 +  bool DxvkDevice::drainQueuedInlineSubmissions(uint32_t keepInFlight) {
-+    if (isCsWorkerThread() || !m_hostOptions.inlineExecution || !m_submissionQueueReady.load(std::memory_order_acquire))
++    if (isWorkerScopeThread() || !m_hostOptions.inlineExecution || !m_submissionQueueReady.load(std::memory_order_acquire))
 +      return false;
 +
 +    m_submissionQueue.flushWorkerSubmits();
@@ -1850,11 +1898,21 @@ index 8937fcc4..6ebdb013 100644
    void DxvkDevice::waitForResource(const DxvkPagedResource& resource, DxvkAccess access) {
      if (resource.isInUse(access)) {
        auto t0 = dxvk::high_resolution_clock::now();
+@@ -709,6 +770,9 @@ namespace dxvk {
+   
+   
+   void DxvkDevice::waitForIdle() {
++    if (m_hostOptions.inlineExecution && isWorkerScopeThread())
++      return;
++
+     m_submissionQueue.waitForIdle();
+     m_submissionQueue.lockDeviceQueue();
+ 
 diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
-index 9dc149e2..c1124754 100644
+index 9dc149e2..8fcfc5b0 100644
 --- a/src/dxvk/dxvk_device.h
 +++ b/src/dxvk/dxvk_device.h
-@@ -120,6 +120,37 @@ namespace dxvk {
+@@ -120,6 +120,41 @@ namespace dxvk {
        return m_hostOptions.inlineExecution;
      }
  
@@ -1867,6 +1925,10 @@ index 9dc149e2..c1124754 100644
 +
 +    static bool isCsWorkerThread() {
 +      return s_isCsWorkerThread;
++    }
++
++    static bool isWorkerScopeThread() {
++      return s_workerScopeDepth != 0u || s_isCsWorkerThread;
 +    }
 +
 +    static void setCsWorkerThread(bool active) {
@@ -1892,28 +1954,43 @@ index 9dc149e2..c1124754 100644
      /**
       * \brief Checks whether the device runs hosted inside a WDDM DDI shell
       *
-@@ -858,6 +889,13 @@ namespace dxvk {
+@@ -137,6 +172,11 @@ namespace dxvk {
+      * \param [in] enter \c true when the worker starts
       */
-     void retireCompletedSubmissions();
- 
+     void setWorkerScope(bool enter) const {
++      if (enter)
++        s_workerScopeDepth += 1u;
++      else if (s_workerScopeDepth > 0u)
++        s_workerScopeDepth -= 1u;
++
+       if (m_hostOptions.workerScope)
+         m_hostOptions.workerScope(enter);
+     }
+@@ -856,7 +896,14 @@ namespace dxvk {
+      * as submission fences and resource use, is current.
+      * Does not wait. Does nothing with worker threads.
+      */
+-    void retireCompletedSubmissions();
++    void retireCompletedSubmissions(bool flushWorker = true);
++
 +    /**
 +     * \brief Drains completed inline submissions and waits until at most keepInFlight remain
 +     */
 +    bool drainQueuedInlineSubmissions(uint32_t keepInFlight);
 +
 +    uint32_t getPendingInlineSubmissions();
-+
+ 
      /**
       * \brief Waits until the device becomes idle
-      * 
-@@ -872,6 +910,10 @@ namespace dxvk {
+@@ -872,6 +919,11 @@ namespace dxvk {
      
      DxvkOptions                 m_options;
      DxvkDeviceHostOptions       m_hostOptions;
 +    bool                        m_useCsWorker = false;
 +    std::atomic<bool>           m_submissionQueueReady = { false };
 +
-+    inline static thread_local bool s_isCsWorkerThread = false;
++    inline static thread_local bool     s_isCsWorkerThread = false;
++    inline static thread_local uint32_t s_workerScopeDepth = 0u;
  
      Rc<DxvkInstance>            m_instance;
      Rc<DxvkAdapter>             m_adapter;
@@ -2137,7 +2214,7 @@ index f65bf058..ea9a35a4 100644
  
      VkImageLayout               m_globalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
-index 89086969..0679eb26 100644
+index 89086969..45ccad55 100644
 --- a/src/dxvk/dxvk_memory.cpp
 +++ b/src/dxvk/dxvk_memory.cpp
 @@ -1,7 +1,16 @@
@@ -2173,7 +2250,7 @@ index 89086969..0679eb26 100644
        throw DxvkOutOfMemoryError(str::format("Injected out of memory for buffer: ", createInfo.size, " bytes"));
  
 +    if (m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode))
-+      m_device->retireCompletedSubmissions();
++      m_device->retireCompletedSubmissions(false);
 +
      // bc250 (BD-309): DxvkAllocationMode::Dedicated skips the global buffers
      const bool dedicated = allocationInfo.mode.test(DxvkAllocationMode::Dedicated);
@@ -2291,7 +2368,7 @@ index 89086969..0679eb26 100644
      }
  
 +    if (m_device->isInlineExecution() && isFirstAllocationMode(allocationInfo.mode))
-+      m_device->retireCompletedSubmissions();
++      m_device->retireCompletedSubmissions(false);
 +
      VkImage image = VK_NULL_HANDLE;
      VkResult vr = vk->vkCreateImage(vk->device(), &createInfo, nullptr, &image);
@@ -2602,11 +2679,14 @@ index 89086969..0679eb26 100644
      auto& pool = type.devicePool;
  
      // Doing this on integrated graphics would be harmful, so don't
-@@ -3101,6 +3228,21 @@ namespace dxvk {
+@@ -3101,6 +3228,24 @@ namespace dxvk {
    }
  
  
 +  bool DxvkMemoryAllocator::tryWaitForIdleOnOom() {
++    if (DxvkDevice::isWorkerScopeThread())
++      return false;
++
 +    auto now = high_resolution_clock::now();
 +    {
 +      std::lock_guard lock(m_mutex);
@@ -2624,7 +2704,7 @@ index 89086969..0679eb26 100644
    void DxvkMemoryAllocator::trimUnusedMemory() {
      std::unique_lock lock(m_mutex);
  
-@@ -3118,7 +3260,9 @@ namespace dxvk {
+@@ -3118,7 +3263,9 @@ namespace dxvk {
  
  
    void DxvkMemoryAllocator::performTimedTasks() {
@@ -2635,7 +2715,7 @@ index 89086969..0679eb26 100644
  
      // This function shouldn't be called concurrently, so checking and
      // updating the deadline is fine without taking the global lock
-@@ -3129,10 +3273,10 @@ namespace dxvk {
+@@ -3129,10 +3276,10 @@ namespace dxvk {
        return;
  
      if (m_taskDeadline == high_resolution_clock::time_point()
@@ -2649,7 +2729,7 @@ index 89086969..0679eb26 100644
  
      std::unique_lock lock(m_mutex);
      performTimedTasksLocked(currentTime);
-@@ -3204,4 +3348,322 @@ namespace dxvk {
+@@ -3204,4 +3351,322 @@ namespace dxvk {
      return false;
    }
  
@@ -3122,21 +3202,156 @@ index a8bf74d3..2cb462d3 100644
              uint32_t              heapIndex);
  
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index ffaa5978..2bd2d086 100644
+index ffaa5978..1dc1840c 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
-@@ -50,6 +50,7 @@ namespace dxvk {
+@@ -1,13 +1,127 @@
++#include <cstdio>
++#include <cstring>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
+ 
+ namespace dxvk {
+-  
++
++  bool dxvkCanRunInlineQueueOp() {
++    return !DxvkDevice::isWorkerScopeThread();
++  }
++
++  void dxvkWriteFaultBreadcrumb(
++    const char*     site,
++          VkResult  status,
++          uint64_t  gfxTimeline,
++          uint64_t  xferTimeline,
++          uint64_t  timeoutNs,
++          bool      isInline,
++          bool      useCsWorker,
++    const char*     detail) {
++    static std::atomic<uint32_t> s_count = { 0u };
++    if (s_count.fetch_add(1u, std::memory_order_relaxed) >= 16u)
++      return;
++
++#ifdef _WIN32
++    SYSTEMTIME st = { };
++    GetSystemTime(&st);
++
++    char exePath[MAX_PATH] = { };
++    DWORD exeLen = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
++    const char* exeName = "unknown";
++    if (exeLen > 0u && exeLen < MAX_PATH) {
++      const char* slash = std::strrchr(exePath, '\\');
++      exeName = slash ? (slash + 1) : exePath;
++    }
++
++    char cleanDetail[192] = { };
++    if (detail) {
++      size_t di = 0u;
++      for (; detail[di] && di + 1u < sizeof(cleanDetail); di++) {
++        unsigned char ch = static_cast<unsigned char>(detail[di]);
++        cleanDetail[di] = (ch == '\r' || ch == '\n' || ch < 0x20u) ? ' ' : static_cast<char>(ch);
++      }
++      cleanDetail[di] = '\0';
++    }
++
++    uint64_t timeoutMs = (timeoutNs == ~0ull) ? 0ull : (timeoutNs / 1'000'000ull);
++    char line[512] = { };
++    int len = std::snprintf(line, sizeof(line),
++      "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ exe=%s pid=%lu tid=%lu site=%s status=%d gfx=%llu xfer=%llu timeout_ms=%llu inline=%u cs_worker=%u detail=%s\r\n",
++      unsigned(st.wYear), unsigned(st.wMonth), unsigned(st.wDay),
++      unsigned(st.wHour), unsigned(st.wMinute), unsigned(st.wSecond), unsigned(st.wMilliseconds),
++      exeName,
++      static_cast<unsigned long>(GetCurrentProcessId()),
++      static_cast<unsigned long>(GetCurrentThreadId()),
++      site ? site : "-",
++      int(status),
++      static_cast<unsigned long long>(gfxTimeline),
++      static_cast<unsigned long long>(xferTimeline),
++      static_cast<unsigned long long>(timeoutMs),
++      isInline ? 1u : 0u,
++      useCsWorker ? 1u : 0u,
++      cleanDetail[0] ? cleanDetail : "-");
++    if (len <= 0)
++      return;
++    if (size_t(len) >= sizeof(line))
++      len = int(sizeof(line) - 1u);
++
++    OutputDebugStringA(line);
++
++    char logPath[MAX_PATH] = { };
++    char baseDir[MAX_PATH] = { };
++    DWORD envLen = GetEnvironmentVariableA("LOCALAPPDATA", baseDir, MAX_PATH);
++    if (envLen > 0u && envLen < MAX_PATH - 40u) {
++      char pswDir[MAX_PATH] = { };
++      std::snprintf(pswDir, sizeof(pswDir), "%s\\PSWloader", baseDir);
++      CreateDirectoryA(pswDir, nullptr);
++      std::snprintf(logPath, sizeof(logPath), "%s\\dxvk-device-lost.log", pswDir);
++    } else {
++      DWORD tmpLen = GetTempPathA(MAX_PATH, baseDir);
++      if (tmpLen > 0u && tmpLen < MAX_PATH - 32u)
++        std::snprintf(logPath, sizeof(logPath), "%spsw_dxvk_device_lost.log", baseDir);
++    }
++
++    if (logPath[0]) {
++      HANDLE hFile = CreateFileA(logPath, FILE_APPEND_DATA,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++      if (hFile != INVALID_HANDLE_VALUE) {
++        LARGE_INTEGER fsize = { };
++        if (GetFileSizeEx(hFile, &fsize) && fsize.QuadPart < 65536LL) {
++          DWORD written = 0u;
++          WriteFile(hFile, line, static_cast<DWORD>(len), &written, nullptr);
++        }
++        CloseHandle(hFile);
++      }
++    }
++#else
++    (void)site;
++    (void)status;
++    (void)gfxTimeline;
++    (void)xferTimeline;
++    (void)timeoutNs;
++    (void)isInline;
++    (void)useCsWorker;
++    (void)detail;
++#endif
++  }
++
+   DxvkSubmissionQueue::DxvkSubmissionQueue(DxvkDevice* device, const DxvkQueueCallback& callback)
+   : m_device        (device),
+     m_checkpoints   (device->getCheckpointBuffer()),
+     m_callback      (callback),
+     m_inline        (device->isInlineExecution()) {
++    // Hosted WDDM2 inline execution enforces TdrDelay=10s in Windows; raise
++    // DXVK's internal 5s wait timeout so shader-compile bursts do not report
++    // fake DEVICE_LOST ahead of OS TDR.
++    if (m_inline)
++      m_submissionTimeout = 15'000'000'000ull;
+     auto vk = m_device->vkd();
+ 
+     VkSemaphoreTypeCreateInfo semaphoreType = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+@@ -50,7 +164,11 @@ namespace dxvk {
        m_finishThread.join();
  
      if (m_inline) {
-+      flushWorkerSubmits();
-       while (finishInline(true))
+-      while (finishInline(true))
++      std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++      bool needDeviceWaitIdle = false;
++      bool didSubmit = false;
++      flushWorkerSubmitsLocked(needDeviceWaitIdle, didSubmit);
++      while (finishInlineLocked(true))
          continue;
      }
-@@ -67,6 +68,14 @@ namespace dxvk {
+ 
+@@ -67,7 +185,25 @@ namespace dxvk {
        entry.timeline = submissionId;
        entry.submit = std::move(submitInfo);
  
+-      submitInline(std::move(entry));
 +      if (DxvkDevice::isCsWorkerThread()) {
 +        std::lock_guard<dxvk::mutex> lock(m_workerMutex);
 +        m_workerSubmits.push(std::move(entry));
@@ -3144,19 +3359,28 @@ index ffaa5978..2bd2d086 100644
 +        return;
 +      }
 +
-+      flushWorkerSubmits();
-       submitInline(std::move(entry));
++      if (DxvkDevice::isWorkerScopeThread())
++        return;
++
++      bool needDeviceWaitIdle = false;
++      bool didSubmit = false;
++      { std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++        flushWorkerSubmitsLocked(needDeviceWaitIdle, didSubmit);
++        submitInlineLocked(std::move(entry), needDeviceWaitIdle);
++      }
++      if (needDeviceWaitIdle)
++        m_device->waitForIdle();
++      m_device->m_objects.memoryManager().performTimedTasks();
        return;
      }
-@@ -85,12 +94,37 @@ namespace dxvk {
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+@@ -85,13 +221,64 @@ namespace dxvk {
    }
  
  
-+  void DxvkSubmissionQueue::flushWorkerSubmits() {
-+    if (!m_inline || DxvkDevice::isCsWorkerThread()
-+     || m_workerSubmitCount.load(std::memory_order_acquire) == 0u)
-+      return;
-+
++  void DxvkSubmissionQueue::flushWorkerSubmitsLocked(
++          bool&               needDeviceWaitIdle,
++          bool&               didSubmit) {
 +    while (true) {
 +      std::queue<DxvkSubmitEntry> local;
 +      { std::lock_guard<dxvk::mutex> lock(m_workerMutex);
@@ -3169,10 +3393,28 @@ index ffaa5978..2bd2d086 100644
 +      }
 +
 +      while (!local.empty()) {
-+        submitInline(std::move(local.front()));
++        didSubmit = true;
++        submitInlineLocked(std::move(local.front()), needDeviceWaitIdle);
 +        local.pop();
 +      }
 +    }
++  }
++
++
++  void DxvkSubmissionQueue::flushWorkerSubmits() {
++    if (!m_inline || DxvkDevice::isWorkerScopeThread()
++     || m_workerSubmitCount.load(std::memory_order_acquire) == 0u)
++      return;
++
++    bool needDeviceWaitIdle = false;
++    bool didSubmit = false;
++    { std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++      flushWorkerSubmitsLocked(needDeviceWaitIdle, didSubmit);
++    }
++    if (needDeviceWaitIdle)
++      m_device->waitForIdle();
++    if (didSubmit)
++      m_device->m_objects.memoryManager().performTimedTasks();
 +  }
 +
 +
@@ -3182,11 +3424,23 @@ index ffaa5978..2bd2d086 100644
      entry.present = std::move(presentInfo);
  
      if (m_inline) {
-+      flushWorkerSubmits();
-       submitInline(std::move(entry));
+-      submitInline(std::move(entry));
++      if (DxvkDevice::isWorkerScopeThread())
++        return;
++
++      bool needDeviceWaitIdle = false;
++      bool didSubmit = false;
++      { std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++        flushWorkerSubmitsLocked(needDeviceWaitIdle, didSubmit);
++        submitInlineLocked(std::move(entry), needDeviceWaitIdle);
++      }
++      if (needDeviceWaitIdle)
++        m_device->waitForIdle();
++      m_device->m_objects.memoryManager().performTimedTasks();
        return;
      }
-@@ -103,17 +137,26 @@ namespace dxvk {
+ 
+@@ -103,17 +290,34 @@ namespace dxvk {
  
  
    void DxvkSubmissionQueue::synchronizeSubmission(uint64_t submissionId) {
@@ -3195,10 +3449,18 @@ index ffaa5978..2bd2d086 100644
 +    // Inline mode submits directly on the DDI thread; flush queued CS-worker
 +    // submissions and retire any completed GPU work when throttling is requested.
 +    if (m_inline) {
-+      if (!DxvkDevice::isCsWorkerThread()) {
-+        flushWorkerSubmits();
-+        while (finishInline(false))
-+          continue;
++      if (!DxvkDevice::isWorkerScopeThread()) {
++        bool needDeviceWaitIdle = false;
++        bool didSubmit = false;
++        { std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++          flushWorkerSubmitsLocked(needDeviceWaitIdle, didSubmit);
++          while (finishInlineLocked(false))
++            continue;
++        }
++        if (needDeviceWaitIdle)
++          m_device->waitForIdle();
++        if (didSubmit)
++          m_device->m_objects.memoryManager().performTimedTasks();
 +      }
        return;
 +    }
@@ -3216,15 +3478,105 @@ index ffaa5978..2bd2d086 100644
  
      std::unique_lock<dxvk::mutex> lock(m_mutex);
  
-@@ -125,6 +168,7 @@ namespace dxvk {
+@@ -125,8 +329,18 @@ namespace dxvk {
  
    void DxvkSubmissionQueue::waitForIdle() {
      if (m_inline) {
-+      flushWorkerSubmits();
-       while (finishInline(true))
-         continue;
+-      while (finishInline(true))
+-        continue;
++      if (DxvkDevice::isWorkerScopeThread())
++        return;
++
++      bool needDeviceWaitIdle = false;
++      bool didSubmit = false;
++      { std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++        flushWorkerSubmitsLocked(needDeviceWaitIdle, didSubmit);
++        while (finishInlineLocked(true))
++          continue;
++      }
++      if (didSubmit)
++        m_device->m_objects.memoryManager().performTimedTasks();
        return;
-@@ -282,6 +326,15 @@ namespace dxvk {
+     }
+ 
+@@ -207,7 +421,15 @@ namespace dxvk {
+       (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);
+ 
+     if (!doForward) {
++      uint64_t timeoutNs = 0ull;
++      { std::lock_guard<dxvk::mutex> lock(m_mutex);
++        timeoutNs = m_submissionTimeout;
++      }
+       Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
++      dxvkWriteFaultBreadcrumb("forwardEntry.submit", status,
++        entry.timelines.graphics, entry.timelines.transfer,
++        timeoutNs, m_inline, m_device->useCsWorkerThread(),
++        entry.present.presenter ? "presentImage failed" : "cmdList submit failed");
+       m_lastError = status;
+     }
+ 
+@@ -215,8 +437,9 @@ namespace dxvk {
+   }
+ 
+ 
+-  void DxvkSubmissionQueue::submitInline(
+-          DxvkSubmitEntry&&   entry) {
++  void DxvkSubmissionQueue::submitInlineLocked(
++          DxvkSubmitEntry&&   entry,
++          bool&               needDeviceWaitIdle) {
+     // Keep the same bound on command lists in flight as the threaded
+     // path, retiring the oldest ones on this thread if necessary.
+     while (true) {
+@@ -226,7 +449,7 @@ namespace dxvk {
+         pending = m_finishQueue.size();
+       }
+ 
+-      if (pending <= MaxNumQueuedCommandBuffers || !finishInline(true))
++      if (pending <= MaxNumQueuedCommandBuffers || !finishInlineLocked(true))
+         break;
+     }
+ 
+@@ -236,18 +459,35 @@ namespace dxvk {
+       std::lock_guard<dxvk::mutex> lock(m_mutex);
+       m_finishQueue.push(std::move(entry));
+     } else if (status != VK_ERROR_DEVICE_LOST) {
+-      m_device->waitForIdle();
++      // Never call m_device->waitForIdle() while holding m_inlineMutex.
++      while (finishInlineLocked(true))
++        continue;
++      needDeviceWaitIdle = true;
+     }
+ 
+-    m_device->m_objects.memoryManager().performTimedTasks();
+-
+     // Retire whatever the GPU has already completed
+-    while (finishInline(false))
++    while (finishInlineLocked(false))
+       continue;
+   }
+ 
+ 
+   bool DxvkSubmissionQueue::finishInline(bool wait) {
++    if (!m_inline || DxvkDevice::isWorkerScopeThread())
++      return false;
++
++    if (!wait) {
++      std::unique_lock<dxvk::mutex> inlineLock(m_inlineMutex, std::try_to_lock);
++      if (!inlineLock.owns_lock())
++        return false;
++      return finishInlineLocked(false);
++    }
++
++    std::lock_guard<dxvk::mutex> inlineLock(m_inlineMutex);
++    return finishInlineLocked(true);
++  }
++
++
++  bool DxvkSubmissionQueue::finishInlineLocked(bool wait) {
+     DxvkSubmitEntry entry;
+     uint64_t submissionTimeout = ~0ull;
+ 
+@@ -282,6 +522,15 @@ namespace dxvk {
    }
  
  
@@ -3240,19 +3592,64 @@ index ffaa5978..2bd2d086 100644
    void DxvkSubmissionQueue::submitCmdLists() {
      env::setThreadName("dxvk-submit");
  
+@@ -374,6 +623,10 @@ namespace dxvk {
+ 
+         if (status == VK_TIMEOUT) {
+           Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
++          dxvkWriteFaultBreadcrumb("finishEntry.timeout", status,
++            entry.timelines.graphics, entry.timelines.transfer,
++            submissionTimeout, m_inline, m_device->useCsWorkerThread(),
++            "vkWaitSemaphores timed out");
+           status = VK_ERROR_DEVICE_LOST;
+         }
+       }
+@@ -382,6 +635,12 @@ namespace dxvk {
+         m_checkpoints->printHangInfo();
+ 
+       if (status != VK_SUCCESS) {
++        if (m_lastError.load() != status) {
++          dxvkWriteFaultBreadcrumb("finishEntry.error", status,
++            entry.timelines.graphics, entry.timelines.transfer,
++            submissionTimeout, m_inline, m_device->useCsWorkerThread(),
++            "submission wait failed");
++        }
+         m_lastError = status;
+ 
+         // Inline mode retires on this thread; waiting for idle
 diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
-index e7a418a4..f92ef61f 100644
+index e7a418a4..b5aace51 100644
 --- a/src/dxvk/dxvk_queue.h
 +++ b/src/dxvk/dxvk_queue.h
-@@ -138,6 +138,7 @@ namespace dxvk {
+@@ -16,6 +16,18 @@ namespace dxvk {
+   class DxvkDevice;
+   class DxvkCheckpointBuffer;
+ 
++  bool dxvkCanRunInlineQueueOp();
++
++  void dxvkWriteFaultBreadcrumb(
++    const char*     site,
++          VkResult  status,
++          uint64_t  gfxTimeline,
++          uint64_t  xferTimeline,
++          uint64_t  timeoutNs,
++          bool      isInline,
++          bool      useCsWorker,
++    const char*     detail);
++
+   /**
+    * \brief Queue submission info
+    * 
+@@ -138,6 +150,9 @@ namespace dxvk {
      template<typename Pred>
      void synchronizeUntil(const Pred& pred) {
        if (m_inline) {
++        if (!dxvkCanRunInlineQueueOp())
++          return;
 +        flushWorkerSubmits();
          while (!pred() && finishInline(true))
            continue;
          return;
-@@ -159,6 +160,11 @@ namespace dxvk {
+@@ -159,6 +174,11 @@ namespace dxvk {
       */
      bool finishInline(bool wait);
  
@@ -3264,7 +3661,7 @@ index e7a418a4..f92ef61f 100644
      /**
       * \brief Waits for all submissions to complete
       */
-@@ -189,6 +195,25 @@ namespace dxvk {
+@@ -189,6 +209,25 @@ namespace dxvk {
       *    Pass -1 to disable timeout-based hang detection.
       */
      void setSubmissionTimeout(uint64_t timeout);
@@ -3290,7 +3687,15 @@ index e7a418a4..f92ef61f 100644
      
    private:
  
-@@ -215,6 +240,10 @@ namespace dxvk {
+@@ -207,6 +246,7 @@ namespace dxvk {
+ 
+     dxvk::mutex                 m_mutex;
+     dxvk::mutex                 m_mutexQueue;
++    dxvk::mutex                 m_inlineMutex;
+     
+     dxvk::condition_variable    m_appendCond;
+     dxvk::condition_variable    m_submitCond;
+@@ -215,6 +255,10 @@ namespace dxvk {
      std::queue<DxvkSubmitEntry> m_submitQueue;
      std::queue<DxvkSubmitEntry> m_finishQueue;
  
@@ -3301,6 +3706,25 @@ index e7a418a4..f92ef61f 100644
      dxvk::thread                m_submitThread;
      dxvk::thread                m_finishThread;
  
+@@ -237,8 +281,16 @@ namespace dxvk {
+             DxvkSubmitEntry&    entry,
+             uint64_t            submissionTimeout);
+ 
+-    void submitInline(
+-            DxvkSubmitEntry&&   entry);
++    void submitInlineLocked(
++            DxvkSubmitEntry&&   entry,
++            bool&               needDeviceWaitIdle);
++
++    void flushWorkerSubmitsLocked(
++            bool&               needDeviceWaitIdle,
++            bool&               didSubmit);
++
++    bool finishInlineLocked(
++            bool                wait);
+     
+   };
+   
 diff --git a/src/dxvk/dxvk_sparse.cpp b/src/dxvk/dxvk_sparse.cpp
 index 7afe07ca..a9317ef3 100644
 --- a/src/dxvk/dxvk_sparse.cpp
@@ -3403,3 +3827,6 @@ index 32dbbfc3..e7fbf783 100644
  
    };
  
+-- 
+2.47.3
+
