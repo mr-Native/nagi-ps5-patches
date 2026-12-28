@@ -1,0 +1,264 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Mon, 28 Dec 2026 16:50:00 +0100
+Subject: [PATCH 34/34] ps5: preserve HDMI audio endpoint across runtime mode switches (#148)
+
+- Add DpAudioPauseStream/DpAudioResumeStream: pause DP audio stream/AFMT/packets while keeping
+  AZ_HOT_PLUG_CONTROL.AUDIO_ENABLED=1 and ELD alive across mode switches in ps5_hpmode.c
+- Recover STOPPED HDMI audio on DpAudioPathPower(On) when HDMI sink is still connected
+- Keep full DpAudioStop on physical unplug (wddm.c) and StopDevice/D3 (pnp.c)
+
+---
+--- a/driver/kmd/dpaudio.h
++++ b/driver/kmd/dpaudio.h
+@@ -58,6 +58,8 @@
+ void DpAudioStart(struct _BC250_DEVICE* Device);                        // StartDevice, after the inherited timing
+ void DpAudioResume(struct _BC250_DEVICE* Device);                       // back in D0
+ void DpAudioStop(struct _BC250_DEVICE* Device);                         // StopDevice before WddmStop/DcnStop; D3
++void DpAudioPauseStream(struct _BC250_DEVICE* Device);                  // Mode switch: stop stream, keep ep0 AUDIO_ENABLED
++void DpAudioResumeStream(struct _BC250_DEVICE* Device);                 // Mode switch: restart stream on live ep0
+ // Checks outstanding register cleanup under the audio leaf lock. The outer
+ // connector operation owner must exclude a new start while acting on the result.
+ BOOLEAN DpAudioQuiesced(struct _BC250_DEVICE* Device);
+--- a/driver/kmd/dpaudio.c
++++ b/driver/kmd/dpaudio.c
+@@ -569,6 +569,155 @@
+         GuardLog("dpaudio: stop: nothing to clear (state %lu, this start left nothing on)", state);
+ }
+ 
++// GitHub #148: pause only the DP audio stream/AFMT/packets across runtime HDMI mode switches
++// while keeping AZ_HOT_PLUG_CONTROL.AUDIO_ENABLED = 1 and the ELD alive so Windows hdaudio.sys
++// does not tear down the HDMI audio endpoint during exclusive fullscreen transitions.
++void DpAudioPauseStream(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_DPAUDIO* audio = &Device->DpAudio;
++    BC250_DPAUDIO_STOP stop;
++    DPAUDIO_AZ_CTX azCtx;
++    BC250_AZ_IO io;
++    BOOLEAN canPause = FALSE, ran = FALSE;
++    ULONG stream = 0, endpoint = 0;
++    long status = 0;
++    KIRQL irql;
++
++    KeAcquireSpinLock(&audio->Lock, &irql);
++    canPause = (BOOLEAN)(audio->State == BC250_DPAUDIO_STATE_ENABLED &&
++                         audio->Written && !audio->TmdsMode &&
++                         Device->Mmio != NULL);
++    if (canPause) {
++        stream = audio->Stream;
++        endpoint = audio->Endpoint;
++        if (audio->StreamWritten) {
++            RtlZeroMemory(&stop, sizeof(stop));
++            IoOpen(Device, &azCtx, &io, FALSE);
++            status = Bc250DpAudioStopSequence(&io, stream, endpoint, 1, 0, &stop);
++            IoClose(audio, &io);
++            audio->StreamOff++;
++            audio->StreamState = stop.StreamStatus >= 0 ? BC250_DPAUDIO_STREAM_OFF : BC250_DPAUDIO_STREAM_UNDONE;
++            RecordStream(audio, &stop.Stream, &stop.Stream);
++            audio->LastStatus = status;
++            if (status < 0) audio->Failures++;
++            else audio->StreamWritten = FALSE;
++            ran = TRUE;
++        }
++    }
++    KeReleaseSpinLock(&audio->Lock, irql);
++    if (!canPause) {
++        DpAudioStop(Device);
++        return;
++    }
++    if (KeGetCurrentIrql() == PASSIVE_LEVEL && Device->DisplayBridgeOps != NULL &&
++        Device->DisplayBridgeContext != NULL &&
++        Device->DisplayBridgeOps->ConfigureAudio != NULL) {
++        BC250_BRIDGE_AUDIO_CONFIG muteCfg;
++        RtlZeroMemory(&muteCfg, sizeof(muteCfg));
++        muteCfg.Muted = TRUE;
++        (void)Device->DisplayBridgeOps->ConfigureAudio(Device, Device->DisplayBridgeContext, &muteCfg);
++    }
++    if (ran) LogStopSequence("mode pause", stream, endpoint, &stop, TRUE, FALSE);
++}
++
++void DpAudioResumeStream(_Inout_ BC250_DEVICE* Device)
++{
++    BC250_DPAUDIO* audio = &Device->DpAudio;
++    BC250_DPAUDIO_OBSERVATION* obs = NULL;
++    BC250_DPAUDIO_PLAN plan;
++    BC250_DPAUDIO_STREAM_RESULT streamRes;
++    BC250_DPAUDIO_RESULT enRes;
++    DPAUDIO_AZ_CTX azCtx;
++    BC250_AZ_IO io;
++    BOOLEAN tryResume = FALSE, ok = FALSE, unmuteBridge = FALSE;
++    ULONG stream = 0, endpoint = 0, audN = BC250_DPAUDIO_AUD_N_DEFAULT, hpc = 0;
++    long status = 0;
++    KIRQL irql;
++
++    KeAcquireSpinLock(&audio->Lock, &irql);
++    if (audio->Written && !audio->StreamWritten && !audio->TmdsMode && Device->Mmio != NULL) {
++        tryResume = TRUE;
++        stream = audio->Stream;
++        endpoint = audio->Endpoint;
++        audN = audio->AudN;
++    }
++    KeReleaseSpinLock(&audio->Lock, irql);
++    if (!tryResume) {
++        DpAudioStart(Device);
++        return;
++    }
++#if defined(BC250_PS5)
++    if (g_Ps5HdmiBridge == 2) audN = BC250_DPAUDIO_AUD_N_FLAVA3;
++#endif
++    if (Device->DisplayBridgeOps != NULL && Device->DisplayBridgeContext != NULL &&
++        Device->DisplayBridgeOps->DpAudioN != NULL) {
++        audN = Device->DisplayBridgeOps->DpAudioN(Device, Device->DisplayBridgeContext);
++    }
++    obs = (BC250_DPAUDIO_OBSERVATION*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*obs), BC250_TAG);
++    if (obs == NULL) {
++        DpAudioStop(Device);
++        DpAudioStart(Device);
++        return;
++    }
++    RtlZeroMemory(&plan, sizeof(plan));
++    RtlZeroMemory(&streamRes, sizeof(streamRes));
++    RtlZeroMemory(&enRes, sizeof(enRes));
++
++    IoOpen(Device, &azCtx, &io, TRUE);
++    KeAcquireSpinLock(&audio->Lock, &irql);
++    if (audio->Written && !audio->StreamWritten && !audio->TmdsMode && Device->Mmio != NULL) {
++        Bc250DpAudioObserve(&io, obs);
++        (void)Bc250DpAudioDecide(obs, &plan);
++        if (plan.Reason == BC250_DPAUDIO_REASON_OK &&
++            plan.Stream == stream && plan.Endpoint == endpoint) {
++            status = Bc250DpAudioStreamEnableEx(&io, stream, endpoint, plan.DtoModule, audN, &streamRes);
++            if (status >= 0) {
++                (void)Bc250AzIndirectRead(&io, endpoint, BC250_AZ_IX_HOT_PLUG_CONTROL, &hpc);
++                if ((hpc & AZF0ENDPOINT0_AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__AUDIO_ENABLED_MASK) == 0ul) {
++                    (void)Bc250DpAudioSetEnabled(&io, endpoint, 1, &enRes);
++                    hpc = enRes.HotPlugAfter;
++                }
++                audio->StreamWritten = TRUE;
++                audio->StreamState = BC250_DPAUDIO_STREAM_ON;
++                audio->State = BC250_DPAUDIO_STATE_ENABLED;
++                audio->Reason = BC250_DPAUDIO_REASON_OK;
++                audio->LastStatus = status;
++                audio->StreamOn++;
++                audio->DtoModule = streamRes.DtoModule;
++                audio->DtoPhase = streamRes.DtoPhase;
++                RecordStream(audio, &streamRes, &streamRes);
++                ok = TRUE;
++                unmuteBridge = TRUE;
++            }
++        }
++    }
++    IoClose(audio, &io);
++    KeReleaseSpinLock(&audio->Lock, irql);
++    ExFreePoolWithTag(obs, BC250_TAG);
++
++    if (ok) {
++        if (unmuteBridge && KeGetCurrentIrql() == PASSIVE_LEVEL && Device->DisplayBridgeOps != NULL &&
++            Device->DisplayBridgeContext != NULL &&
++            Device->DisplayBridgeOps->ConfigureAudio != NULL) {
++            BC250_BRIDGE_AUDIO_CONFIG bcfg;
++            ULONG pclkKhz = Device->InheritedSignal.PixelRate > 0
++                ? (ULONG)((Device->InheritedSignal.PixelRate + 500ULL) / 1000ULL) : 148500ul;
++            RtlZeroMemory(&bcfg, sizeof(bcfg));
++            bcfg.Channels = 2ul;
++            bcfg.SampleRateHz = 48000ul;
++            bcfg.BitsPerSample = 16ul;
++            bcfg.PixelClockKhz = pclkKhz;
++            bcfg.Muted = FALSE;
++            (void)Device->DisplayBridgeOps->ConfigureAudio(Device, Device->DisplayBridgeContext, &bcfg);
++        }
++        GuardLog("dpaudio: mode resume on DP%lu ep%lu (hpc 0x%08lX)", stream, endpoint, hpc);
++        return;
++    }
++    GuardLog("dpaudio: mode resume fallback (plan %lu st 0x%08lX) -> full restart", plan.Reason, (ULONG)status);
++    DpAudioStop(Device);
++    DpAudioStart(Device);
++}
++
+ void DpAudioPathPower(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
+ {
+     BC250_DPAUDIO* audio = &Device->DpAudio;
+@@ -584,7 +733,9 @@
+     stream = audio->Stream;
+     endpoint = audio->Endpoint;
+     retry = On && audio->State == BC250_DPAUDIO_STATE_REFUSED && audio->Reason == BC250_DPAUDIO_REASON_NO_STREAM;
+-    again = On && audio->State == BC250_DPAUDIO_STATE_PATH_OFF;
++    again = On && (audio->State == BC250_DPAUDIO_STATE_PATH_OFF ||
++                   (audio->State == BC250_DPAUDIO_STATE_STOPPED &&
++                    InterlockedCompareExchange(&Device->Connector.Ps5Absent, 0, 0) == 0));
+     if (again) audio->PathOn++;
+     // Only what this start turned on follows the monitor's power; a refused or stopped start stays as it is.
+     if (!On && audio->State == BC250_DPAUDIO_STATE_ENABLED) {
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -524,7 +524,7 @@
+     InterlockedIncrement(&g_Ps5HpModeEpoch);
+     Ps5UsbcCancelPipe0Resync(Device);
+     HangDetectorPause();                                         // #132: FRL bridge training can take 4-5 s while primary is exclusive
+-    DpAudioStop(Device);                                         // re-established after HpProgram restarts DP + bridge
++    DpAudioPauseStream(Device);                                  // #148: keep ep0 AUDIO_ENABLED alive across mode switch
+     GuardLog("ps5 hpmode: %s -> %s", current.Name, target.Name);
+     GuardPs5Note(L"HotplugModeFrom", cur);
+     InterlockedExchange(&g_HpLastFrom, (LONG)cur);
+@@ -538,7 +538,7 @@
+         InterlockedIncrement(&g_Ps5HpModeEpoch);
+         Ps5UsbcCancelPipe0Resync(Device);
+         WddmVSyncRefreshPeriod(Device);
+-        DpAudioStart(Device);
++        DpAudioResumeStream(Device);
+         {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
+@@ -566,7 +566,7 @@
+     if (!stopped) {
+         GuardLog("ps5 hpmode: %s refused at step %lu (%ld) before pipe stop - keeping %s", target.Name, step, detail, current.Name);
+         ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+-        DpAudioStart(Device);
++        DpAudioResumeStream(Device);
+         HangDetectorResume();
+         return STATUS_UNSUCCESSFUL;
+     }
+@@ -580,7 +580,7 @@
+     ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+     WddmVSyncRefreshPeriod(Device);
+     if (!back) {
+-        DpAudioStart(Device);
++        DpAudioResumeStream(Device);
+         {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
+@@ -602,7 +602,7 @@
+     LONG audRes = 0;
+     NTSTATUS audSt;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Device == NULL) return;
+-    DpAudioStop(Device);
++    DpAudioPauseStream(Device);
+     if (ProgramBridge && ModeId < PS5_MODE_COUNT) {
+         PS5_HP_PROGRAM_OUT prog;
+         NTSTATUS st;
+@@ -612,7 +612,7 @@
+         GuardLog("ps5 hpmode: hotplug same-mode bridge program mode %lu -> 0x%08X result %ld",
+                  ModeId, (ULONG)st, prog.Result);
+     }
+-    DpAudioStart(Device);
++    DpAudioResumeStream(Device);
+     audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
+     if (audSt != STATUS_INVALID_DEVICE_REQUEST)
+         GuardLog("ps5 hpmode: hotplug audio refresh 0x%08X result %ld", (ULONG)audSt, audRes);
+@@ -906,7 +906,7 @@
+         return STATUS_NOT_SUPPORTED;
+     }
+     HangDetectorPause();
+-    DpAudioStop(Device);
++    DpAudioPauseStream(Device);
+     GuardLog("ps5 hpmode: resync pipe0 (%s) %s", current.Name, Reason);
+     step = HpProgram(Device, &current, TRUE, &detail, &stopped);
+     GuardPs5Note(L"HotplugModeStep", step);
+@@ -918,7 +918,7 @@
+         InterlockedIncrement(&g_Ps5HpModeEpoch);
+         Ps5UsbcCancelPipe0Resync(Device);
+         WddmVSyncRefreshPeriod(Device);
+-        DpAudioStart(Device);
++        DpAudioResumeStream(Device);
+         {
+             ULONG audIn = 0; LONG audRes = 0;
+             NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
