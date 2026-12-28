@@ -1,0 +1,354 @@
+From 47ced5c86e47b8214c0ca5c1ec3c4d75009f03a3 Mon Sep 17 00:00:00 2001
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Mon, 28 Dec 2026 03:12:01 +0100
+Subject: [PATCH] ps5: support live HDMI unplug/same-sink reconnect, VERDE
+ normal-mode hotplug, and Target 0 detach isolation
+
+- Handle EdidBytes==0 picks in Ps5HpOnPick by stopping ep0 HDMI audio and indicating Target 0 disconnected
+- Re-sync DCN DP0 + HDMI bridge via Ps5HpReconnectCurrentMode on same-sink/same-timing reconnect (matching PS5 Linux drm_atomic_helper_reset_crtc)
+- Allow EnableHotplugModeSet on PS5 Slim VERDE in normal mode without hidden bit 8
+- Isolate WDDM 2.2 Target 0 detach/power-off in DisplayPathCommitLocked so active USB-C Target 1 is never disabled
+---
+ driver/kmd/bc250kmd.h   |   4 ++
+ driver/kmd/display.c    |  24 +++++++-
+ driver/kmd/ps5_hpmode.c | 120 ++++++++++++++++++++++++++++++++++++++++
+ driver/kmd/wddm.c       |  56 +++++++++++++------
+ 4 files changed, 185 insertions(+), 19 deletions(-)
+
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index fae63203..63d66be1 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -846,6 +846,10 @@ NTSTATUS ConnectorPs5Reindicate(BC250_DEVICE* Device, PKEVENT Stop);
+ NTSTATUS ConnectorPs5Indicate(BC250_DEVICE* Device, BOOLEAN Connected);
+ NTSTATUS Ps5PwrIoctl(ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen);
+ NTSTATUS Ps5HpModeChange(BC250_DEVICE* Device, ULONG ModeId, ULONG ClockKhz, USHORT H, USHORT V);
++void Ps5HpRefreshAudioAndBridge(BC250_DEVICE* Device, ULONG ModeId, BOOLEAN ProgramBridge);
++NTSTATUS Ps5HpResyncCurrentMode(BC250_DEVICE* Device, LONG ExpectedEpoch);
++NTSTATUS Ps5HpReconnectCurrentMode(BC250_DEVICE* Device);
++LONG Ps5HpModeEpoch(void);
+ void Ps5HpAfterFlip(BC250_DEVICE* Device);
+ BOOLEAN Ps5HpBlackPending(void);
+ void Ps5HpCheckBlackTimeout(BC250_DEVICE* Device);
+diff --git a/driver/kmd/display.c b/driver/kmd/display.c
+index 6ed70688..c05d8d69 100644
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -2629,7 +2629,23 @@ static NTSTATUS DisplayPathCommitLocked(_Inout_ BC250_DEVICE* device, D3DKMDT_HV
+         BOOLEAN has0 = FALSE;
+         SIZE_T totalPaths = 0;
+         const BOOLEAN has1 = Ps5UsbcVidPnHasTarget1(device, VidPnHandle, &has0, &totalPaths);
+-        if (has1) {
++        if (ConnectionChangeModelActive(device)) {
++            /* WDDM 2.2 SetTimingsFromVidPn owns Target 1 directly in set_timings.c;
++             * DisplayPathCommitLocked is strictly for Target 0 (HDMI) and must never
++             * disable or re-commit Target 1 when Target 0 detaches or powers off. */
++            if (poweredOff || (VidPnHandle != NULL && !has0)) {
++                device->Target0SourceId = BC250_SOURCE_ID_UNINIT;
++                Ps5UsbcSetPipe0Blank(device, TRUE);
++                device->ModeActive = FALSE;
++                Result->Outcome = (VidPnHandle != NULL && !has0) ? BC250_PATH_OFF : BC250_PATH_UNCHANGED;
++                Result->Picture = BC250_PATH_PICTURE_OFF;
++                Result->PrimaryPipes = 0;
++                Result->Status = STATUS_SUCCESS;
++                return STATUS_SUCCESS;
++            }
++            device->Target0SourceId = 0ul;
++            Ps5UsbcSetPipe0Blank(device, FALSE);
++        } else if (has1) {
+             D3DDDI_VIDEO_PRESENT_SOURCE_ID srcId1 = BC250_SOURCE_ID_UNINIT;
+             BC250_TARGET_TIMING timing1;
+             ULONG srcW = 0, srcH = 0, fmt = 0, pitch = 0;
+@@ -2662,6 +2678,7 @@ static NTSTATUS DisplayPathCommitLocked(_Inout_ BC250_DEVICE* device, D3DKMDT_HV
+             }
+             if (!has0) {
+                 device->Target0SourceId = BC250_SOURCE_ID_UNINIT;
++                Ps5UsbcSetPipe0Blank(device, TRUE);
+                 device->ModeActive = !poweredOff;
+                 Result->Outcome = BC250_PATH_TIMING;
+                 Result->Picture = poweredOff ? BC250_PATH_PICTURE_OFF : BC250_PATH_PICTURE_DRIVER;
+@@ -2673,7 +2690,10 @@ static NTSTATUS DisplayPathCommitLocked(_Inout_ BC250_DEVICE* device, D3DKMDT_HV
+             device->Target1SourceId = BC250_SOURCE_ID_UNINIT;
+             Ps5UsbcRecordEvent(device, "commit disabled (hdmi-only)");
+         }
+-        if (has0) device->Target0SourceId = poweredOff ? BC250_SOURCE_ID_UNINIT : 0ul;
++        if (has0) {
++            device->Target0SourceId = poweredOff ? BC250_SOURCE_ID_UNINIT : 0ul;
++            if (!poweredOff) Ps5UsbcSetPipe0Blank(device, FALSE);
++        }
+         else if (totalPaths == 0) device->Target0SourceId = BC250_SOURCE_ID_UNINIT;
+     }
+ #endif
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index c13cddc8..3b06e9fe 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -24,6 +24,7 @@
+ // Register access: this file writes BAR5 directly, outside display_io.c's tables - only DCCG/DENTIST 0x480-0x5FF
+ // and the DCN block 0xE000-0x17FFF; reads also the CLK4 counters 0x6C800-0x6C9FF. Everything else is refused.
+ #include "bc250kmd.h"
++#include "ps5_usbc_dp.h"
+ #include "dcn_2_0_1_sh_mask.h"
+ #include "dcn_translate.h"
+ #include <ntstrsafe.h>
+@@ -68,6 +69,12 @@ static struct ps5_dcn201_generic_mode g_HpTarget, g_HpBack;   // private copies
+ 
+ static volatile LONG g_Ps5HpBlack;          // 1: the black test pattern waits for the first flip at the new size
+ static volatile LONG64 g_Ps5HpBlackSetTick;  // KeQueryInterruptTime() when g_Ps5HpBlack was armed
++static volatile LONG g_Ps5HpModeEpoch;      // bumped on every HDMI mode change so stale pipe0 resync skips
++
++LONG Ps5HpModeEpoch(void)
++{
++    return InterlockedCompareExchange(&g_Ps5HpModeEpoch, 0, 0);
++}
+ 
+ static const struct ps5_dcn201_mode_replay* Ps5HpReplay(ULONG Id)
+ {
+@@ -151,6 +158,7 @@ static BOOLEAN HpResolve(ULONG Id, HP_MODE* M, struct ps5_dcn201_generic_mode* C
+         if (M->R == NULL) {
+             if (Copy == NULL || !HpBuildGenericReplay(&M->T, Copy)) return FALSE;
+             M->R = &Copy->replay;
++            M->Generic = TRUE;
+         }
+         (void)RtlStringCbCopyA(M->Name, sizeof(M->Name), ps5_display_modes[Id].name);
+         return TRUE;
+@@ -513,6 +521,8 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     if (current.Generic && !GenBridgeOk()) { GuardLog("ps5 hpmode: refused: no way back to %s without ps5pwr 1.28+", current.Name); return STATUS_NOT_SUPPORTED; }
+     status = ModesetPs5ModeBegin(Device, &generation);
+     if (!NT_SUCCESS(status)) return status;
++    InterlockedIncrement(&g_Ps5HpModeEpoch);
++    Ps5UsbcCancelPipe0Resync(Device);
+     HangDetectorPause();                                         // #132: FRL bridge training can take 4-5 s while primary is exclusive
+     DpAudioStop(Device);                                         // re-established after HpProgram restarts DP + bridge
+     GuardLog("ps5 hpmode: %s -> %s", current.Name, target.Name);
+@@ -525,6 +535,8 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+         g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
+         InterlockedExchange(&g_Ps5HpBlack, 1);
+         ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
++        InterlockedIncrement(&g_Ps5HpModeEpoch);
++        Ps5UsbcCancelPipe0Resync(Device);
+         WddmVSyncRefreshPeriod(Device);
+         DpAudioStart(Device);
+         {
+@@ -584,6 +596,28 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++void Ps5HpRefreshAudioAndBridge(_Inout_ BC250_DEVICE* Device, ULONG ModeId, BOOLEAN ProgramBridge)
++{
++    ULONG audIn = 0;
++    LONG audRes = 0;
++    NTSTATUS audSt;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Device == NULL) return;
++    DpAudioStop(Device);
++    if (ProgramBridge && ModeId < PS5_MODE_COUNT) {
++        PS5_HP_PROGRAM_OUT prog;
++        NTSTATUS st;
++        RtlZeroMemory(&prog, sizeof(prog));
++        prog.Result = (LONG)ModeId;
++        st = Ps5PwrIoctl(PS5PWR_IOCTL_HP_PROGRAM, &prog, sizeof(prog), &prog, sizeof(prog));
++        GuardLog("ps5 hpmode: hotplug same-mode bridge program mode %lu -> 0x%08X result %ld",
++                 ModeId, (ULONG)st, prog.Result);
++    }
++    DpAudioStart(Device);
++    audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
++    if (audSt != STATUS_INVALID_DEVICE_REQUEST)
++        GuardLog("ps5 hpmode: hotplug audio refresh 0x%08X result %ld", (ULONG)audSt, audRes);
++}
++
+ // GitHub #132: restore RGB 4:4:4 output path on adapter stop/shutdown if FRL (YCbCr 4:2:2) was active,
+ // so warm restart / UEFI GOP never inherits YCbCr CSC + OPTC subsampling.
+ void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device)
+@@ -827,9 +861,101 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
+     }
+     return n;
+ }
++static NTSTATUS HpResyncCurrentMode(_Inout_ BC250_DEVICE* Device, LONG ExpectedEpoch, BOOLEAN AllowDetached, _In_z_ const char* Reason)
++{
++    HP_MODE current;
++    const struct ps5_dcn201_mode_replay* R;
++    ULONG cur, step, generation = 0, pitch, attempt;
++    LONG detail = 0, nowEpoch;
++    BOOLEAN stopped = FALSE;
++    D3DKMDT_VIDEO_SIGNAL_INFO signal;
++    NTSTATUS status = STATUS_UNSUCCESSFUL;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
++    for (attempt = 0; attempt < (AllowDetached ? 4u : 1u); attempt++) {
++        status = ModesetPs5ModeBegin(Device, &generation);
++        if (status != STATUS_DEVICE_BUSY || !AllowDetached || attempt + 1u >= 4u) break;
++        HpDelay(NULL, 50000u);
++    }
++    if (!NT_SUCCESS(status)) return status;
++    if (!AllowDetached && Device->Target0SourceId == BC250_SOURCE_ID_UNINIT) {
++        ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++        GuardLog("ps5 hpmode: skip pipe0 resync (usbc-only)");
++        return STATUS_ALREADY_COMPLETE;
++    }
++    if (!AllowDetached) {
++        nowEpoch = InterlockedCompareExchange(&g_Ps5HpModeEpoch, 0, 0);
++        if (nowEpoch != ExpectedEpoch) {
++            ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++            GuardLog("ps5 hpmode: skip pipe0 resync (epoch changed %ld->%ld)", ExpectedEpoch, nowEpoch);
++            return STATUS_ALREADY_COMPLETE;
++        }
++    }
++    HpDigDetect(Device);
++    cur = HpCurrentMode(Device);
++    if (cur == ~0ul || !HpResolve(cur, &current, &g_HpTarget) || (current.Generic && !GenBridgeOk())) {
++        ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++        return STATUS_NOT_SUPPORTED;
++    }
++    R = current.R;
++    pitch = R->pitch_pixels * 4u;
++    if (pitch != DcnPrimaryPitch(R->width) || !Device->FullWddm || Device->Mmio == NULL || !Device->DcnWriteEnabled ||
++        !Device->Ps5SplitPipe || !Device->Ps5SplitMirror || Device->VidPnFlipEnabled || ConnectorIsEnabled(Device) ||
++        (ULONGLONG)Device->Post.PhysicAddress.QuadPart != PS5_DCN201_REPLAY_SURFACE ||
++        PS5_DCN201_REPLAY_SURFACE + (ULONGLONG)pitch * R->height > 0x46E000000ull) {
++        ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++        return STATUS_NOT_SUPPORTED;
++    }
++    HangDetectorPause();
++    DpAudioStop(Device);
++    GuardLog("ps5 hpmode: resync pipe0 (%s) %s", current.Name, Reason);
++    step = HpProgram(Device, &current, TRUE, &detail, &stopped);
++    GuardPs5Note(L"HotplugModeStep", step);
++    if (step == 0) {
++        HpSignal(&current.T, &signal);
++        g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
++        InterlockedExchange(&g_Ps5HpBlack, 1);
++        ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
++        InterlockedIncrement(&g_Ps5HpModeEpoch);
++        Ps5UsbcCancelPipe0Resync(Device);
++        WddmVSyncRefreshPeriod(Device);
++        DpAudioStart(Device);
++        {
++            ULONG audIn = 0; LONG audRes = 0;
++            NTSTATUS audSt = Ps5PwrIoctl(PS5PWR_IOCTL_HP_AUDIO_REFRESH, &audIn, sizeof(audIn), &audRes, sizeof(audRes));
++            GuardPs5Note(L"HotplugAudioRefreshSt", (ULONG)audSt);
++            GuardPs5Note(L"HotplugAudioRefreshRes", (ULONG)audRes);
++            if (audSt != STATUS_INVALID_DEVICE_REQUEST)
++                GuardLog("ps5 hpmode: %s audio refresh after pipe0 resync 0x%08X result %ld",
++                         HpVerde() ? "VERDE" : "FLAVA3", (ULONG)audSt, audRes);
++        }
++        HangDetectorResume();
++        return STATUS_SUCCESS;
++    }
++    if (stopped) {
++        g_Ps5HpBlackSetTick = (LONG64)KeQueryInterruptTime();
++        InterlockedExchange(&g_Ps5HpBlack, 1);
++    }
++    ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
++    HangDetectorResume();
++    GuardLog("ps5 hpmode: resync pipe0 (%s) failed step %lu (%ld)", current.Name, step, detail);
++    return STATUS_UNSUCCESSFUL;
++}
++NTSTATUS Ps5HpResyncCurrentMode(_Inout_ BC250_DEVICE* Device, LONG ExpectedEpoch)
++{
++    return HpResyncCurrentMode(Device, ExpectedEpoch, FALSE, "after dual-pipe DISPCLK raise");
++}
++NTSTATUS Ps5HpReconnectCurrentMode(_Inout_ BC250_DEVICE* Device)
++{
++    return HpResyncCurrentMode(Device, 0, TRUE, "after HDMI hotplug reconnect");
++}
+ #elif defined(BC250_PS5)
+ NTSTATUS Ps5HpModeChange(BC250_DEVICE* Device, ULONG ModeId, ULONG ClockKhz, USHORT H, USHORT V)
+ { UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(ModeId); UNREFERENCED_PARAMETER(ClockKhz); UNREFERENCED_PARAMETER(H); UNREFERENCED_PARAMETER(V); return STATUS_NOT_SUPPORTED; }
++NTSTATUS Ps5HpResyncCurrentMode(BC250_DEVICE* Device, LONG ExpectedEpoch)
++{ UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(ExpectedEpoch); return STATUS_NOT_SUPPORTED; }
++NTSTATUS Ps5HpReconnectCurrentMode(BC250_DEVICE* Device)
++{ UNREFERENCED_PARAMETER(Device); return STATUS_NOT_SUPPORTED; }
++LONG Ps5HpModeEpoch(void) { return 0; }
+ void Ps5HpAfterFlip(BC250_DEVICE* Device) { UNREFERENCED_PARAMETER(Device); }
+ BOOLEAN Ps5HpBlackPending(void) { return FALSE; }
+ ULONG Ps5RealModes(const BC250_DEVICE* Device, PS5_REAL_MODE* Out) { UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Out); return 0; }
+diff --git a/driver/kmd/wddm.c b/driver/kmd/wddm.c
+index f90b69b7..f320e1d7 100644
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -7193,17 +7193,6 @@ static ULONG Ps5HpSetting(void)                     /* Parameters\EnableHotplugM
+     ZwClose(key);
+     if (NT_SUCCESS(status) && buffer.Info.Type == REG_DWORD && buffer.Info.DataLength == sizeof(ULONG))
+         RtlCopyMemory(&value, buffer.Info.Data, sizeof(ULONG));
+-#if defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
+-    if ((value & (PS5_HP_BIT_WAITER | PS5_HP_BIT_EDID | PS5_HP_BIT_MODESET)) && !(value & PS5_HP_BIT_UNCONFIRMED)) {
+-        UCHAR bridge = ModesetPs5HdmiBridgeNow();
+-        if (bridge == 3) {                               /* VERDE: the firmware's picture is kept (0.7.216.1241) */
+-            static volatile LONG logged = 0;
+-            if (InterlockedExchange(&logged, 1) == 0)
+-                GuardLog("ps5 hotplug: EnableHotplugModeSet %lu behind VERDE without bit 8: the firmware's picture is kept", value);
+-            return 0;
+-        }
+-    }
+-#endif
+     return value & (PS5_HP_BIT_WAITER | PS5_HP_BIT_EDID | PS5_HP_BIT_MODESET);
+ }
+ static PKEVENT Ps5HpOpenEvent(void)
+@@ -7273,12 +7262,39 @@ static void Ps5HpOnPick(BC250_DEVICE* Device, ULONG* LastSeq)
+              pick.Seq, pick.ModeId, pick.H, pick.V, pick.RefreshHz, pick.ClockKhz, pick.EdidOk, pick.EdidBytes, pick.OfferedMask);
+     GuardPs5Note(L"HotplugPickSeq", pick.Seq);
+     GuardPs5Note(L"HotplugPickModeId", pick.ModeId);
++    if (pick.EdidBytes == 0) {
++        NTSTATUS off = STATUS_SUCCESS;
++        DpAudioStop(Device);
++        if ((g_Ps5Hp.Mode & PS5_HP_BIT_EDID) && InterlockedCompareExchange(&Device->Connector.Ps5Absent, 0, 0) == 0) {
++            off = ConnectorPs5Indicate(Device, FALSE);
++            GuardPs5Note(L"HotplugIndicateStatus", (ULONG)off);
++        }
++        GuardLog("ps5 hotplug: pick %lu HDMI unplugged -> disconnected %08lX", pick.Seq, (ULONG)off);
++        return;
++    }
+     if (g_Ps5Hp.Mode & PS5_HP_BIT_EDID) {
++        const BOOLEAN wasAbsent = InterlockedCompareExchange(&Device->Connector.Ps5Absent, 0, 0) != 0;
+         status = pick.EdidBytes <= sizeof(pick.Edid) ? ModesetPs5HotplugEdid(Device, pick.Edid, pick.EdidBytes) : STATUS_INVALID_BUFFER_SIZE;
+         GuardPs5Note(L"HotplugEdidStatus", (ULONG)status);
++        if (status == STATUS_ALREADY_COMPLETE) {
++            NTSTATUS on = STATUS_SUCCESS, rs = STATUS_ALREADY_COMPLETE;
++            if (g_Ps5Hp.Mode & PS5_HP_BIT_MODESET) {
++                rs = Ps5HpReconnectCurrentMode(Device);
++            } else if (wasAbsent) {
++                Ps5HpRefreshAudioAndBridge(Device, pick.ModeId, FALSE);
++            }
++            GuardPs5Note(L"HotplugModeStatus", (ULONG)rs);
++            if (wasAbsent) {
++                on = ConnectorPs5Indicate(Device, TRUE);
++                GuardPs5Note(L"HotplugIndicateStatus", (ULONG)on);
++            }
++            GuardLog("ps5 hotplug: pick %lu same sink %s (resync 0x%08X) -> %08lX",
++                     pick.Seq, wasAbsent ? "reconnected" : "re-synced", (ULONG)rs, (ULONG)on);
++            return;
++        }
+         if (status != STATUS_SUCCESS) { GuardLog("ps5 hotplug: descriptor unchanged 0x%08X (no replug)", (ULONG)status); return; }
+         if (!(g_Ps5Hp.Mode & PS5_HP_BIT_MODESET)) {
+-            status = ConnectorPs5Reindicate(Device, &g_Ps5Hp.Stop);
++            status = wasAbsent ? ConnectorPs5Indicate(Device, TRUE) : ConnectorPs5Reindicate(Device, &g_Ps5Hp.Stop);
+             GuardPs5Note(L"HotplugIndicateStatus", (ULONG)status);
+             return;
+         }
+@@ -7289,13 +7305,19 @@ static void Ps5HpOnPick(BC250_DEVICE* Device, ULONG* LastSeq)
+          * the commit dxgkrnl makes on "disconnected" carries the new mode. */
+         {
+             LARGE_INTEGER pause;
+-            NTSTATUS off, on;
++            NTSTATUS off = STATUS_SUCCESS, on;
+             status = pick.EdidOk ? Ps5HpModeChange(Device, pick.ModeId, pick.ClockKhz, pick.H, pick.V) : STATUS_NOT_SUPPORTED;
+             GuardPs5Note(L"HotplugModeStatus", (ULONG)status);
+-            if (status == STATUS_UNSUCCESSFUL) Ps5HpReject(Device, pick.ModeId);
+-            off = ConnectorPs5Indicate(Device, FALSE);
+-            pause.QuadPart = -5000000ll;
+-            if (KeWaitForSingleObject(&g_Ps5Hp.Stop, Executive, KernelMode, FALSE, &pause) != STATUS_TIMEOUT) return;
++            if (status == STATUS_ALREADY_COMPLETE) {
++                (void)Ps5HpReconnectCurrentMode(Device);
++            } else if (status == STATUS_UNSUCCESSFUL) {
++                Ps5HpReject(Device, pick.ModeId);
++            }
++            if (!wasAbsent) {
++                off = ConnectorPs5Indicate(Device, FALSE);
++                pause.QuadPart = -5000000ll;
++                if (KeWaitForSingleObject(&g_Ps5Hp.Stop, Executive, KernelMode, FALSE, &pause) != STATUS_TIMEOUT) return;
++            }
+             on = ConnectorPs5Indicate(Device, TRUE);
+             GuardPs5Note(L"HotplugIndicateStatus", (ULONG)(NT_SUCCESS(off) ? on : off));
+             GuardLog("ps5 hotplug: mode change 0x%08X (edid ok %lu), replug %08lX/%08lX", (ULONG)status, pick.EdidOk, (ULONG)off, (ULONG)on);
+-- 
+2.47.3
+
