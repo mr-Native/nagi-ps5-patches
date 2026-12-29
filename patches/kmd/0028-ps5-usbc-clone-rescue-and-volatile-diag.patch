@@ -1,3 +1,8 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Sat, 26 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ps5: USB-C clone rescue and volatile diagnostics
+
+---
 diff --git a/driver/kmd/display.c b/driver/kmd/display.c
 index f4a7ce97..6ed70688 100644
 --- a/driver/kmd/display.c

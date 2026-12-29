@@ -1,0 +1,31 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Mon, 28 Dec 2026 17:45:00 +0100
+Subject: [PATCH 35/35] ps5: tag promoted USB-C primary with PrimarySourceId for DescribeAllocation
+
+- When CreateAllocation promotes an LB7A v3 primary (acc=PRIMARY, no SCANOUT) to VRAM scannable
+  for the PS5 front USB-C DP output, also set HasPrimarySourceId=TRUE and PrimarySourceId
+  (1 in dualscreen, 0 in usbc-only) so Bc250WddmDescribeAllocation returns Pipe 1's actual
+  refresh rate even when HDMI and USB-C share the same resolution (e.g. 1920x1080@240 vs @144).
+- Prevents PRESENT_MODE_CHANGED -> infinite SetVidPnSourceVisibility(source=1, visible=0) loop
+  and ~164k paging submits/min DWM thrashing that kept Monitor 2 black and caused 0x116 TDRs.
+
+---
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -8573,11 +8573,14 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
+             static volatile LONG usbcPromoLogs;
+             WddmGdiScanoutPolicy(&policy);
+             object->ScanoutRequested = TRUE;
++            object->HasPrimarySourceId = TRUE;
++            object->PrimarySourceId = (device->Target0SourceId == BC250_SOURCE_ID_UNINIT &&
++                                       device->Target1SourceId == 0ul) ? 0ul : 1ul;
+             info->Alignment = Bc250ScanoutCreateAlignment(1);
+             if (InterlockedIncrement(&usbcPromoLogs) <= 12)
+-                GuardLog("usbc: promote primary %lux%lu pitch%lu fmt%lu acc0x%lX -> VRAM scannable",
++                GuardLog("usbc: promote primary %lux%lu pitch%lu fmt%lu acc0x%lX src%lu -> VRAM scannable",
+                          (ULONG)private->Width, (ULONG)private->Height, (ULONG)private->Pitch,
+-                         (ULONG)private->Format, call->RecordAccess);
++                         (ULONG)private->Format, call->RecordAccess, object->PrimarySourceId);
+         } else if (w1 > 0 && private->Width == w1 && private->Height == h1) {
+             static volatile LONG usbcPipe1CreateLogs;
+             if (InterlockedIncrement(&usbcPipe1CreateLogs) <= 8)

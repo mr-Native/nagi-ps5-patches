@@ -1,0 +1,205 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Mon, 28 Dec 2026 22:00:00 +0100
+Subject: [PATCH] ps5: clear VSC SDP on stop/low-TMDS and downshift VERDE >340 MHz before warm reboot
+
+On PS5 Slim/Pro (VERDE bridge), exiting Windows directly from a >340 MHz
+scrambled HDMI 2.0 mode (e.g. 1920x1080@240, 4K@60) leaves the bridge/sink
+wedged during warm reboot into UEFI 1920x1080@60 (stage 11 = 781-826 ms,
+no UEFI video). Downshift DP0 + VERDE to 1920x1080@60 inside
+\Callback\PowerState (PO_CB_SYSTEM_STATE_LOCK, before ps5pwr/EventLog/
+Registry shutdown), with Ps5HpResetFrlOutput as fallback, and clear
+VSC SDP slots 0+1, DP_SEC_CNTL GSP0, DIG_FE_CNTL bit 8, TMDS_CTL_BITS,
+FMT bit depth, and dynamic expansion on stop and <=340 MHz modes.
+---
+diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
+index 63d66be..e9360fc 100644
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -864,6 +864,7 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
+ BOOLEAN Ps5HpRealModesOn(void);
+ NTSTATUS Ps5HpRequestMode(ULONG ModeId);
+ void Ps5HpRequestReplug(void);
++void Ps5HpVerdeDownshift(_Inout_ BC250_DEVICE* Device, ULONG Source);
+ void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device);
+ void WddmVSyncRefreshPeriod(_Inout_ BC250_DEVICE* Device);
+ #endif
+diff --git a/driver/kmd/interop.c b/driver/kmd/interop.c
+index 61b8c80..bde86f4 100644
+--- a/driver/kmd/interop.c
++++ b/driver/kmd/interop.c
+@@ -205,6 +205,10 @@ static VOID InteropPowerCallback(PVOID Context, PVOID Argument1, PVOID Argument2
+                  "released, back in S0" : "taken, sleep or shutdown imminent", s->Session.users, s->Session.marked);
+         InteropEvent(s, event, "system back in S0");
+         InteropUnlock(s);
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++        if (event == BC250_INTEROP_EVENT_SYSTEM_DOWN)
++            Ps5HpVerdeDownshift(CONTAINING_RECORD(s, BC250_DEVICE, Interop), 1u);
++#endif
+     }
+     KeReleaseMutex(&g_InteropListLock, FALSE);
+ }
+diff --git a/driver/kmd/power.c b/driver/kmd/power.c
+index b13130d..13cb60d 100644
+--- a/driver/kmd/power.c
++++ b/driver/kmd/power.c
+@@ -323,6 +323,10 @@ NTSTATUS PowerAdapterDown(BC250_DEVICE* Device, DEVICE_POWER_STATE State, POWER_
+         if (!HdmiLinkStop(Device) && NT_SUCCESS(display)) display=STATUS_DEVICE_DATA_ERROR;
+         ModesetPowerDown(Device);
+     }
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++    // Windows calls SetPowerState(D3), not StopDevice, on normal restarts: clear FRL/VSC/FMT state here too.
++    Ps5HpResetFrlOutput(Device);
++#endif
+     if (!NT_SUCCESS(display))
+         GuardLog("power: display suspend for action %u failed 0x%08X; the engines are saved all the same",
+             (ULONG)Action,(ULONG)display);
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index 5a44bf1..c029f85 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -70,6 +70,7 @@ static struct ps5_dcn201_generic_mode g_HpTarget, g_HpBack;   // private copies
+ static volatile LONG g_Ps5HpBlack;          // 1: the black test pattern waits for the first flip at the new size
+ static volatile LONG64 g_Ps5HpBlackSetTick;  // KeQueryInterruptTime() when g_Ps5HpBlack was armed
+ static volatile LONG g_Ps5HpModeEpoch;      // bumped on every HDMI mode change so stale pipe0 resync skips
++static volatile LONG g_HpLastClockKhz;      // VERDE shutdown downshift guard (>340 MHz -> 1080p60)
+ 
+ LONG Ps5HpModeEpoch(void)
+ {
+@@ -277,8 +278,18 @@ static int HpVsc(const struct ps5_dcn201_mmio* Io, uint32_t ClockKhz)
+     uint32_t v = 0, slot, i;
+     int e = 0;
+     if (ClockKhz <= 340000u) {
++        for (slot = 0; slot < 2u && !e; slot++) {
++            e |= HpUpdate(Io, 0x155ACu, 1u << 17, 1u << 17);     // AFMT_GENERIC_CONFLICT_CLR
++            e |= HpUpdate(Io, 0x155ACu, 7u << 28, slot << 28);   // AFMT_GENERIC_INDEX
++            e |= Io->write(Io->context, 0x15530u, 0u);
++            for (i = 0; i < 8u; i++) e |= Io->write(Io->context, 0x15534u + 4u * i, 0u);
++            e |= HpUpdate(Io, 0x1569Cu, slot ? (1u << 6) : (1u << 2), slot ? (1u << 6) : (1u << 2));
++        }
+         e |= HpUpdate(Io, 0x157ACu, 0x00100000u, 0);            // DP_SEC_CNTL GSP0 off (the stream enable bit 0 stays)
+         e |= HpUpdate(Io, 0x154A0u, 0x100u, 0);                 // DIG_FE_CNTL bit 8
++        e |= Io->write(Io->context, 0x15668u, 0u);              // TMDS_CTL_BITS
++        e |= Io->write(Io->context, 0x13404u, 0u);              // FMT bit depth
++        e |= Io->write(Io->context, 0x133FCu, 0u);              // FMT dynamic expansion
+         return e ? -2 : 0;                                       // MSA_MISC: ps5_dcn201_stream_setup_msa cleared bit 6
+     }
+     e |= HpUpdate(Io, 0x15698u, 1u, 1u);                         // AFMT_AUDIO_CLOCK_EN
+@@ -422,6 +433,7 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+     HpDelay(NULL, 50000u);
+     for (i = 0; i < R->hubp_count && i < 4u; i++)
+         if (HpUpdate(&io, R->hubp_cntl[i], HUBP0_DCHUBP_CNTL__HUBP_BLANK_EN_MASK, 0)) { *Detail = (LONG)R->hubp_cntl[i]; return HP_STEP_HUBP; }
++    InterlockedExchange(&g_HpLastClockKhz, (LONG)M->t.clock_khz);
+     return 0;                                                    // DPG (0x13450 bit 0) stays: black until the first flip
+ }
+ 
+@@ -618,23 +630,98 @@ void Ps5HpRefreshAudioAndBridge(_Inout_ BC250_DEVICE* Device, ULONG ModeId, BOOL
+         GuardLog("ps5 hpmode: hotplug audio refresh 0x%08X result %ld", (ULONG)audSt, audRes);
+ }
+ 
++/* PS5 Slim/Pro VERDE: exiting Windows directly from a >340 MHz scrambled HDMI 2.0 mode (e.g. 1080p@240, 4K@60)
++ * leaves the VERDE bridge/sink wedged on warm reboot into UEFI 1080p@60 (stage 11 = 826 ms, black screen).
++ * Cleanly downshift BOTH DP0 and VERDE to 1920x1080@60 (148.5 MHz) before power-off/reset.
++ * Source: 1 = \Callback\PowerState (PO_CB_SYSTEM_STATE_LOCK, before ps5pwr/EventLog/Registry stop),
++ *         2 = Ps5HpResetFrlOutput fallback (PowerAdapterDown / Bc250StopDevice). */
++void Ps5HpVerdeDownshift(_Inout_ BC250_DEVICE* Device, ULONG Source)
++{
++    uint32_t dto_ctl = 0, dto_phase = 0;
++    ULONG last_khz;
++    if (Device == NULL || Device->Mmio == NULL || !Device->DcnWriteEnabled ||
++        !Device->FullWddm || !Device->Started || Device->StopDone ||
++        KeGetCurrentIrql() != PASSIVE_LEVEL || !HpVerde()) return;
++    last_khz = (ULONG)InterlockedCompareExchange(&g_HpLastClockKhz, 0, 0);
++    if (HpRead(Device, 0x500u, &dto_ctl) == 0 && (dto_ctl & 0x10u) != 0 &&
++        HpRead(Device, 0x504u, &dto_phase) == 0) {
++        ULONG dto_khz = dto_phase / 1000u;
++        if (dto_khz > last_khz) last_khz = dto_khz;
++    }
++    if (Source == 1u || last_khz > 340000u) {
++        GuardPs5Note(L"ShutdownDownshiftSrc", Source);
++        GuardPs5Note(L"ShutdownDownshiftKhz", last_khz);
++    }
++    if (last_khz > 340000u && Ps5HpReplay(PS5_MODE_1080P60) != NULL) {
++        HP_MODE safe;
++        LONG detail = 0;
++        BOOLEAN stopped = FALSE;
++        ULONG step;
++        RtlZeroMemory(&safe, sizeof(safe));
++        safe.Id = PS5_MODE_1080P60;
++        safe.T = ps5_display_modes[PS5_MODE_1080P60].t;
++        safe.R = Ps5HpReplay(PS5_MODE_1080P60);
++        safe.Generic = FALSE;
++        RtlCopyMemory(safe.Name, "1920x1080@60 (shutdown)", 24);
++        InterlockedIncrement(&g_Ps5HpModeEpoch);
++        Ps5UsbcCancelPipe0Resync(Device);
++        HangDetectorPause();
++        DpAudioPauseStream(Device);
++        step = HpProgram(Device, &safe, TRUE, &detail, &stopped);
++        if (step == 0) InterlockedExchange(&g_HpLastClockKhz, (LONG)safe.T.clock_khz);
++        GuardPs5Note(L"ShutdownDownshiftStep", step);
++        GuardPs5Note(L"ShutdownDownshiftDetail", (ULONG)detail);
++        GuardLog("ps5 hpmode: VERDE shutdown downshift (src %lu) from %lu kHz -> 1080p60 step %lu detail %ld",
++                 Source, last_khz, step, detail);
++    }
++}
++
+ // GitHub #132: restore RGB 4:4:4 output path on adapter stop/shutdown if FRL (YCbCr 4:2:2) was active,
+-// so warm restart / UEFI GOP never inherits YCbCr CSC + OPTC subsampling.
++// and clear any VSC SDP state left by >340 MHz modes (e.g. 1080p@240 / 4K@60 on VERDE), so warm restart /
++// UEFI GOP never inherits YCbCr CSC, OPTC subsampling, or DP_SEC_GSP0_ENABLE on 1080p@60.
+ void Ps5HpResetFrlOutput(_Inout_ BC250_DEVICE* Device)
+ {
+     const struct ps5_dcn201_mmio io = { Device, HpRead, HpWrite, HpDelay };
+-    uint32_t csc = 0, optc = 0;
++    uint32_t csc = 0, optc = 0, sec = 0, fe = 0, misc = 0;
+     if (Device == NULL || Device->Mmio == NULL || !Device->DcnWriteEnabled) return;
+-    if (HpRead(Device, 0x129DCu, &csc) != 0 || HpRead(Device, 0x13E30u, &optc) != 0) return;
+-    if ((csc & 3u) == 0 && (optc & 3u) == 0) return;
+-    (void)HpWrite(Device, 0x129DCu, 0u);
+-    (void)HpWrite(Device, 0x13E30u, 0u);
+-    (void)HpUpdate(&io, 0x13400u, 0x002f0000u, 0u);
+-    (void)HpUpdate(&io, 0x13414u, 0x00070001u, 0u);
+-    (void)HpUpdate(&io, 0x15724u, 0x07000007u, 0x01000000u);
+-    (void)HpWrite(Device, 0x15728u, 0x20000000u);
+-    (void)HpUpdate(&io, 0x15738u, 0xC0u, 0u);
+-    GuardLog("ps5 hpmode: reset FRL YCbCr output to RGB on stop (csc=%08lX optc=%08lX)", csc, optc);
++    Ps5HpVerdeDownshift(Device, 2u);
++    if (HpRead(Device, 0x129DCu, &csc) == 0 && HpRead(Device, 0x13E30u, &optc) == 0 &&
++        ((csc & 3u) != 0 || (optc & 3u) != 0)) {
++        (void)HpWrite(Device, 0x129DCu, 0u);
++        (void)HpWrite(Device, 0x13E30u, 0u);
++        (void)HpUpdate(&io, 0x13400u, 0x002f0000u, 0u);
++        (void)HpUpdate(&io, 0x13414u, 0x00070001u, 0u);
++        (void)HpUpdate(&io, 0x15724u, 0x07000007u, 0x01000000u);
++        (void)HpWrite(Device, 0x15728u, 0x20000000u);
++        (void)HpUpdate(&io, 0x15738u, 0xC0u, 0u);
++        GuardLog("ps5 hpmode: reset FRL YCbCr output to RGB on stop (csc=%08lX optc=%08lX)", csc, optc);
++    }
++    if (HpRead(Device, 0x157ACu, &sec) == 0 && HpRead(Device, 0x154A0u, &fe) == 0 && HpRead(Device, 0x15738u, &misc) == 0) {
++        uint32_t fmt = 0, dexp = 0, tmds = 0;
++        (void)HpRead(Device, 0x13404u, &fmt);
++        (void)HpRead(Device, 0x133FCu, &dexp);
++        (void)HpRead(Device, 0x15668u, &tmds);
++        if ((sec & 0x00100000u) != 0 || (fe & 0x100u) != 0 || (misc & 0xC0u) != 0 ||
++            fmt != 0 || dexp != 0 || tmds != 0) {
++            uint32_t slot, i;
++            for (slot = 0; slot < 2u; slot++) {
++                (void)HpUpdate(&io, 0x155ACu, 1u << 17, 1u << 17);
++                (void)HpUpdate(&io, 0x155ACu, 7u << 28, slot << 28);
++                (void)HpWrite(Device, 0x15530u, 0u);
++                for (i = 0; i < 8u; i++) (void)HpWrite(Device, 0x15534u + 4u * i, 0u);
++                (void)HpUpdate(&io, 0x1569Cu, slot ? (1u << 6) : (1u << 2), slot ? (1u << 6) : (1u << 2));
++            }
++            (void)HpUpdate(&io, 0x157ACu, 0x00100000u, 0u);
++            (void)HpUpdate(&io, 0x154A0u, 0x100u, 0u);
++            (void)HpUpdate(&io, 0x15738u, 0xC0u, 0u);
++            (void)HpWrite(Device, 0x15668u, 0u);
++            (void)HpWrite(Device, 0x13404u, 0u);
++            (void)HpWrite(Device, 0x133FCu, 0u);
++            (void)HpUpdate(&io, 0x15698u, 1u, 0u);
++            GuardLog("ps5 hpmode: cleared VSC SDP on stop (sec=%08lX fe=%08lX misc=%08lX fmt=%08lX dexp=%08lX tmds=%08lX)",
++                     sec, fe, misc, fmt, dexp, tmds);
++        }
++    }
+ }
+ 
+ // SetVidPnSourceAddress (wddm.c), after a mirror flip that programmed both pipes: the first one after a mode change

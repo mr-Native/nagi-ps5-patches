@@ -1,0 +1,44 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Tue, 29 Dec 2026 02:56:00 +0100
+Subject: [PATCH] ps5: guard single-HDMI mode-switch blanking and unblank HUBP0/3 on flip (#148, #150)
+
+- Restrict DisplayPathCommitLocked WDDM 2.2 Target 0 detach/blank early-return to active USB-C dual-display sessions so single-HDMI mode switches (e.g. 1080p@120 -> 1080p@60, 1440p@60 -> 1080p@60, Vulkan/D3D11 FSE) never leave HUBP0/HUBP3 blanked with live audio
+- Also clear HUBP0/HUBP3 HUBP_BLANK_EN in Ps5HpAfterFlip (and its 1500 ms safety timeout) when Target 0 is attached
+---
+ driver/kmd/display.c    | 3 ++-
+ driver/kmd/ps5_hpmode.c | 8 ++++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/driver/kmd/display.c b/driver/kmd/display.c
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -2629,7 +2629,8 @@ static NTSTATUS DisplayPathCommitLocked(_Inout_ BC250_DEVICE* device, D3DKMDT_HV
+         BOOLEAN has0 = FALSE;
+         SIZE_T totalPaths = 0;
+         const BOOLEAN has1 = Ps5UsbcVidPnHasTarget1(device, VidPnHandle, &has0, &totalPaths);
+-        if (ConnectionChangeModelActive(device)) {
++        if (ConnectionChangeModelActive(device) &&
++            (has1 || Ps5UsbcIsActive(device) || device->Target1SourceId != BC250_SOURCE_ID_UNINIT)) {
+             /* WDDM 2.2 SetTimingsFromVidPn owns Target 1 directly in set_timings.c;
+              * DisplayPathCommitLocked is strictly for Target 0 (HDMI) and must never
+              * disable or re-commit Target 1 when Target 0 detaches or powers off. */
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -729,6 +729,14 @@ void Ps5HpAfterFlip(_Inout_ BC250_DEVICE* Device)
+ {
+     if (InterlockedCompareExchange(&g_Ps5HpBlack, 0, 1) != 1 || Device->Mmio == NULL) return;
+     WRITE_REGISTER_ULONG((PULONG)&Device->Mmio[0x13450u / 4u], READ_REGISTER_ULONG((PULONG)&Device->Mmio[0x13450u / 4u]) & ~1ul);
++    if (Device->DcnWriteEnabled && Device->Target0SourceId != BC250_SOURCE_ID_UNINIT) {
++        WRITE_REGISTER_ULONG((PULONG)&Device->Mmio[0xEACCu / 4u],
++            READ_REGISTER_ULONG((PULONG)&Device->Mmio[0xEACCu / 4u]) & ~HUBP0_DCHUBP_CNTL__HUBP_BLANK_EN_MASK);
++        if (Device->Ps5SplitPipe) {
++            WRITE_REGISTER_ULONG((PULONG)&Device->Mmio[0xF51Cu / 4u],
++                READ_REGISTER_ULONG((PULONG)&Device->Mmio[0xF51Cu / 4u]) & ~HUBP0_DCHUBP_CNTL__HUBP_BLANK_EN_MASK);
++        }
++    }
+ }
+ BOOLEAN Ps5HpBlackPending(void) { return InterlockedCompareExchange(&g_Ps5HpBlack, 0, 0) != 0; }
+ // GitHub #150: cold-boot mode switch (e.g. UEFI 2560x1440 -> Windows 1920x1080) may not trigger a mirrored flip
+-- 
+2.47.3

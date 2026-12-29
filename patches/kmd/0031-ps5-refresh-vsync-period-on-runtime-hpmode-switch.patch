@@ -1,3 +1,8 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Sun, 27 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ps5: refresh vsync period on runtime hpmode switch
+
+---
 diff --git a/driver/kmd/bc250kmd.h b/driver/kmd/bc250kmd.h
 index fe5dc16b..fae63203 100644
 --- a/driver/kmd/bc250kmd.h

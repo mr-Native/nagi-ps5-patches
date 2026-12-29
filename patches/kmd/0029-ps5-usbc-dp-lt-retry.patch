@@ -1,3 +1,8 @@
+From: PSWloader Maintainers <maintainers@pswloader.invalid>
+Date: Sat, 26 Dec 2026 16:00:00 +0100
+Subject: [PATCH] ps5: retry USB-C DP link training with HBR2 floor
+
+---
 diff --git a/driver/kmd/ps5_usbc_dp.c b/driver/kmd/ps5_usbc_dp.c
 index a27fcde..d578a63 100644
 --- a/driver/kmd/ps5_usbc_dp.c
