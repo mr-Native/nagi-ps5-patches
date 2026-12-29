@@ -16,6 +16,12 @@ The tests cover the VP9 header, buffer layout, command order, queue wrap,
 busy queue, timeouts and NV12 row padding. A mock advances the fence.
 The synthetic pixels only test the readback code.
 
+The DPB and the output have different layouts. For this frame, RadeonSI
+uses nine 256B_D reference surfaces with Y/UV pitches of 640/320 samples.
+The linear NV12 output keeps its 768/384 pitches. The test checks both
+against GFX1013 AddrLib results. See [RadeonSI](https://github.com/D-Ogi/mesa-amdgpu-wddm/blob/ba70f69dac90fb746323ef04ab5467458d201b3d/src/gallium/drivers/radeonsi/si_texture.c#L1423)
+and [ac_surface](https://github.com/D-Ogi/mesa-amdgpu-wddm/blob/ba70f69dac90fb746323ef04ab5467458d201b3d/src/amd/common/ac_surface.c#L3590).
+
 ## Build the diagnostic
 
 Use the usual PS5 build with the extra flag below. This also needs FFmpeg.

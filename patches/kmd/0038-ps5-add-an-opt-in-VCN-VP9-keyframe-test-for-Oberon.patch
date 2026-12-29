@@ -37,10 +37,10 @@ index 3a962daa..62f6b3dc 100644
      }
 diff --git a/driver/kmd/test/vcn_trial_test.c b/driver/kmd/test/vcn_trial_test.c
 new file mode 100644
-index 00000000..3a88c816
+index 00000000..36a45959
 --- /dev/null
 +++ b/driver/kmd/test/vcn_trial_test.c
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,123 @@
 +// SPDX-License-Identifier: MIT
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -123,6 +123,18 @@ index 00000000..3a88c816
 +    assert(vp9_stage_trial(&t,frame,bytes,a,cap,base+1)==VCN_EINVAL);
 +    assert(vp9_stage_trial(&t,frame,bytes,a,used,base)==VCN_OK);
 +    const struct vp9_plan *p=&t.plan;
++    // GFX1013 Addr2ComputeSurfaceInfo for this 640x360 Profile 0 frame.
++    const rvcn_dec_message_dynamic_dpb_t *dpb=&p->decode.dpb;
++    const rvcn_dec_message_decode_t *body=&p->decode.body;
++    assert(dpb->dpbArraySize==9 && dpb->dpbReserved0[0]==64);
++    assert(dpb->dpbLumaPitch==640 && dpb->dpbLumaAlignedHeight==384);
++    assert(dpb->dpbChromaPitch==320 && dpb->dpbChromaAlignedHeight==192);
++    assert(dpb->dpbLumaAlignedSize==245760 && dpb->dpbChromaAlignedSize==122880);
++    assert(body->dpb_size==3317760 && p->size[VP9_DPB]==body->dpb_size);
++    assert(body->db_pitch==768 && body->db_pitch_uv==384);
++    assert(body->dt_pitch==768 && body->dt_uv_pitch==384);
++    assert(body->dt_chroma_top_offset==294912 && body->dt_size==442368);
++    assert(p->size[VP9_OUTPUT]==body->dt_size);
 +    assert(!memcmp(a+p->offset[VP9_STREAM],frame,bytes));
 +    for(unsigned i=bytes;i<p->size[VP9_STREAM];i++)assert(!a[p->offset[VP9_STREAM]+i]);
 +    assert(!memcmp(a+RDECODE_SESSION_CONTEXT_SIZE,p->defaults,sizeof(p->defaults)));
@@ -382,10 +394,10 @@ index 00000000..8702985e
 +}
 diff --git a/driver/kmd/vcn_vp9.c b/driver/kmd/vcn_vp9.c
 new file mode 100644
-index 00000000..fe2d272e
+index 00000000..4a3eb164
 --- /dev/null
 +++ b/driver/kmd/vcn_vp9.c
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,193 @@
 +#ifdef BC250_PS5_VP9_TRIAL
 +// SPDX-License-Identifier: MIT
 +// Message layout and command order adapted from AMD Mesa ac_vcn_dec.c
@@ -509,14 +521,15 @@ index 00000000..fe2d272e
 +    rvcn_dec_message_decode_t *b=&d->body;
 +    unsigned w=b->width_in_samples, h=b->height_in_samples;
 +    unsigned ten=d->codec.p010_mode;
-+    // Candidate linear surfaces. Plane pitches are in samples, sizes in bytes.
++    // Tier 1 keyframe with no references: Mesa takes db_* from the linear
++    // target. The dynamic DPB descriptor below describes a separate array.
 +    unsigned pitch=align_up(w,256), rows=align_up(h,64);
 +    unsigned y=align_up(pitch*rows*(1+ten),4096);
 +    unsigned uv=align_up(pitch*(rows/2)*(1+ten),4096);
 +    b->stream_type=RDECODE_CODEC_VP9;
 +    b->decode_flags=RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK|RDECODE_FLAGS_USE_PAL_MASK;
 +    b->bsd_size=align_up(bytes,128);
-+    b->dt_size=y+uv; b->dpb_size=9*b->dt_size;
++    b->dt_size=y+uv;
 +    b->db_pitch=b->dt_pitch=pitch;
 +    b->db_pitch_uv=b->dt_uv_pitch=pitch/2;
 +    b->db_aligned_height=rows;
@@ -524,11 +537,21 @@ index 00000000..fe2d272e
 +    b->dt_chroma_top_offset=y;
 +    b->sw_ctxt_size=RDECODE_SESSION_CONTEXT_SIZE;
 +    b->hw_ctxt_size=2304*5+(32*2+9*64*2)*128*68+8*2*2*8192+ten*8*2*4096;
++    // RadeonSI uses ADDR_SW_256B_D for VCN references. VP9 rounds the
++    // extent to 64 samples, already a whole number of tiles on both planes.
++    // Pitch is in samples, slice size in bytes. No per-slice page padding.
++    unsigned dpb_pitch=align_up(w,64);
++    unsigned dpb_y=dpb_pitch*rows*(1+ten);
++    unsigned dpb_uv=dpb_y/2;
 +    d->dpb.dpbArraySize=9;
-+    d->dpb.dpbLumaPitch=pitch; d->dpb.dpbLumaAlignedHeight=rows;
-+    d->dpb.dpbLumaAlignedSize=y;
-+    d->dpb.dpbChromaPitch=pitch/2; d->dpb.dpbChromaAlignedHeight=rows/2;
-+    d->dpb.dpbChromaAlignedSize=uv; d->dpb.dpbReserved0[0]=64;
++    d->dpb.dpbLumaPitch=dpb_pitch;
++    d->dpb.dpbLumaAlignedHeight=rows;
++    d->dpb.dpbLumaAlignedSize=dpb_y;
++    d->dpb.dpbChromaPitch=dpb_pitch/2;
++    d->dpb.dpbChromaAlignedHeight=rows/2;
++    d->dpb.dpbChromaAlignedSize=dpb_uv;
++    d->dpb.dpbReserved0[0]=64;
++    b->dpb_size=d->dpb.dpbArraySize*(dpb_y+dpb_uv);
 +    p->size[VP9_SESSION]=b->sw_ctxt_size+b->hw_ctxt_size;
 +    p->size[VP9_CREATE]=sizeof(p->create); p->size[VP9_DECODE]=sizeof(*d);
 +    p->size[VP9_DPB]=b->dpb_size; p->size[VP9_OUTPUT]=b->dt_size;
