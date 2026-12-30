@@ -1,0 +1,35 @@
+From faf81212e1eb632493e921f2b7fd6f1f66fe4fb0 Mon Sep 17 00:00:00 2001
+From: mr-Native <359225185+mr-Native@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:37:41 +0100
+Subject: [PATCH] vkd3d: allow 4096 sampler heap with padding descriptors for
+ DDI 0102
+
+---
+ libs/vkd3d/device.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index e43146e4..3259008d 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9930,7 +9930,16 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+             }
+             else
+             {
+-                return VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT;
++                /* DDI 0102+ runtimes (e.g. Agility SDK 618+) refuse device creation with
++                 * DXGI_ERROR_DRIVER_INTERNAL_ERROR when MaxSamplerDescriptorHeapSize < 4000.
++                 * Padding descriptors still pad every shader-visible sampler heap to at least
++                 * 2048 (resource.c), so quirked shaders clamping to 2047 remain in-bounds. */
++                VkDeviceSize max_size = device->device_info.descriptor_heap_properties.maxSamplerHeapSize;
++                VkDeviceSize reserved = device->device_info.descriptor_heap_properties.minSamplerHeapReservedRangeWithEmbedded;
++                VkDeviceSize useable_size = max_size > reserved ? max_size - reserved : 0;
++                uint32_t count = (uint32_t)min((VkDeviceSize)VKD3D_LARGE_SAMPLER_DESCRIPTOR_COUNT,
++                        useable_size >> device->bindless_state.sampler_size_log2);
++                return max(count, VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT);
+             }
+ 
+         default:
+-- 
+2.47.3
+
