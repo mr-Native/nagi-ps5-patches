@@ -1,0 +1,157 @@
+From a5c75fd5d19699da84479154284a2a5258fbc586 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 30 Dec 2026 23:42:59 +0100
+Subject: [PATCH] d3d11,ddi,dxvk: add cold-only non-local/RAM pressure eviction
+ from SubmitFrame and allocation retry
+
+Decouple the >95% trimMemory() cooldown (m_localEvictCooldownMs) from the
+NON_LOCAL/OS-RAM eviction cooldown (m_nonLocalEvictCooldownMs) so high
+NON_LOCAL usage cannot starve proactive cold-image eviction. Extract
+D3D11Device::MaybeRelieveMemoryPressure() (192 MiB cold batch, 2.5s
+cooldown, 5s backoff when nothing is evictable, 1s idle poll) and call it
+from both CreateResourceWithPressureRetry() (>= 256 KiB) and
+Bc250DxvkDevice::SubmitFrame() so stale menu/map textures drain even after
+loading stops. Double page-in protection and 4-in-5s thrash breaker to 60s.
+---
+ src/d3d11/d3d11_device.cpp | 58 +++++++++++++++++++++++++++++++++-----
+ src/d3d11/d3d11_device.h   |  2 ++
+ src/ddi/ddi_device.cpp     |  3 ++
+ src/dxvk/dxvk_context.cpp  |  4 +--
+ 4 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index be57c252..aa51cdaf 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -114,29 +114,73 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11Device::MaybeRelieveMemoryPressure() {
++    if (!m_dxvkDevice->isInlineExecution() || m_context == nullptr)
++      return;
++
++    uint64_t nowMs = GetTickCount64();
++    uint64_t cd = m_nonLocalEvictCooldownMs.load(std::memory_order_relaxed);
++    if (nowMs < cd)
++      return;
++
++    const auto& memProps = m_dxvkAdapter->memoryProperties();
++    for (uint32_t i = 0u; i < memProps.memoryHeapCount; i++) {
++      if (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++        continue;
++
++      DxvkMemoryStats stats = m_dxvkDevice->getMemoryStats(i);
++      VkDeviceSize nlCap = stats.osBudget ? stats.osBudget : memProps.memoryHeaps[i].size;
++      bool highNonLocal = nlCap && stats.memoryAllocated > (nlCap * 68u) / 100u;
++
++      MEMORYSTATUSEX ms = { sizeof(ms) };
++      bool lowPhysRam = GlobalMemoryStatusEx(&ms)
++        && ms.ullAvailPhys < (1536ull << 20)
++        && stats.memoryAllocated > (1024ull << 20);
++
++      if (!highNonLocal && !lowPhysRam) {
++        m_nonLocalEvictCooldownMs.store(nowMs + 1000ull, std::memory_order_relaxed);
++        return;
++      }
++
++      if (m_nonLocalEvictCooldownMs.compare_exchange_strong(
++          cd, nowMs + 2500ull, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++        m_dxvkDevice->trimMemory();
++        VkDeviceSize freed = m_context->EvictColdImagesToHostRam(
++          192ull << 20, false, DxvkHostEvictHeap::Any);
++        if (freed == 0u)
++          m_nonLocalEvictCooldownMs.store(nowMs + 5000ull, std::memory_order_relaxed);
++      }
++      return;
++    }
++  }
++
++
+   template<typename Fn>
+   HRESULT D3D11Device::CreateResourceWithPressureRetry(
+           VkDeviceSize            approxBytes,
+           BOOL                    allowPressureFlush,
+           Fn&&                    createFn) {
+-    // Only trim free chunks proactively; never stall the GPU with synchronous host-swap
+-    // eviction inside the OS VRAM/GTT budget. Host swap runs strictly on real OOM below.
++    // Trim free chunks proactively and, under sustained NON_LOCAL or OS RAM pressure,
++    // page out strictly cold (age >= 30s, seq >= 120, un-bound, thrash-protected) images
++    // so stale menu/map textures cannot crowd out active gameplay in shared memory.
+     if (m_dxvkDevice->isInlineExecution() && allowPressureFlush) {
+       const auto& memProps = m_dxvkAdapter->memoryProperties();
++      uint64_t nowMs = GetTickCount64();
++
+       for (uint32_t i = 0u; i < memProps.memoryHeapCount; i++) {
+         DxvkMemoryStats stats = m_dxvkDevice->getMemoryStats(i);
+         VkDeviceSize cap = stats.osBudget ? stats.osBudget : memProps.memoryHeaps[i].size;
+         if (cap && stats.memoryAllocated > (cap * 95u) / 100u) {
+-          uint64_t nowMs = GetTickCount64();
+-          auto& cooldown = (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+-            ? m_localEvictCooldownMs : m_nonLocalEvictCooldownMs;
+-          if (nowMs >= cooldown.load(std::memory_order_relaxed)) {
++          if (nowMs >= m_localEvictCooldownMs.load(std::memory_order_relaxed)) {
+             m_dxvkDevice->trimMemory();
+-            cooldown.store(nowMs + 2000ull, std::memory_order_relaxed);
++            m_localEvictCooldownMs.store(nowMs + 2000ull, std::memory_order_relaxed);
+           }
+           break;
+         }
+       }
++
++      if (approxBytes >= (256u << 10))
++        MaybeRelieveMemoryPressure();
+     }
+ 
+     try {
+diff --git a/src/d3d11/d3d11_device.h b/src/d3d11/d3d11_device.h
+index 968a4538..ce26352f 100644
+--- a/src/d3d11/d3d11_device.h
++++ b/src/d3d11/d3d11_device.h
+@@ -517,6 +517,8 @@ namespace dxvk {
+ 
+       return barrierControl;
+     }
++
++    void MaybeRelieveMemoryPressure();
+     
+   private:
+     
+diff --git a/src/ddi/ddi_device.cpp b/src/ddi/ddi_device.cpp
+index 3c281697..34147c6d 100644
+--- a/src/ddi/ddi_device.cpp
++++ b/src/ddi/ddi_device.cpp
+@@ -1832,6 +1832,9 @@ namespace dxvk::ddi {
+     // dxvk.compilePipelinesOnWorkers, workers compile both, and only their failures are queued here.
+     CompileDeferred(DxvkDeferredScope::All);
+ 
++    if (m_device != nullptr)
++      m_device->MaybeRelieveMemoryPressure();
++
+     m_presentThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+     m_lastPresent.store(dxvk::high_resolution_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+ 
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index cae8095f..4b522d07 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -11825,14 +11825,14 @@ namespace dxvk {
+ 
+     uint64_t pageInNowMs = DxvkPagedResource::currentUseTimeMs();
+     image->touchUseSeq();
+-    image->protectFromEvictionMs(pageInNowMs, 30000ull);
++    image->protectFromEvictionMs(pageInNowMs, 60000ull);
+     {
+       uint64_t winStart = g_pageInWindowStartMs.load(std::memory_order_relaxed);
+       if (pageInNowMs < winStart || (pageInNowMs - winStart) > 5000ull) {
+         g_pageInWindowStartMs.store(pageInNowMs, std::memory_order_relaxed);
+         g_pageInWindowCount.store(1u, std::memory_order_relaxed);
+       } else if (g_pageInWindowCount.fetch_add(1u, std::memory_order_relaxed) + 1u >= 4u) {
+-        g_suppressNonOomEvictUntilMs.store(pageInNowMs + 30000ull, std::memory_order_relaxed);
++        g_suppressNonOomEvictUntilMs.store(pageInNowMs + 60000ull, std::memory_order_relaxed);
+       }
+     }
+     this->endCurrentPass(true);
+-- 
+2.47.3
+
