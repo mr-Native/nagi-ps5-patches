@@ -1,0 +1,245 @@
+From 8bca54f86c834ec53e6138582d5e95ba7708a75f Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 30 Dec 2026 20:54:18 +0100
+Subject: [PATCH] dxvk: eliminate host-swap thrashing and RAM cache bloat
+
+---
+ src/d3d11/d3d11_device.cpp | 26 +++++++-----------
+ src/dxvk/dxvk_context.cpp  | 55 ++++++++++++++++++++------------------
+ src/dxvk/dxvk_image.h      | 11 +++++++-
+ src/dxvk/dxvk_memory.cpp   | 18 ++++++++++++-
+ src/dxvk/dxvk_memory.h     |  2 +-
+ 5 files changed, 66 insertions(+), 46 deletions(-)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 263f89ef..93353bc2 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -119,30 +119,22 @@ namespace dxvk {
+           VkDeviceSize            approxBytes,
+           BOOL                    allowPressureFlush,
+           Fn&&                    createFn) {
++    // Only trim free chunks proactively; never stall the GPU with synchronous host-swap
++    // eviction inside the OS VRAM/GTT budget. Host swap runs strictly on real OOM below.
+     if (m_dxvkDevice->isInlineExecution() && allowPressureFlush) {
+       const auto& memProps = m_dxvkAdapter->memoryProperties();
+       for (uint32_t i = 0u; i < memProps.memoryHeapCount; i++) {
+-        bool isLocal = (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+-        uint32_t softPct = isLocal ? 96u : 92u;
+-        uint32_t urgentPct = isLocal ? 99u : 96u;
+-        auto& cooldown = isLocal ? m_localEvictCooldownMs : m_nonLocalEvictCooldownMs;
+-        DxvkHostEvictHeap filter = isLocal ? DxvkHostEvictHeap::LocalOnly : DxvkHostEvictHeap::NonLocalOnly;
+-
+         DxvkMemoryStats stats = m_dxvkDevice->getMemoryStats(i);
+         VkDeviceSize cap = stats.osBudget ? stats.osBudget : memProps.memoryHeaps[i].size;
+-        if (cap && stats.memoryAllocated > (cap * softPct) / 100u) {
+-          bool urgent = stats.memoryAllocated > (cap * urgentPct) / 100u;
++        if (cap && stats.memoryAllocated > (cap * 95u) / 100u) {
+           uint64_t nowMs = GetTickCount64();
+-          uint64_t nextAllowedMs = cooldown.load(std::memory_order_relaxed);
+-          if (nowMs >= nextAllowedMs) {
+-            VkDeviceSize evictTarget = urgent ? (64ull << 20) : (32ull << 20);
+-            VkDeviceSize freed = m_context->EvictColdImagesToHostRam(evictTarget, false, filter);
+-            if (freed > 0u)
+-              cooldown.store(GetTickCount64() + (urgent ? 1500ull : 4000ull), std::memory_order_relaxed);
+-            else
+-              cooldown.store(GetTickCount64() + 3000ull, std::memory_order_relaxed);
+-            break;
++          auto& cooldown = (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++            ? m_localEvictCooldownMs : m_nonLocalEvictCooldownMs;
++          if (nowMs >= cooldown.load(std::memory_order_relaxed)) {
++            m_dxvkDevice->trimMemory();
++            cooldown.store(nowMs + 2000ull, std::memory_order_relaxed);
+           }
++          break;
+         }
+       }
+     }
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index d49d7d47..cae8095f 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -11504,6 +11504,10 @@ namespace dxvk {
+   }
+ 
+ 
++  static std::atomic<uint64_t> g_suppressNonOomEvictUntilMs = { 0u };
++  static std::atomic<uint64_t> g_pageInWindowStartMs        = { 0u };
++  static std::atomic<uint32_t> g_pageInWindowCount          = { 0u };
++
+   VkDeviceSize DxvkContext::evictColdImagesToHostRam(
+           VkDeviceSize              targetBytes,
+           bool                      emergency,
+@@ -11553,31 +11557,18 @@ namespace dxvk {
+ 
+     uint64_t nowSeq = DxvkPagedResource::currentUseSeq();
+     uint64_t nowMs  = DxvkPagedResource::currentUseTimeMs();
+-    bool highPressure = emergency;
+-    const auto& memProps = m_device->adapter()->memoryProperties();
+-    for (uint32_t h = 0u; h < memProps.memoryHeapCount; h++) {
+-      bool isLocalHeap = (memProps.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+-      if (heapFilter == DxvkHostEvictHeap::NonLocalOnly && isLocalHeap)
+-        continue;
+-      if (heapFilter == DxvkHostEvictHeap::LocalOnly && !isLocalHeap)
+-        continue;
+-
+-      DxvkMemoryStats st = m_device->getMemoryStats(h);
+-      VkDeviceSize cap = st.osBudget ? st.osBudget : memProps.memoryHeaps[h].size;
+-      uint32_t highPct = isLocalHeap ? 98u : 94u;
+-      if (cap && st.memoryAllocated > (cap * highPct) / 100u)
+-        highPressure = true;
+-    }
++    if (!emergency && nowMs < g_suppressNonOomEvictUntilMs.load(std::memory_order_relaxed))
++      return 0u;
+ 
+     std::vector<DxvkHostEvictionCandidate> eligible;
+     eligible.reserve(candidates.size());
+     VkDeviceSize eligibleBytes = 0u;
+ 
+     if (!emergency) {
+-      uint64_t minAgeMs  = highPressure ? 10000ull : 20000ull;
+-      uint64_t minAgeSeq = highPressure ? 40ull    : 80ull;
++      constexpr uint64_t minAgeMs  = 30000ull;
++      constexpr uint64_t minAgeSeq = 120ull;
+       for (const auto& c : candidates) {
+-        if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++        if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost() || c.image->isEvictionProtected(nowMs))
+           continue;
+         uint64_t ageMs  = (nowMs >= c.lastUseMs) ? (nowMs - c.lastUseMs) : 0ull;
+         uint64_t ageSeq = (nowSeq >= c.lastUseSeq) ? (nowSeq - c.lastUseSeq) : 0ull;
+@@ -11586,26 +11577,27 @@ namespace dxvk {
+         eligibleBytes += c.size;
+         eligible.push_back(c);
+       }
+-      if (eligible.empty() || eligibleBytes < (8ull << 20))
++      if (eligible.empty() || eligibleBytes < (16ull << 20))
+         return 0u;
+     } else {
+-      std::unordered_set<const DxvkImage*> picked;
+       for (const auto& c : candidates) {
+-        if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++        if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost() || c.image->isEvictionProtected(nowMs))
+           continue;
+         uint64_t ageMs = (nowMs >= c.lastUseMs) ? (nowMs - c.lastUseMs) : 0ull;
+-        if (ageMs < 1000ull)
++        if (ageMs < 3000ull)
+           continue;
+-        picked.insert(c.image.ptr());
+         eligibleBytes += c.size;
+         eligible.push_back(c);
+       }
+-      VkDeviceSize emergencyFloor = std::min<VkDeviceSize>(targetBytes, 32ull << 20);
+-      if (eligibleBytes < emergencyFloor) {
++      if (eligible.empty()) {
++        // Last-resort OOM fallback: still never evict textures touched in the last 1.5s.
+         for (const auto& c : candidates) {
+           if (eligibleBytes >= targetBytes)
+             break;
+-          if (picked.count(c.image.ptr()) || boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++          if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
++            continue;
++          uint64_t ageMs = (nowMs >= c.lastUseMs) ? (nowMs - c.lastUseMs) : 0ull;
++          if (ageMs < 1500ull)
+             continue;
+           eligibleBytes += c.size;
+           eligible.push_back(c);
+@@ -11831,7 +11823,18 @@ namespace dxvk {
+     if (likely(!image || !image->isPagedOut()))
+       return;
+ 
++    uint64_t pageInNowMs = DxvkPagedResource::currentUseTimeMs();
+     image->touchUseSeq();
++    image->protectFromEvictionMs(pageInNowMs, 30000ull);
++    {
++      uint64_t winStart = g_pageInWindowStartMs.load(std::memory_order_relaxed);
++      if (pageInNowMs < winStart || (pageInNowMs - winStart) > 5000ull) {
++        g_pageInWindowStartMs.store(pageInNowMs, std::memory_order_relaxed);
++        g_pageInWindowCount.store(1u, std::memory_order_relaxed);
++      } else if (g_pageInWindowCount.fetch_add(1u, std::memory_order_relaxed) + 1u >= 4u) {
++        g_suppressNonOomEvictUntilMs.store(pageInNowMs + 30000ull, std::memory_order_relaxed);
++      }
++    }
+     this->endCurrentPass(true);
+ 
+     VkDeviceSize approxBytes = std::max<VkDeviceSize>(image->hostBackupSize(), 4ull << 20);
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index ea9a35a4..4cab253f 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -732,6 +732,14 @@ namespace dxvk {
+ 
+     bool canEvictToHost() const;
+ 
++    void protectFromEvictionMs(uint64_t nowMs, uint64_t durationMs) {
++      m_pageInProtectUntilMs.store(nowMs + durationMs, std::memory_order_relaxed);
++    }
++
++    bool isEvictionProtected(uint64_t nowMs) const {
++      return nowMs < m_pageInProtectUntilMs.load(std::memory_order_relaxed);
++    }
++
+     void evictStorageToHost(
+             uint64_t                    swapOffset,
+             VkDeviceSize                size,
+@@ -923,7 +931,8 @@ namespace dxvk {
+     Rc<DxvkResourceAllocation>  m_storage     = nullptr;
+ 
+     DxvkImageHostBackup         m_hostBackup;
+-    std::atomic<bool>           m_pagedOut    = { false };
++    std::atomic<bool>           m_pagedOut             = { false };
++    std::atomic<uint64_t>       m_pageInProtectUntilMs = { 0u };
+ 
+     small_vector<VkFormat, 4>   m_viewFormats;
+ 
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 45ccad55..23656587 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -3451,7 +3451,7 @@ namespace dxvk {
+       FILE_SHARE_READ | FILE_SHARE_DELETE,
+       nullptr,
+       CREATE_ALWAYS,
+-      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS,
++      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS,
+       nullptr);
+     if (h == INVALID_HANDLE_VALUE) {
+       m_disabled = true;
+@@ -3518,6 +3518,22 @@ namespace dxvk {
+     }
+     m_freeBlocks.insert(it, merged);
+ 
++    if (m_liveBytes.load(std::memory_order_relaxed) == 0u) {
++      m_freeBlocks.clear();
++      m_fileEnd = 0u;
++#ifdef _WIN32
++      if (m_handle) {
++        LARGE_INTEGER eof = {};
++        if (SetFilePointerEx(reinterpret_cast<HANDLE>(m_handle), eof, nullptr, FILE_BEGIN))
++          SetEndOfFile(reinterpret_cast<HANDLE>(m_handle));
++      }
++#else
++      if (m_fd >= 0)
++        ::ftruncate(m_fd, 0);
++#endif
++      return;
++    }
++
+     if (!m_freeBlocks.empty() && m_freeBlocks.back().offset + m_freeBlocks.back().size == m_fileEnd) {
+       m_fileEnd = m_freeBlocks.back().offset;
+       m_freeBlocks.pop_back();
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index 2cb462d3..73248236 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -26,7 +26,7 @@ namespace dxvk {
+   public:
+ 
+     static constexpr uint64_t InvalidOffset = ~0ull;
+-    static constexpr uint64_t MaxSwapBytes  = 24ull << 30;
++    static constexpr uint64_t MaxSwapBytes  = 4ull  << 30;
+     static constexpr uint64_t MinFreeDisk   = 2ull  << 30;
+ 
+     DxvkHostSwapFile() = default;
+-- 
+2.47.3
+
