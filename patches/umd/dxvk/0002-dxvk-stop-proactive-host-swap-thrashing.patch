@@ -1,0 +1,70 @@
+From e4f5e10f6b849b7426e5923d71b2e5fb88d4396d Mon Sep 17 00:00:00 2001
+From: mr-Native <noreply@pswloader.local>
+Date: Wed, 30 Dec 2026 15:44:32 +0100
+Subject: [PATCH] dxvk: stop proactive host-swap thrashing inside OS VRAM
+ budget
+
+---
+ src/d3d11/d3d11_device.cpp | 12 ++++++------
+ src/dxvk/dxvk_context.cpp  |  6 +++---
+ 2 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index eedf3ae7..263f89ef 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -123,8 +123,8 @@ namespace dxvk {
+       const auto& memProps = m_dxvkAdapter->memoryProperties();
+       for (uint32_t i = 0u; i < memProps.memoryHeapCount; i++) {
+         bool isLocal = (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+-        uint32_t softPct = isLocal ? 88u : 80u;
+-        uint32_t urgentPct = isLocal ? 94u : 88u;
++        uint32_t softPct = isLocal ? 96u : 92u;
++        uint32_t urgentPct = isLocal ? 99u : 96u;
+         auto& cooldown = isLocal ? m_localEvictCooldownMs : m_nonLocalEvictCooldownMs;
+         DxvkHostEvictHeap filter = isLocal ? DxvkHostEvictHeap::LocalOnly : DxvkHostEvictHeap::NonLocalOnly;
+ 
+@@ -135,12 +135,12 @@ namespace dxvk {
+           uint64_t nowMs = GetTickCount64();
+           uint64_t nextAllowedMs = cooldown.load(std::memory_order_relaxed);
+           if (nowMs >= nextAllowedMs) {
+-            VkDeviceSize evictTarget = urgent ? (256ull << 20) : (128ull << 20);
+-            VkDeviceSize freed = m_context->EvictColdImagesToHostRam(evictTarget, urgent, filter);
++            VkDeviceSize evictTarget = urgent ? (64ull << 20) : (32ull << 20);
++            VkDeviceSize freed = m_context->EvictColdImagesToHostRam(evictTarget, false, filter);
+             if (freed > 0u)
+-              cooldown.store(GetTickCount64() + (urgent ? 150ull : 500ull), std::memory_order_relaxed);
++              cooldown.store(GetTickCount64() + (urgent ? 1500ull : 4000ull), std::memory_order_relaxed);
+             else
+-              cooldown.store(GetTickCount64() + 500ull, std::memory_order_relaxed);
++              cooldown.store(GetTickCount64() + 3000ull, std::memory_order_relaxed);
+             break;
+           }
+         }
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 237b93de..d49d7d47 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -11564,7 +11564,7 @@ namespace dxvk {
+ 
+       DxvkMemoryStats st = m_device->getMemoryStats(h);
+       VkDeviceSize cap = st.osBudget ? st.osBudget : memProps.memoryHeaps[h].size;
+-      uint32_t highPct = isLocalHeap ? 97u : 90u;
++      uint32_t highPct = isLocalHeap ? 98u : 94u;
+       if (cap && st.memoryAllocated > (cap * highPct) / 100u)
+         highPressure = true;
+     }
+@@ -11574,8 +11574,8 @@ namespace dxvk {
+     VkDeviceSize eligibleBytes = 0u;
+ 
+     if (!emergency) {
+-      uint64_t minAgeMs  = highPressure ? 6000ull : 15000ull;
+-      uint64_t minAgeSeq = highPressure ? 20ull   : 60ull;
++      uint64_t minAgeMs  = highPressure ? 10000ull : 20000ull;
++      uint64_t minAgeSeq = highPressure ? 40ull    : 80ull;
+       for (const auto& c : candidates) {
+         if (boundImages.count(c.image.ptr()) || !c.image->canEvictToHost())
+           continue;
+-- 
+2.47.3
+
