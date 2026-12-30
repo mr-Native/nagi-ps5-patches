@@ -1,0 +1,110 @@
+From 34cc6f92b74d9f3cf592bd6204f39987cb25ff39 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 30 Dec 2026 16:20:45 +0100
+Subject: [PATCH] dxvk: fix m_resourceMap UAF when resource constructor throws
+ OOM
+
+Register DxvkImage and DxvkBuffer in m_resourceMap only after storage
+allocation/import succeeds, and unregister defensively in
+~DxvkPagedResource(). Prevents dangling pointers left in m_resourceMap
+when allocateStorage() throws during map transitions, which caused
+collectHostEvictionCandidates() -> tryAcquire() to AV (0xC0000005).
+---
+ src/dxvk/dxvk_buffer.cpp | 6 ++----
+ src/dxvk/dxvk_image.cpp  | 6 ++----
+ src/dxvk/dxvk_sparse.cpp | 3 ++-
+ 3 files changed, 6 insertions(+), 9 deletions(-)
+
+diff --git a/src/dxvk/dxvk_buffer.cpp b/src/dxvk/dxvk_buffer.cpp
+index 20abdb76..b97ddec9 100644
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -17,8 +17,6 @@ namespace dxvk {
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+     m_sharingMode   (device->getSharingMode()),
+     m_info          (createInfo) {
+-    m_allocator->registerResource(this);
+-
+     // Assign debug name to buffer
+     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
+       m_debugName = createDebugName(createInfo.debugName);
+@@ -37,6 +35,7 @@ namespace dxvk {
+ 
+     // Create and assign actual buffer resource
+     assignStorage(allocateStorage());
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+@@ -53,8 +52,6 @@ namespace dxvk {
+     m_sharingMode   (device->getSharingMode()),
+     m_info          (createInfo),
+     m_stableAddress (true) {
+-    m_allocator->registerResource(this);
+-
+     // bc250 (BD-379): imported memory is not the buffer's to keep
+     m_info.dedicatedStorage = false;
+     m_info.retainedStorages = 0u;
+@@ -69,6 +66,7 @@ namespace dxvk {
+     m_sharingMode.fill(info);
+ 
+     assignStorage(allocator.importBufferResource(info, allocationInfo, importInfo));
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index edf0c6ec..2cb038e8 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -131,8 +131,6 @@ namespace dxvk {
+     m_memoryFlags   (memFlags),
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+     m_info          (createInfo) {
+-    m_allocator->registerResource(this);
+-
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+     m_unifiedLayoutAvailable = device->features().khrUnifiedImageLayouts.unifiedImageLayouts;
+     m_hasImageViewMinLod = device->features().extImageViewMinLod.minLod != VK_FALSE;
+@@ -221,6 +219,7 @@ namespace dxvk {
+       ? m_info.initialLayout : m_info.layout;
+ 
+     assignStorage(allocateStorage());
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+@@ -237,8 +236,6 @@ namespace dxvk {
+     m_info          (createInfo),
+     m_stableAddress (true),
+     m_globalLayout  (createInfo.initialLayout) {
+-    m_allocator->registerResource(this);
+-
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+     m_hasImageViewMinLod = device->features().extImageViewMinLod.minLod != VK_FALSE;
+ 
+@@ -248,6 +245,7 @@ namespace dxvk {
+ 
+     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
+     assignStorage(m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle));
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_sparse.cpp b/src/dxvk/dxvk_sparse.cpp
+index a9317ef3..edbe5b7f 100644
+--- a/src/dxvk/dxvk_sparse.cpp
++++ b/src/dxvk/dxvk_sparse.cpp
+@@ -36,7 +36,8 @@ namespace dxvk {
+ 
+ 
+   DxvkPagedResource::~DxvkPagedResource() {
+-
++    if (m_allocator)
++      m_allocator->unregisterResource(this);
+   }
+ 
+ 
+-- 
+2.47.3
+
