@@ -1,0 +1,28 @@
+From a61fa9a5e81cb38889a62b3a58b0e5de4c3c14e5 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Wed, 30 Dec 2026 21:08:21 +0100
+Subject: [PATCH] dxvk: cap emergency eviction batch to 64-128 MiB
+
+---
+ src/d3d11/d3d11_device.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 93353bc2..be57c252 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -148,9 +148,9 @@ namespace dxvk {
+       }
+ 
+       FlushPendingWorkOnMemoryPressure(0u, true);
+-      VkDeviceSize evictTarget = std::max<VkDeviceSize>(256ull << 20, approxBytes * 4u);
++      VkDeviceSize evictTarget = std::clamp<VkDeviceSize>(approxBytes * 2u, 64ull << 20, 128ull << 20);
+       VkDeviceSize freed = m_context->EvictColdImagesToHostRam(evictTarget, true, DxvkHostEvictHeap::NonLocalOnly);
+-      if (freed < std::max<VkDeviceSize>(32ull << 20, approxBytes))
++      if (freed < std::min<VkDeviceSize>(32ull << 20, std::max<VkDeviceSize>(16ull << 20, approxBytes)))
+         m_context->EvictColdImagesToHostRam(evictTarget, true, DxvkHostEvictHeap::Any);
+ 
+       try {
+-- 
+2.47.3
+
