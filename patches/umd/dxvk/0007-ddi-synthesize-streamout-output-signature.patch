@@ -1,0 +1,101 @@
+From e3c7b19fbeaefe76171634326a9dc819e606bc8c Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Thu, 31 Dec 2026 02:24:05 +0100
+Subject: [PATCH] ddi: synthesize output signature from gs_5_0 declarations for
+ stream-output shaders
+
+When CreateGeometryShaderWithStreamOutput delivers a geometry shader with
+an empty output signature (e.g. D3D11_SO_NO_RASTERIZED_STREAM), building an
+empty OSG5/OSGN chunk caused stream-output resolution to fail with
+E_INVALIDARG, which the DDI shell turned into D3DDDIERR_DEVICEREMOVED
+(killing Overwatch 2 ~12 s after startup). Synthesize OSG5/OSGN entries
+from dcl_output/dcl_output_sgv/dcl_output_siv declarations inside the
+program chunk.
+---
+ src/ddi/ddi_shader.cpp | 54 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/src/ddi/ddi_shader.cpp b/src/ddi/ddi_shader.cpp
+index 403300c5..c20f1fdc 100644
+--- a/src/ddi/ddi_shader.cpp
++++ b/src/ddi/ddi_shader.cpp
+@@ -242,6 +242,44 @@ namespace dxvk::ddi {
+   }
+ 
+ 
++  // When CreateGeometryShaderWithStreamOutput receives a geometry shader with an empty output signature
++  // (common with D3D11_SO_NO_RASTERIZED_STREAM), synthesize OSG5/OSGN directly from the program's own
++  // dcl_output/dcl_output_sgv/dcl_output_siv declarations so stream-output entries resolve accurately.
++  static void SynthesizeOutputSignature(
++    const std::vector<uint8_t>&                     ProgramChunk,
++          std::vector<BC250_DXVK_SIGNATURE_ENTRY>&  Entries) {
++    Entries.clear();
++    dxbc_spv::dxbc::Parser parser(dxbc_spv::util::ByteReader(ProgramChunk.data(), ProgramChunk.size()));
++    uint32_t stream = 0u;
++
++    while (parser) {
++      auto op = parser.parseInstruction();
++      if (!op)
++        break;
++      if (!op.getDstCount())
++        continue;
++
++      auto opCode = op.getOpToken().getOpCode();
++      const auto& dst = op.getDst(0u);
++
++      if (opCode == OpCode::eDclStream && dst.getRegisterType() == RegisterType::eStream) {
++        stream = dst.getIndex(0u);
++      } else if ((opCode == OpCode::eDclOutput || opCode == OpCode::eDclOutputSgv || opCode == OpCode::eDclOutputSiv)
++              && dst.getRegisterType() == RegisterType::eOutput && dst.getIndexDimensions()) {
++        BC250_DXVK_SIGNATURE_ENTRY e = { };
++        e.SystemValue   = (opCode != OpCode::eDclOutput && op.getImmCount() > 0u)
++          ? op.getImm(0u).getImmediate<uint32_t>(0u) : 0u;
++        e.Register      = dst.getIndex(dst.getIndexDimensions() - 1u);
++        e.Mask          = BYTE(uint8_t(dst.getWriteMask()) & 0xfu);
++        e.Stream        = BYTE(stream);
++        e.ComponentType = 3u;
++        e.MinPrecision  = 0u;
++        Entries.push_back(e);
++      }
++    }
++  }
++
++
+   // vs_4_0 with a single ret: version token, length token, instruction
+   static const UINT EmptyVertexProgram[] = { 0x00010040u, 3u, 0x0100003eu };
+ 
+@@ -295,10 +333,18 @@ namespace dxvk::ddi {
+     std::memcpy(&code[4], &codeSize, 4u);
+     std::memcpy(&code[8], pCode, codeSize);
+ 
+-    // Streams of a gs_5_0 output signature, unless the shell passed them (ENTRY2 from a runtime that fills it)
++    // Streams of a gs_5_0 output signature, unless the shell passed them (ENTRY2 from a runtime that fills it).
++    // When a stream-output GS arrives with an empty output signature (e.g. D3D11_SO_NO_RASTERIZED_STREAM),
++    // synthesize OSG5/OSGN directly from the shader's own output declarations.
+     std::vector<BC250_DXVK_SIGNATURE_ENTRY> streamOutputs;
+ 
+-    if (hasStreams && output.NumEntries && std::none_of(output.Entries, output.Entries + output.NumEntries,
++    if (pDesc->StreamOutput && !output.NumEntries && programType == ProgramGeometry) {
++      SynthesizeOutputSignature(code, streamOutputs);
++      if (!streamOutputs.empty()) {
++        output.Entries = streamOutputs.data();
++        output.NumEntries = UINT(streamOutputs.size());
++      }
++    } else if (hasStreams && output.NumEntries && std::none_of(output.Entries, output.Entries + output.NumEntries,
+         [] (const BC250_DXVK_SIGNATURE_ENTRY& e) { return e.Stream != 0u; })) {
+       streamOutputs.assign(output.Entries, output.Entries + output.NumEntries);
+       DeriveOutputStreams(code, streamOutputs);
+@@ -382,7 +428,9 @@ namespace dxvk::ddi {
+ 
+           if (match == outputNames.end()) {
+             Logger::err(str::format("amdgpu_wddm_dxvk: Stream output register ", e.RegisterIndex,
+-              " not in output signature"));
++              " not in output signature (prog=", programType, " maj=", major,
++              " out=", output.NumEntries, " stream=", uint32_t(e.Stream),
++              " mask=", uint32_t(e.RegisterMask), ")"));
+             return E_INVALIDARG;
+           }
+ 
+-- 
+2.47.3
+
