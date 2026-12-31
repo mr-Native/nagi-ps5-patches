@@ -1,0 +1,13 @@
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+index 4a7d19e5e19..97811d034e5 100644
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -294,7 +294,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
+                   total_size -= (256ull << 20);
+                MEMORYSTATUSEX mem_status = { .dwLength = sizeof(mem_status) };
+                if (GlobalMemoryStatusEx(&mem_status) &&
+-                   (mem_status.ullAvailPageFile < (256ull << 20) + alloc_size || mem_status.ullAvailPhys < (64ull << 20))) {
++                   mem_status.ullAvailPageFile < (256ull << 20) + alloc_size) {
+                   result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                   goto fail;
+                }
