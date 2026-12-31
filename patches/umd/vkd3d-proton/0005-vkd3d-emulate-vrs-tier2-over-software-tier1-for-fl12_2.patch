@@ -1,0 +1,107 @@
+From 4016a812c043b8488666afc83dd1ce8c364c227d Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Thu, 31 Dec 2026 02:54:15 +0100
+Subject: [PATCH] vkd3d: emulate VRS Tier 2 over software-only Tier 1 for FL
+ 12_2
+
+---
+ libs/vkd3d/device.c             | 33 ++++++++++++++++++++-------------
+ libs/vkd3d/device_workarounds.c |  7 +++++--
+ 2 files changed, 25 insertions(+), 15 deletions(-)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 3259008d..aafe3d10 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -1014,6 +1014,15 @@ bool d3d12_device_supports_variable_shading_rate_tier_1(struct d3d12_device *dev
+             (device->vk_info.device_limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_2_BIT);
+ }
+ 
++static bool d3d12_device_uses_emulated_vrs_tier_2(struct d3d12_device *device)
++{
++    /* Only emulate Tier 2 when no native hardware VRS is present (e.g. none, noop stub,
++     * or software-only Tier 1 which otherwise blocks DX12 Ultimate / FL 12_2). */
++    return !d3d12_device_supports_variable_shading_rate_tier_2(device) &&
++            device->device_info.bc250_vrs_mode != BC250_VRS_MODE_NATIVE_HW &&
++            d3d12_device_allow_emulated_vrs_tier_2(device);
++}
++
+ UINT d3d12_determine_shading_rate_image_tile_size(struct d3d12_device *device)
+ {
+     VkExtent2D min_texel_size = device->device_info.fragment_shading_rate_properties.minFragmentShadingRateAttachmentTexelSize;
+@@ -1032,7 +1041,7 @@ UINT d3d12_determine_shading_rate_image_tile_size(struct d3d12_device *device)
+     }
+ 
+     /* No valid D3D12 tile size. If using emulated 1x1 VRS Tier 2, report 8 (valid spec value). */
+-    if (!d3d12_device_supports_variable_shading_rate_tier_1(device) &&
++    if (device->device_info.bc250_vrs_mode != BC250_VRS_MODE_NATIVE_HW &&
+             d3d12_device_allow_emulated_vrs_tier_2(device))
+         return 8;
+     return 0;
+@@ -1059,18 +1068,16 @@ bool d3d12_device_supports_variable_shading_rate_tier_2(struct d3d12_device *dev
+ 
+ static D3D12_VARIABLE_SHADING_RATE_TIER d3d12_device_determine_variable_shading_rate_tier(struct d3d12_device *device)
+ {
+-    if (!d3d12_device_supports_variable_shading_rate_tier_1(device))
+-    {
+-        if (d3d12_device_allow_emulated_vrs_tier_2(device))
+-            return D3D12_VARIABLE_SHADING_RATE_TIER_2;
+-        else
+-            return D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+-    }
++    if (d3d12_device_supports_variable_shading_rate_tier_2(device))
++        return D3D12_VARIABLE_SHADING_RATE_TIER_2;
++
++    if (d3d12_device_uses_emulated_vrs_tier_2(device))
++        return D3D12_VARIABLE_SHADING_RATE_TIER_2;
+ 
+-    if (!d3d12_device_supports_variable_shading_rate_tier_2(device))
+-        return D3D12_VARIABLE_SHADING_RATE_TIER_1;
++    if (!d3d12_device_supports_variable_shading_rate_tier_1(device))
++        return D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+ 
+-    return D3D12_VARIABLE_SHADING_RATE_TIER_2;
++    return D3D12_VARIABLE_SHADING_RATE_TIER_1;
+ }
+ 
+ static const struct
+@@ -1098,8 +1105,8 @@ static bool d3d12_device_determine_additional_shading_rates_supported(struct d3d
+     if (d3d12_device_determine_variable_shading_rate_tier(device) == D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+         return false;
+ 
+-    if (!d3d12_device_supports_variable_shading_rate_tier_1(device))
+-        return d3d12_device_allow_emulated_vrs_tier_2(device);
++    if (d3d12_device_uses_emulated_vrs_tier_2(device))
++        return true;
+ 
+     if ((vr = VK_CALL(vkGetPhysicalDeviceFragmentShadingRatesKHR(physical_device, &fragment_shading_rate_count, NULL))) < 0)
+     {
+diff --git a/libs/vkd3d/device_workarounds.c b/libs/vkd3d/device_workarounds.c
+index 6712bd53..b1efddd7 100644
+--- a/libs/vkd3d/device_workarounds.c
++++ b/libs/vkd3d/device_workarounds.c
+@@ -20,6 +20,7 @@
+ 
+ #include "vkd3d_private.h"
+ #include "vkd3d_platform.h"
++#include "vkd3d_bc250_vrs.h"
+ #include "profile_file.h"
+ 
+ bool vkd3d_debug_control_is_test_suite(void);
+@@ -824,9 +825,11 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
+     /* Have a local copy of this since we may need to apply per-device workarounds in shader compiler. */
+     device->workarounds.quirks = vkd3d_shader_quirk_info_template;
+ 
+-    /* If we're faking VRS tier 1, we need to just nop out everything about primitive shading rate. */
++    /* If we're emulating VRS Tier 2 without native HW VRS (none, noop stub, or SW Tier 1),
++     * nop out primitive shading rate outputs cleanly. */
+     if (d3d12_device_allow_emulated_vrs_tier_2(device) &&
+-        !d3d12_device_supports_variable_shading_rate_tier_1(device))
++        device->device_info.bc250_vrs_mode != BC250_VRS_MODE_NATIVE_HW &&
++        !d3d12_device_supports_variable_shading_rate_tier_2(device))
+     {
+         device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_IGNORE_PRIMITIVE_SHADING_RATE;
+     }
+-- 
+2.47.3
+
