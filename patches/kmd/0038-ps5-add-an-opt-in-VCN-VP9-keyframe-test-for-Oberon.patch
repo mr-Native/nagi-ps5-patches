@@ -1,0 +1,1708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HSgod <59364907+HSgod@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:58:31 +0100
+Subject: [PATCH] ps5: add an opt-in VCN VP9 keyframe test for Oberon
+
+Submit one fixed 640x360 keyframe and compare the visible NV12 bytes with a known FFmpeg decode. Hardware validation is pending.
+
+diff --git a/driver/kmd/bc250kmd_escape.h b/driver/kmd/bc250kmd_escape.h
+index fc1f989b..de5db4a9 100644
+--- a/driver/kmd/bc250kmd_escape.h
++++ b/driver/kmd/bc250kmd_escape.h
+@@ -2215,6 +2215,10 @@ typedef char BC250_ESCAPE_CEC_SIZE_CHECK[(sizeof(BC250_ESCAPE_CEC) == 128) ? 1 :
+ #define BC250_VCN_OP_SESSION_INIT 2u
+ #define BC250_VCN_OP_ENCODE 3u
+ #define BC250_VCN_OP_SESSION_CLOSE 4u
++// Local diagnostic ABI. Only present in explicitly opted-in PS5 builds.
++#define BC250_VCN_OP_TRIAL 5u
++#define BC250_VCN_CAP_TRIAL (1u << 16)
++#define BC250_VCN_TRIAL_COOKIE 0x39505654u
+ 
+ #define BC250_VCN_CAP_SUPPORTED (1u << 0)
+ #define BC250_VCN_CAP_ENABLED   (1u << 1)
+diff --git a/driver/kmd/display.c b/driver/kmd/display.c
+index 3a962daa..62f6b3dc 100644
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -883,6 +883,10 @@ NTSTATUS Bc250Escape(_In_ const HANDLE hAdapter, _In_ const DXGKARG_ESCAPE* Esca
+     }
+     if (data->Command == BC250_ESCAPE_RUN_VCN) {
+         if (Escape->PrivateDriverDataSize != sizeof(BC250_ESCAPE_VCN)) return STATUS_INVALID_PARAMETER;
++#ifdef BC250_PS5_VP9_TRIAL
++        if (((BC250_ESCAPE_VCN*)data)->Op == BC250_VCN_OP_TRIAL &&
++            (KeGetCurrentIrql() != PASSIVE_LEVEL || !CallerIsAdmin())) return STATUS_ACCESS_DENIED;
++#endif
+         VcnEscape(device,(BC250_ESCAPE_VCN*)data,Escape->Flags.Value);
+         return STATUS_SUCCESS; // typed operation status is in the reply
+     }
+diff --git a/driver/kmd/test/vcn_trial_test.c b/driver/kmd/test/vcn_trial_test.c
+new file mode 100644
+index 00000000..36a45959
+--- /dev/null
++++ b/driver/kmd/test/vcn_trial_test.c
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: MIT
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <assert.h>
++#include "vcn_hw.h"
++#include "vcn_vp9_trial.h"
++static struct vp9_trial t;
++static uint8_t input[1024*1024],output[640*540];
++#ifdef BC250_PS5_VP9_TRIAL
++struct mock {
++    uint32_t ptr, writes, delays, stall, barriers;
++    uint32_t *fence;
++};
++static uint32_t read_reg(void *ctx,uint32_t reg)
++{
++    assert(reg==VCN_REG_UVD_RBC_RB_RPTR || reg==VCN_REG_UVD_RBC_RB_WPTR);
++    return ((struct mock*)ctx)->ptr;
++}
++static void write_reg(void *ctx,uint32_t reg,uint32_t value)
++{
++    struct mock *m=ctx;
++    assert(reg==VCN_REG_UVD_RBC_RB_WPTR);
++    assert(value==((m->ptr+32)&(VCN_DEC_RING_SIZE/4-1)));
++    assert(m->barriers==m->writes*2+1);
++    m->ptr=value;
++    if (++m->writes!=m->stall) *m->fence=m->writes;
++}
++static void delay(void *ctx,uint32_t ms){ ((struct mock*)ctx)->delays+=ms; }
++static void barrier(void *ctx){ ((struct mock*)ctx)->barriers++; }
++static void test_packets(uint8_t *a)
++{
++    const struct vcn_reg_ops ops={read_reg,write_reg,NULL,delay,barrier};
++    uint32_t words[VCN_DEC_RING_SIZE/4]={0};
++    struct vcn_ring ring;
++    for(unsigned mode=0;mode<4;mode++){
++        uint32_t phase=0;
++        struct mock m={0};
++        m.stall=mode;
++        m.fence=(uint32_t*)(a+t.plan.required+512);
++        *m.fence=0;
++        vcn_ring_init(&ring,words,0,VCN_DEC_RING_SIZE,0,0);
++        ring.wptr=ring.size_dwords-16;
++        m.ptr=mode==3?0:ring.wptr;
++        int ret=vp9_run_packets(&t,a,t.used,&ring,&ops,&m,&phase);
++        if(mode==0){
++            assert(ret==VCN_OK && phase==3 && m.writes==2 && m.barriers==4);
++            for(unsigned i=0;i<32;i++){
++                assert(words[(ring.size_dwords-16+i)&ring.ptr_mask]==t.create_packet[i]);
++                assert(words[16+i]==t.decode_packet[i]);
++            }
++        }else if(mode==3)assert(ret==VCN_EBADMSG && !m.writes);
++        else assert(ret==VCN_ETIMEDOUT && phase==mode && m.writes==mode && m.delays==250);
++        *m.fence=0;
++    }
++    puts("MOCK ONLY: queue wrap, busy rejection, CREATE timeout, DECODE timeout, ordered completion PASS");
++}
++#endif
++
++int main(int argc, char **argv)
++{
++    assert(argc==2);
++    FILE *f=fopen(argv[1],"rb");
++    assert(f);
++    size_t read=fread(input,1,sizeof(input),f);
++    assert(feof(f) && read>44);
++    fclose(f);
++    uint32_t bytes=(uint32_t)read-44;
++    const uint8_t *frame=input+44;
++    const uint32_t cap=16*1024*1024;
++    uint8_t *a=malloc(cap);
++    assert(a);
++    uint64_t base=0xfffff000ull;
++    assert(vp9_stage_trial(&t,frame,bytes,a,cap,base)==VCN_OK);
++    uint32_t used=t.used;
++    assert(used<cap);
++    assert(vp9_stage_trial(&t,frame,bytes,a,used-1,base)==VCN_ENOSPC);
++    assert(!t.used);
++    assert(vp9_stage_trial(&t,frame,bytes,a,cap,1ull<<40)==VCN_EINVAL);
++    assert(vp9_stage_trial(&t,frame,bytes,a,cap,base+1)==VCN_EINVAL);
++    assert(vp9_stage_trial(&t,frame,bytes,a,used,base)==VCN_OK);
++    const struct vp9_plan *p=&t.plan;
++    // GFX1013 Addr2ComputeSurfaceInfo for this 640x360 Profile 0 frame.
++    const rvcn_dec_message_dynamic_dpb_t *dpb=&p->decode.dpb;
++    const rvcn_dec_message_decode_t *body=&p->decode.body;
++    assert(dpb->dpbArraySize==9 && dpb->dpbReserved0[0]==64);
++    assert(dpb->dpbLumaPitch==640 && dpb->dpbLumaAlignedHeight==384);
++    assert(dpb->dpbChromaPitch==320 && dpb->dpbChromaAlignedHeight==192);
++    assert(dpb->dpbLumaAlignedSize==245760 && dpb->dpbChromaAlignedSize==122880);
++    assert(body->dpb_size==3317760 && p->size[VP9_DPB]==body->dpb_size);
++    assert(body->db_pitch==768 && body->db_pitch_uv==384);
++    assert(body->dt_pitch==768 && body->dt_uv_pitch==384);
++    assert(body->dt_chroma_top_offset==294912 && body->dt_size==442368);
++    assert(p->size[VP9_OUTPUT]==body->dt_size);
++    assert(!memcmp(a+p->offset[VP9_STREAM],frame,bytes));
++    for(unsigned i=bytes;i<p->size[VP9_STREAM];i++)assert(!a[p->offset[VP9_STREAM]+i]);
++    assert(!memcmp(a+RDECODE_SESSION_CONTEXT_SIZE,p->defaults,sizeof(p->defaults)));
++    assert(t.create_packet[11]==16 && t.decode_packet[11]==64);
++    assert(t.create_packet[13]==1 && t.decode_packet[13]==2);
++    assert(t.decode_packet[9]==1 && t.decode_packet[17]==1);
++    uint32_t *ib=(uint32_t*)(a+p->required+256);
++    unsigned offsets[]={0,p->offset[VP9_DECODE],p->offset[VP9_DPB],RDECODE_SESSION_CONTEXT_SIZE,
++        p->offset[VP9_PROBS],p->offset[VP9_FEEDBACK],p->offset[VP9_STREAM],p->offset[VP9_OUTPUT]};
++    for(unsigned i=0;i<8;i++)assert((ib[6*i+1]|((uint64_t)ib[6*i+3]<<32))==base+offsets[i]);
++    assert(vp9_unpack_trial(&t,a,cap,output,sizeof(output))==VCN_ETIMEDOUT);
++#ifdef BC250_PS5_VP9_TRIAL
++    test_packets(a);
++#endif
++    // Synthetic test pattern, never a decoded image.
++    uint32_t seq=2;
++    memcpy(a+p->required+512,&seq,4);
++    rvcn_dec_feedback_header_t *fb=(void*)(a+p->offset[VP9_FEEDBACK]);
++    fb->errorBits=1;
++    assert(vp9_unpack_trial(&t,a,cap,output,sizeof(output))==VCN_EBADMSG);
++    fb->errorBits=0;
++    for(unsigned y=0;y<540;y++) for(unsigned x=0;x<640;x++)
++        a[p->offset[VP9_OUTPUT]+(y+(y>=360?24:0))*768+x]=(uint8_t)(x+3*y);
++    assert(vp9_unpack_trial(&t,a,cap,output,sizeof(output)-1)==VCN_EINVAL);
++    assert(vp9_unpack_trial(&t,a,cap,output,sizeof(output))==VCN_OK);
++    for(unsigned i=0;i<sizeof(output);i++)assert(output[i]==(uint8_t)(i%640+3*(i/640)));
++    printf("HOST ONLY: %u VP9 bytes, %u arena bytes, 2 packets, NV12 synthetic stride checks PASS\n",bytes,used);
++    free(a);
++}
+diff --git a/driver/kmd/test/vcn_vp9_test.c b/driver/kmd/test/vcn_vp9_test.c
+new file mode 100644
+index 00000000..1ff7e2b5
+--- /dev/null
++++ b/driver/kmd/test/vcn_vp9_test.c
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: MIT
++#include <stdio.h>
++#include <stdlib.h>
++#include <assert.h>
++#include <string.h>
++#include "vcn_hw.h"
++#include "vcn_vp9.h"
++
++static struct vp9_plan p;
++static uint32_t le(const uint8_t *b) {
++    return b[0]|(b[1]<<8)|(b[2]<<16)|((uint32_t)b[3]<<24);
++}
++int main(int argc,char **argv) {
++    assert(argc==2);
++    FILE *f=fopen(argv[1],"rb");
++    uint8_t h[44];
++    assert(f && fread(h,1,sizeof(h),f)==sizeof(h) && !memcmp(h,"DKIF",4) && !memcmp(h+8,"VP90",4));
++    unsigned n=le(h+32);
++    assert(n>=16 && n<=32*1024*1024);
++    uint8_t *frame=malloc(n);
++    assert(frame && fread(frame,1,n,f)==n);
++    fclose(f);
++    int rc=vcn_vp9_prepare(&p,1,frame,n,UINT32_MAX);
++    if (rc) {fprintf(stderr,"prepare error %d\n",rc);return 1;}
++    struct vp9_decode *d=&p.decode;
++    rvcn_dec_message_vp9_t *v=&d->codec;
++    assert(d->body.width_in_samples==(le(h+12)&65535) && d->body.height_in_samples==(le(h+12)>>16));
++    assert(d->header.num_buffers==3 && d->header.total_size==sizeof(*d));
++    assert(d->header.index[0].offset==72 && d->header.index[0].size==188);
++    assert(d->dpb_index.offset==260 && d->codec_index.offset==376);
++    assert(d->codec_index.offset+d->codec_index.size==sizeof(*d));
++    assert(p.create.header.total_size==56 && p.create.body.stream_type==17);
++    assert(p.decode_ib[49]==1 && p.decode_ib[43]==p.offset[VP9_OUTPUT]);
++    assert(p.decode_ib[19]==131072 && p.create_ib[7]==p.offset[VP9_CREATE]);
++    assert(sizeof(rvcn_dec_vp9_probs_t)<=sizeof(p.defaults) && p.size[VP9_PROBS]==2560);
++    unsigned nonzero=0;
++    for(unsigned i=0;i<sizeof(p.defaults);i++) nonzero+=p.defaults[i]!=0;
++    assert(nonzero>1000);
++    for(int i=1;i<VP9_COUNT;i++)assert(p.offset[i]%4096==0 && p.offset[i]>=p.offset[i-1]+p.size[i-1]);
++    printf("%u %u %u %u %u %u %u %u %u %u %u %u %u\n",
++       d->body.width_in_samples,d->body.height_in_samples,v->p010_mode*2,
++       v->base_qindex,v->filter_level,v->sharpness_level,v->log2_tile_cols,v->log2_tile_rows,
++       v->uncompressed_header_size,v->compressed_header_size,p.required,p.size[VP9_DPB],n);
++    unsigned required=p.required, end=v->uncompressed_header_size+v->compressed_header_size;
++    assert(vcn_vp9_prepare(&p,1,frame,n,required-1)==VCN_ENOSPC && !p.decode_ib[49]);
++    assert(!vcn_vp9_prepare(&p,1,frame,n,required));
++    assert(vcn_vp9_prepare(&p,0,frame,n,required)==VCN_EINVAL);
++    for(unsigned i=0;i<=end;i++)assert(vcn_vp9_prepare(&p,1,frame,i,required)!=0);
++    frame[0]^=4; assert(vcn_vp9_prepare(&p,1,frame,n,required)!=0); frame[0]^=4;
++    frame[1]^=1; assert(vcn_vp9_prepare(&p,1,frame,n,required)!=0);
++    free(frame); return 0;
++}
+diff --git a/driver/kmd/vcn.c b/driver/kmd/vcn.c
+index 1ffc414c..76c59f05 100644
+--- a/driver/kmd/vcn.c
++++ b/driver/kmd/vcn.c
+@@ -57,6 +57,9 @@ typedef struct _BC250_VCN {
+     BOOLEAN Enabled;
+     BOOLEAN HwReady;
+     BOOLEAN Failed;
++#ifdef BC250_PS5_VP9_TRIAL
++    BOOLEAN TrialAttempted;
++#endif
+     ULONG NextSessionId;
+     ULONG FenceSeq;
+     struct vcn_fw_info FwInfo;
+@@ -747,6 +750,12 @@ void VcnStop(_Inout_ BC250_DEVICE* Device)
+     }
+ }
+ 
++#ifdef BC250_PS5_VP9_TRIAL
++#ifndef BC250_PS5
++#error VP9 diagnostic requires a PS5 build
++#endif
++#include "vcn_first_frame.inc"
++#endif
+ void VcnEscape(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAPE_VCN* Data, ULONG EscapeFlags)
+ {
+     BC250_VCN* vcn;
+@@ -775,8 +784,20 @@ void VcnEscape(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_ESCAPE_VCN* Data, ULO
+     }
+ 
+     switch (Data->Op) {
++#ifdef BC250_PS5_VP9_TRIAL
++    case BC250_VCN_OP_TRIAL:
++        status = EscapeFlags == 8u ? VcnFirstFrameLocked(vcn,Data) : STATUS_INVALID_PARAMETER;
++        break;
++#endif
+     case BC250_VCN_OP_QUERY:
+         Data->Flags = 0u;
++#ifdef BC250_PS5_VP9_TRIAL
++        Data->Reserved = 0;
++        if (vcn->PciDeviceId == 0x13fc && vcn->Supported && vcn->Enabled && !vcn->Failed) {
++            Data->Reserved = BC250_VCN_TRIAL_COOKIE;
++            Data->Flags |= BC250_VCN_CAP_TRIAL;
++        }
++#endif
+         if (vcn->Supported) Data->Flags |= BC250_VCN_CAP_SUPPORTED;
+         if (vcn->Enabled) Data->Flags |= BC250_VCN_CAP_ENABLED;
+         if (vcn->Failed) Data->Flags |= BC250_VCN_CAP_FAILED;
+diff --git a/driver/kmd/vcn_dec_packets.h b/driver/kmd/vcn_dec_packets.h
+new file mode 100644
+index 00000000..22eaa7bc
+--- /dev/null
++++ b/driver/kmd/vcn_dec_packets.h
+@@ -0,0 +1,53 @@
++#pragma once
++/* Linux v6.18, drivers/gpu/drm/amd/amdgpu. Internal DEC packet indices only. */
++/*
++ * Copyright 2018 Advanced Micro Devices, Inc.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR
++ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
++ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
++ * OTHER DEALINGS IN THE SOFTWARE.
++ *
++ */
++#define mmUVD_CONTEXT_ID_INTERNAL_OFFSET			0x1fd
++#define mmUVD_LMI_RBC_IB_VMID_INTERNAL_OFFSET			0x1e1
++#define mmUVD_LMI_RBC_IB_64BIT_BAR_HIGH_INTERNAL_OFFSET		0x5a6
++#define mmUVD_LMI_RBC_IB_64BIT_BAR_LOW_INTERNAL_OFFSET		0x5a7
++#define mmUVD_RBC_IB_SIZE_INTERNAL_OFFSET			0x1e2
++/*
++ * Copyright 2016-2024 Advanced Micro Devices, Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR
++ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
++ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
++ * OTHER DEALINGS IN THE SOFTWARE.
++ *
++ */
++#define VCN_DEC_CMD_FENCE		0x00000000
++#define VCN_DEC_CMD_TRAP		0x00000001
+diff --git a/driver/kmd/vcn_first_frame.inc b/driver/kmd/vcn_first_frame.inc
+new file mode 100644
+index 00000000..8702985e
+--- /dev/null
++++ b/driver/kmd/vcn_first_frame.inc
+@@ -0,0 +1,57 @@
++/* Included only by the explicit PS5 first-frame diagnostic build.
++ * No arbitrary input, output pointer, packet, GPU VA or register from the caller.
++ * Keep VcnLock across allocation, execution and engine shutdown. */
++#include "vcn_vp9_trial.h"
++#include "vp9_fixture.h"
++static NTSTATUS VcnFirstFrameLocked(BC250_VCN *v, BC250_ESCAPE_VCN *data)
++{
++    BC250_VCN_BO arena = {0};
++    struct vp9_trial *trial = NULL;
++    UCHAR *out = NULL;
++    NTSTATUS status;
++    uint32_t phase = 0;
++    int rc;
++    data->Reserved = BC250_VCN_TRIAL_COOKIE;
++    data->Flags = 0;
++    data->PciDeviceId = v->PciDeviceId;
++    if (v->PciDeviceId != 0x13fc || !v->Supported || !v->Enabled || v->Failed)
++        return STATUS_NOT_SUPPORTED;
++    if (v->Session.Active || v->HwReady || v->TrialAttempted)
++        return STATUS_DEVICE_BUSY;
++    trial = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*trial), BC250_VCN_TAG);
++    out = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(TrialExpected), BC250_VCN_TAG);
++    status = STATUS_INSUFFICIENT_RESOURCES;
++    if (!trial || !out) goto Done;
++    v->TrialAttempted = TRUE;
++    status = VcnEnsureHwReadyLocked(v);
++    if (!NT_SUCCESS(status)) goto Done;
++    data->FwVersion = v->FwInfo.ucode_version;
++    status = VcnAllocBo(v->Device, v->SessionArenaOffset, 16u*1024u*1024u, TRUE, &arena);
++    if (!NT_SUCCESS(status)) goto Stop;
++    rc = vp9_stage_trial(trial, TrialFrame, sizeof(TrialFrame), arena.Cpu, arena.Size, arena.Mc);
++    if (rc != VCN_OK) { status = STATUS_INVALID_PARAMETER; goto Stop; }
++    rc = vp9_run_packets(trial, arena.Cpu, arena.Size, &v->RingDec, &g_VcnRegOps, v->Device, &phase);
++    data->Flags = phase;
++    if (rc != VCN_OK) {
++        v->Failed = TRUE;
++        status = rc == VCN_ETIMEDOUT ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR;
++        goto Stop;
++    }
++    rc = vp9_unpack_trial(trial, arena.Cpu, arena.Size, out, sizeof(TrialExpected));
++    if (rc != VCN_OK || RtlCompareMemory(out,TrialExpected,sizeof(TrialExpected))!=sizeof(TrialExpected)) {
++        status = STATUS_DATA_ERROR;
++        goto Stop;
++    }
++    data->OutputBytes = sizeof(TrialExpected);
++    data->Width = 640;
++    data->Height = 360;
++    status = STATUS_SUCCESS;
++Stop:
++    // The existing shutdown helper waits for idle and resets VCN on timeout.
++    VcnTeardownHwLocked(v);
++    VcnFreeBo(v->Device, &arena);
++Done:
++    if (out) ExFreePoolWithTag(out,BC250_VCN_TAG);
++    if (trial) ExFreePoolWithTag(trial,BC250_VCN_TAG);
++    return status;
++}
+diff --git a/driver/kmd/vcn_vp9.c b/driver/kmd/vcn_vp9.c
+new file mode 100644
+index 00000000..4a3eb164
+--- /dev/null
++++ b/driver/kmd/vcn_vp9.c
+@@ -0,0 +1,193 @@
++#ifdef BC250_PS5_VP9_TRIAL
++// SPDX-License-Identifier: MIT
++// Message layout and command order adapted from AMD Mesa ac_vcn_dec.c
++// Copyright 2017 Advanced Micro Devices, Inc. See vcn_vp9_abi.h.
++#include <string.h>
++#include <stddef.h>
++#include "vcn_hw.h"
++#include "vcn_vp9.h"
++#include "vcn_vp9_probs.inc"
++
++struct bits { const uint8_t *data; uint32_t pos, limit; int error; };
++static unsigned read_bits(struct bits *b, unsigned n)
++{
++    unsigned v = 0;
++    if (n > b->limit - b->pos) { b->error = 1; return 0; }
++    while (n--) {
++        v = (v << 1) | ((b->data[b->pos / 8] >> (7 - b->pos % 8)) & 1);
++        b->pos++;
++    }
++    return v;
++}
++static int delta(struct bits *b, unsigned n, int fallback)
++{
++    if (!read_bits(b, 1)) return fallback;
++    int v = (int)read_bits(b, n);
++    return read_bits(b, 1) ? -v : v;
++}
++static unsigned align_up(unsigned x, unsigned a) { return (x + a - 1) & ~(a - 1); }
++
++// Only visible, unsegmented keyframes, profile 0 or 10-bit profile 2.
++// Compressed entropy data stays in the original bitstream for VCN.
++static int keyframe(struct vp9_decode *d, const uint8_t *src, unsigned n)
++{
++    struct bits b = {src, 0, n * 8, 0};
++    rvcn_dec_message_vp9_t *v = &d->codec;
++    int ref[4] = {1,0,-1,-1}, mode[2] = {0,0};
++    if (read_bits(&b,2)!=2 || read_bits(&b,1)) return VCN_EBADMSG;
++    unsigned ten = read_bits(&b,1);
++    if (read_bits(&b,3)!=1) return VCN_EBADMSG; // existing=0, type=0, show=1
++    unsigned resilient = read_bits(&b,1);
++    if (read_bits(&b,24)!=0x498342 || (ten && read_bits(&b,1))) return VCN_EBADMSG;
++    unsigned color = read_bits(&b,3);
++    if (color>=6) return VCN_EBADMSG;
++    read_bits(&b,1); // range
++    unsigned w = read_bits(&b,16)+1, h = read_bits(&b,16)+1;
++    if (w<64 || h<64 || w>3840 || h>2160 || ((w|h)&1)) return VCN_EINVAL;
++    if (read_bits(&b,1)) { read_bits(&b,16); read_bits(&b,16); }
++    d->body.width_in_samples=w; d->body.height_in_samples=h;
++    v->frame_header_flags=RDECODE_FRAME_HDR_INFO_VP9_USE_UNCOMPRESSED_HEADER_MASK;
++    if (resilient) v->frame_header_flags |= RDECODE_FRAME_HDR_INFO_VP9_ERROR_RESILIENT_MODE_MASK;
++    else if (read_bits(&b,1)) v->frame_header_flags |= RDECODE_FRAME_HDR_INFO_VP9_REFRESH_FRAME_CONTEXT_MASK;
++    if (resilient || read_bits(&b,1))
++        v->frame_header_flags |= RDECODE_FRAME_HDR_INFO_VP9_FRAME_PARALLEL_DECODING_MODE_MASK;
++    v->frame_context_idx=read_bits(&b,2);
++    v->filter_level=read_bits(&b,6);
++    v->sharpness_level=read_bits(&b,3);
++    unsigned enabled=read_bits(&b,1);
++    if (enabled) {
++        v->frame_header_flags |= RDECODE_FRAME_HDR_INFO_VP9_MODE_REF_DELTA_ENABLED_MASK;
++        if (read_bits(&b,1)) {
++            v->frame_header_flags |= RDECODE_FRAME_HDR_INFO_VP9_MODE_REF_DELTA_UPDATE_MASK;
++            for (int i=0;i<4;i++) ref[i]=delta(&b,6,ref[i]);
++            for (int i=0;i<2;i++) mode[i]=delta(&b,6,mode[i]);
++        }
++    }
++    for (int s=0;s<8;s++) for (int r=0;r<4;r++) for (int m=0;m<(r?2:1);m++) {
++        int level=v->filter_level;
++        if (enabled) level+=(ref[r]+(r?mode[m]:0))*(1<<(level>>5));
++        v->lf_adj_level[s][r][m]=(uint8_t)(level<0?0:level>63?63:level);
++    }
++    v->base_qindex=read_bits(&b,8);
++    v->y_dc_delta_q=delta(&b,4,0);
++    v->uv_dc_delta_q=delta(&b,4,0);
++    v->uv_ac_delta_q=delta(&b,4,0);
++    if (read_bits(&b,1)) return VCN_EINVAL; // segmentation needs persistent state
++    unsigned sb=(w+63)/64, cols=0;
++    while ((64u<<cols)<sb) cols++;
++    while ((sb>>(cols+1))>=4 && read_bits(&b,1)) cols++;
++    v->log2_tile_cols=cols;
++    if (read_bits(&b,1)) v->log2_tile_rows=1+read_bits(&b,1);
++    v->compressed_header_size=read_bits(&b,16);
++    v->uncompressed_header_size=(b.pos+7)/8;
++    if (b.error || !v->compressed_header_size ||
++        v->uncompressed_header_size+v->compressed_header_size>=n) return VCN_EBADMSG;
++    unsigned off=v->uncompressed_header_size+v->compressed_header_size;
++    unsigned tiles=1u<<(cols+v->log2_tile_rows);
++    while (--tiles) {
++        if (n-off<4) return VCN_EBADMSG;
++        uint32_t len=((uint32_t)src[off]<<24)|((uint32_t)src[off+1]<<16)|
++                     ((uint32_t)src[off+2]<<8)|src[off+3];
++        off+=4;
++        if (!len || len>=n-off) return VCN_EBADMSG;
++        off+=len;
++    }
++    v->chroma_format=1;
++    v->p010_mode=v->msb_mode=ten;
++    v->bit_depth_luma_minus8=v->bit_depth_chroma_minus8=ten*2;
++    memset(v->ref_frame_map,0x7f,sizeof(v->ref_frame_map));
++    memset(v->frame_refs,0x7f,sizeof(v->frame_refs));
++    return VCN_OK;
++}
++static void bind_buffer(uint32_t *p, uint32_t cmd, uint32_t offset)
++{
++    p[0]=VCN_PACKET0(VCN_INT_REG_UVD_GPCOM_VCPU_DATA0,0); p[1]=offset;
++    p[2]=VCN_PACKET0(VCN_INT_REG_UVD_GPCOM_VCPU_DATA1,0); p[3]=0;
++    p[4]=VCN_PACKET0(VCN_INT_REG_UVD_GPCOM_VCPU_CMD,0); p[5]=cmd<<1;
++}
++static void index_msg(rvcn_dec_message_index_t *idx, unsigned id,unsigned off,unsigned size)
++{
++    idx->message_id=id; idx->offset=off; idx->size=size;
++}
++int vcn_vp9_prepare(struct vp9_plan *p, uint32_t handle, const uint8_t *frame,
++                    uint32_t bytes, uint32_t capacity)
++{
++    if (!p) return VCN_EINVAL;
++    memset(p,0,sizeof(*p));
++    if (!handle || !frame || bytes<10 || bytes>32u*1024*1024) return VCN_EINVAL;
++    struct vp9_decode *d=&p->decode;
++    int rc=keyframe(d,frame,bytes);
++    if (rc) return rc;
++    rvcn_dec_message_decode_t *b=&d->body;
++    unsigned w=b->width_in_samples, h=b->height_in_samples;
++    unsigned ten=d->codec.p010_mode;
++    // Tier 1 keyframe with no references: Mesa takes db_* from the linear
++    // target. The dynamic DPB descriptor below describes a separate array.
++    unsigned pitch=align_up(w,256), rows=align_up(h,64);
++    unsigned y=align_up(pitch*rows*(1+ten),4096);
++    unsigned uv=align_up(pitch*(rows/2)*(1+ten),4096);
++    b->stream_type=RDECODE_CODEC_VP9;
++    b->decode_flags=RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK|RDECODE_FLAGS_USE_PAL_MASK;
++    b->bsd_size=align_up(bytes,128);
++    b->dt_size=y+uv;
++    b->db_pitch=b->dt_pitch=pitch;
++    b->db_pitch_uv=b->dt_uv_pitch=pitch/2;
++    b->db_aligned_height=rows;
++    b->db_array_mode=b->dt_array_mode=RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX10;
++    b->dt_chroma_top_offset=y;
++    b->sw_ctxt_size=RDECODE_SESSION_CONTEXT_SIZE;
++    b->hw_ctxt_size=2304*5+(32*2+9*64*2)*128*68+8*2*2*8192+ten*8*2*4096;
++    // RadeonSI uses ADDR_SW_256B_D for VCN references. VP9 rounds the
++    // extent to 64 samples, already a whole number of tiles on both planes.
++    // Pitch is in samples, slice size in bytes. No per-slice page padding.
++    unsigned dpb_pitch=align_up(w,64);
++    unsigned dpb_y=dpb_pitch*rows*(1+ten);
++    unsigned dpb_uv=dpb_y/2;
++    d->dpb.dpbArraySize=9;
++    d->dpb.dpbLumaPitch=dpb_pitch;
++    d->dpb.dpbLumaAlignedHeight=rows;
++    d->dpb.dpbLumaAlignedSize=dpb_y;
++    d->dpb.dpbChromaPitch=dpb_pitch/2;
++    d->dpb.dpbChromaAlignedHeight=rows/2;
++    d->dpb.dpbChromaAlignedSize=dpb_uv;
++    d->dpb.dpbReserved0[0]=64;
++    b->dpb_size=d->dpb.dpbArraySize*(dpb_y+dpb_uv);
++    p->size[VP9_SESSION]=b->sw_ctxt_size+b->hw_ctxt_size;
++    p->size[VP9_CREATE]=sizeof(p->create); p->size[VP9_DECODE]=sizeof(*d);
++    p->size[VP9_DPB]=b->dpb_size; p->size[VP9_OUTPUT]=b->dt_size;
++    p->size[VP9_PROBS]=sizeof(p->probs); p->size[VP9_FEEDBACK]=sizeof(p->feedback);
++    p->size[VP9_STREAM]=b->bsd_size;
++    for (int i=0;i<VP9_COUNT;i++) {
++        p->offset[i]=p->required;
++        p->required+=align_up(p->size[i],4096);
++    }
++    if (p->required>capacity) return VCN_ENOSPC;
++    ac_vcn_vp9_fill_probs_table(p->defaults);
++    p->feedback.total_size=p->feedback.header_size=sizeof(p->feedback);
++    p->create.header.header_size=d->header.header_size=sizeof(d->header);
++    p->create.header.stream_handle=d->header.stream_handle=handle;
++    p->create.header.msg_type=RDECODE_MSG_CREATE;
++    p->create.header.num_buffers=1; p->create.header.total_size=sizeof(p->create);
++    index_msg(p->create.header.index,RDECODE_MESSAGE_CREATE,sizeof(d->header),sizeof(p->create.body));
++    p->create.body.stream_type=RDECODE_CODEC_VP9;
++    p->create.body.width_in_samples=w; p->create.body.height_in_samples=h;
++    d->header.msg_type=RDECODE_MSG_DECODE;
++    d->header.num_buffers=3; d->header.total_size=sizeof(*d);
++    index_msg(d->header.index,RDECODE_MESSAGE_DECODE,offsetof(struct vp9_decode,body),sizeof(*b));
++    index_msg(&d->codec_index,RDECODE_MESSAGE_VP9,offsetof(struct vp9_decode,codec),sizeof(d->codec));
++    index_msg(&d->dpb_index,RDECODE_MESSAGE_DYNAMIC_DPB,offsetof(struct vp9_decode,dpb),sizeof(d->dpb));
++    bind_buffer(p->create_ib,RDECODE_CMD_SESSION_CONTEXT_BUFFER,p->offset[VP9_SESSION]);
++    bind_buffer(p->create_ib+6,RDECODE_CMD_MSG_BUFFER,p->offset[VP9_CREATE]);
++    uint32_t *ib=p->decode_ib;
++    bind_buffer(ib,RDECODE_CMD_SESSION_CONTEXT_BUFFER,p->offset[VP9_SESSION]);
++    bind_buffer(ib+6,RDECODE_CMD_MSG_BUFFER,p->offset[VP9_DECODE]);
++    bind_buffer(ib+12,RDECODE_CMD_DPB_BUFFER,p->offset[VP9_DPB]);
++    bind_buffer(ib+18,RDECODE_CMD_CONTEXT_BUFFER,p->offset[VP9_SESSION]+b->sw_ctxt_size);
++    bind_buffer(ib+24,RDECODE_CMD_PROB_TBL_BUFFER,p->offset[VP9_PROBS]);
++    bind_buffer(ib+30,RDECODE_CMD_FEEDBACK_BUFFER,p->offset[VP9_FEEDBACK]);
++    bind_buffer(ib+36,RDECODE_CMD_BITSTREAM_BUFFER,p->offset[VP9_STREAM]);
++    bind_buffer(ib+42,RDECODE_CMD_DECODING_TARGET_BUFFER,p->offset[VP9_OUTPUT]);
++    ib[48]=VCN_PACKET0(RDECODE_VCN2_ENGINE_CNTL>>2,0); ib[49]=1;
++    return VCN_OK;
++}
++#endif
+diff --git a/driver/kmd/vcn_vp9.h b/driver/kmd/vcn_vp9.h
+new file mode 100644
+index 00000000..d2e7a92c
+--- /dev/null
++++ b/driver/kmd/vcn_vp9.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++#include "vcn_vp9_abi.h"
++
++// Offline VCN 2.0.3 Tier 1 preparation. No user pointers, DMA or MMIO.
++// Caller supplies a zeroable non-stack workspace and an isolated VP9 frame.
++struct vp9_create {
++    rvcn_dec_message_header_t header;
++    rvcn_dec_message_create_t body;
++};
++struct vp9_decode {
++    rvcn_dec_message_header_t header;
++    rvcn_dec_message_index_t codec_index, dpb_index;
++    rvcn_dec_message_decode_t body;
++    rvcn_dec_message_dynamic_dpb_t dpb;
++    rvcn_dec_message_vp9_t codec;
++};
++enum vp9_buffer { VP9_SESSION, VP9_CREATE, VP9_DECODE, VP9_DPB, VP9_PROBS,
++                  VP9_FEEDBACK, VP9_STREAM, VP9_OUTPUT, VP9_COUNT };
++struct vp9_plan {
++    struct vp9_create create;
++    struct vp9_decode decode;
++    rvcn_dec_feedback_header_t feedback;
++    rvcn_dec_vp9_probs_segment_t probs;
++    uint8_t defaults[RDECODE_VP9_PROBS_DATA_SIZE];
++    uint32_t offset[VP9_COUNT], size[VP9_COUNT], required;
++    // Unrelocated IBs. Address words are arena-relative, never submit as-is.
++    uint32_t create_ib[12], decode_ib[50];
++};
++int vcn_vp9_prepare(struct vp9_plan *plan, uint32_t stream_handle,
++                    const uint8_t *frame, uint32_t bytes, uint32_t capacity);
+diff --git a/driver/kmd/vcn_vp9_abi.h b/driver/kmd/vcn_vp9_abi.h
+new file mode 100644
+index 00000000..c9fa4c06
+--- /dev/null
++++ b/driver/kmd/vcn_vp9_abi.h
+@@ -0,0 +1,266 @@
++/**************************************************************************
++ *
++ * Copyright 2017 Advanced Micro Devices, Inc.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++/* Extracted from Mesa src/amd/common/ac_vcn_dec.{c,h}
++ * D-Ogi/mesa-amdgpu-wddm ba70f69dac90fb746323ef04ab5467458d201b3d
++ * Only the VCN2 VP9 ABI and default probability initializer are used.
++ */
++#pragma once
++#define RDECODE_CMD_MSG_BUFFER                              0x00000000
++#define RDECODE_CMD_DPB_BUFFER                              0x00000001
++#define RDECODE_CMD_DECODING_TARGET_BUFFER                  0x00000002
++#define RDECODE_CMD_FEEDBACK_BUFFER                         0x00000003
++#define RDECODE_CMD_PROB_TBL_BUFFER                         0x00000004
++#define RDECODE_CMD_SESSION_CONTEXT_BUFFER                  0x00000005
++#define RDECODE_CMD_BITSTREAM_BUFFER                        0x00000100
++#define RDECODE_CMD_IT_SCALING_TABLE_BUFFER                 0x00000204
++#define RDECODE_CMD_CONTEXT_BUFFER                          0x00000206
++#define RDECODE_CMD_SUBSAMPLE                               0x00000700
++#define RDECODE_CMD_WRITE_MEMORY                            0x00000800
++#define RDECODE_MSG_CREATE                                  0x00000000
++#define RDECODE_MSG_DECODE                                  0x00000001
++#define RDECODE_CODEC_VP9                                   0x00000011
++#define RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX10                0x00000000
++#define RDECODE_MESSAGE_CREATE                              0x00000001
++#define RDECODE_MESSAGE_DECODE                              0x00000002
++#define RDECODE_MESSAGE_VP9                                 0x0000000E
++#define RDECODE_MESSAGE_DYNAMIC_DPB                         0x00000010
++#define RDECODE_VP9_PROBS_DATA_SIZE                         2304
++#define RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK                  0x00000001
++#define RDECODE_FLAGS_USE_PAL_MASK                          0x00000008
++#define RDECODE_FRAME_HDR_INFO_VP9_USE_FRAME_SIZE_AS_OFFSET_MASK     (0x00008000)
++#define RDECODE_FRAME_HDR_INFO_VP9_USE_UNCOMPRESSED_HEADER_MASK      (0x00004000)
++#define RDECODE_FRAME_HDR_INFO_VP9_USE_PREV_IN_FIND_MV_REFS_MASK     (0x00002000)
++#define RDECODE_FRAME_HDR_INFO_VP9_MODE_REF_DELTA_UPDATE_MASK        (0x00001000)
++#define RDECODE_FRAME_HDR_INFO_VP9_MODE_REF_DELTA_ENABLED_MASK       (0x00000800)
++#define RDECODE_FRAME_HDR_INFO_VP9_SEGMENTATION_UPDATE_DATA_MASK     (0x00000400)
++#define RDECODE_FRAME_HDR_INFO_VP9_SEGMENTATION_TEMPORAL_UPDATE_MASK (0x00000200)
++#define RDECODE_FRAME_HDR_INFO_VP9_SEGMENTATION_UPDATE_MAP_MASK      (0x00000100)
++#define RDECODE_FRAME_HDR_INFO_VP9_SEGMENTATION_ENABLED_MASK         (0x00000080)
++#define RDECODE_FRAME_HDR_INFO_VP9_FRAME_PARALLEL_DECODING_MODE_MASK (0x00000040)
++#define RDECODE_FRAME_HDR_INFO_VP9_REFRESH_FRAME_CONTEXT_MASK        (0x00000020)
++#define RDECODE_FRAME_HDR_INFO_VP9_ALLOW_HIGH_PRECISION_MV_MASK      (0x00000010)
++#define RDECODE_FRAME_HDR_INFO_VP9_INTRA_ONLY_MASK                   (0x00000008)
++#define RDECODE_FRAME_HDR_INFO_VP9_ERROR_RESILIENT_MODE_MASK         (0x00000004)
++#define RDECODE_FRAME_HDR_INFO_VP9_FRAME_TYPE_MASK                   (0x00000002)
++#define RDECODE_FRAME_HDR_INFO_VP9_SHOW_EXISTING_FRAME_MASK          (0x00000001)
++#define RDECODE_VCN2_ENGINE_CNTL          (0x506 << 2)
++#define RDECODE_SESSION_CONTEXT_SIZE (128 * 1024)
++
++typedef struct rvcn_dec_message_index_s {
++   unsigned int message_id;
++   unsigned int offset;
++   unsigned int size;
++   unsigned int filled;
++} rvcn_dec_message_index_t;
++
++typedef struct rvcn_dec_message_header_s {
++   unsigned int header_size;
++   unsigned int total_size;
++   unsigned int num_buffers;
++   unsigned int msg_type;
++   unsigned int stream_handle;
++   unsigned int status_report_feedback_number;
++
++   rvcn_dec_message_index_t index[1];
++} rvcn_dec_message_header_t;
++
++typedef struct rvcn_dec_message_create_s {
++   unsigned int stream_type;
++   unsigned int session_flags;
++   unsigned int width_in_samples;
++   unsigned int height_in_samples;
++} rvcn_dec_message_create_t;
++
++typedef struct rvcn_dec_message_decode_s {
++   unsigned int stream_type;
++   unsigned int decode_flags;
++   unsigned int width_in_samples;
++   unsigned int height_in_samples;
++
++   unsigned int bsd_size;
++   unsigned int dpb_size;
++   unsigned int dt_size;
++   unsigned int sct_size;
++   unsigned int sc_coeff_size;
++   unsigned int hw_ctxt_size;
++   unsigned int sw_ctxt_size;
++   unsigned int pic_param_size;
++   unsigned int mb_cntl_size;
++   unsigned int reserved0[4];
++   unsigned int decode_buffer_flags;
++
++   unsigned int db_pitch;
++   unsigned int db_aligned_height;
++   unsigned int db_tiling_mode;
++   unsigned int db_swizzle_mode;
++   unsigned int db_array_mode;
++   unsigned int db_field_mode;
++   unsigned int db_surf_tile_config;
++
++   unsigned int dt_pitch;
++   unsigned int dt_uv_pitch;
++   unsigned int dt_tiling_mode;
++   unsigned int dt_swizzle_mode;
++   unsigned int dt_array_mode;
++   unsigned int dt_field_mode;
++   unsigned int dt_out_format;
++   unsigned int dt_surf_tile_config;
++   unsigned int dt_uv_surf_tile_config;
++   unsigned int dt_luma_top_offset;
++   unsigned int dt_luma_bottom_offset;
++   unsigned int dt_chroma_top_offset;
++   unsigned int dt_chroma_bottom_offset;
++   unsigned int dt_chromaV_top_offset;
++   unsigned int dt_chromaV_bottom_offset;
++
++   unsigned int mif_wrc_en;
++   unsigned int db_pitch_uv;
++
++   unsigned char reserved1[20];
++} rvcn_dec_message_decode_t;
++
++typedef struct rvcn_dec_message_dynamic_dpb_s {
++   unsigned int dpbConfigFlags;
++   unsigned int dpbLumaPitch;
++   unsigned int dpbLumaAlignedHeight;
++   unsigned int dpbLumaAlignedSize;
++   unsigned int dpbChromaPitch;
++   unsigned int dpbChromaAlignedHeight;
++   unsigned int dpbChromaAlignedSize;
++
++   unsigned char dpbArraySize;
++   unsigned char dpbCurArraySlice;
++   unsigned char dpbRefArraySlice[16];
++   unsigned char dpbReserved0[2];
++
++   unsigned int dpbCurrOffset;
++   unsigned int dpbAddrOffset[16];
++} rvcn_dec_message_dynamic_dpb_t;
++
++typedef struct rvcn_dec_message_vp9_s {
++   unsigned int frame_header_flags;
++
++   unsigned char frame_context_idx;
++   unsigned char reset_frame_context;
++
++   unsigned char curr_pic_idx;
++   unsigned char interp_filter;
++
++   unsigned char filter_level;
++   unsigned char sharpness_level;
++   unsigned char lf_adj_level[8][4][2];
++   unsigned char base_qindex;
++   signed char y_dc_delta_q;
++   signed char uv_ac_delta_q;
++   signed char uv_dc_delta_q;
++
++   unsigned char log2_tile_cols;
++   unsigned char log2_tile_rows;
++   unsigned char tx_mode;
++   unsigned char reference_mode;
++   unsigned char chroma_format;
++
++   unsigned char ref_frame_map[8];
++
++   unsigned char frame_refs[3];
++   unsigned char ref_frame_sign_bias[3];
++   unsigned char frame_to_show;
++   unsigned char bit_depth_luma_minus8;
++   unsigned char bit_depth_chroma_minus8;
++
++   unsigned char p010_mode;
++   unsigned char msb_mode;
++   unsigned char luma_10to8;
++   unsigned char chroma_10to8;
++
++   unsigned int vp9_frame_size;
++   unsigned int compressed_header_size;
++   unsigned int uncompressed_header_size;
++   unsigned char reserved[2];
++} rvcn_dec_message_vp9_t;
++
++typedef struct rvcn_dec_feature_index_s {
++   unsigned int feature_id;
++   unsigned int offset;
++   unsigned int size;
++   unsigned int filled;
++} rvcn_dec_feature_index_t;
++
++typedef struct rvcn_dec_feedback_header_s {
++   unsigned int header_size;
++   unsigned int total_size;
++   unsigned int num_buffers;
++   unsigned int status_report_feedback_number;
++   unsigned int status;
++   unsigned int value;
++   unsigned int errorBits;
++   rvcn_dec_feature_index_t index[1];
++} rvcn_dec_feedback_header_t;
++
++typedef struct rvcn_dec_vp9_nmv_ctx_mask_s {
++   unsigned short classes_mask[2];
++   unsigned short bits_mask[2];
++   unsigned char joints_mask;
++   unsigned char sign_mask[2];
++   unsigned char class0_mask[2];
++   unsigned char class0_fp_mask[2];
++   unsigned char fp_mask[2];
++   unsigned char class0_hp_mask[2];
++   unsigned char hp_mask[2];
++   unsigned char reserve[11];
++} rvcn_dec_vp9_nmv_ctx_mask_t;
++
++typedef struct rvcn_dec_vp9_nmv_component_s {
++   unsigned char sign;
++   unsigned char classes[10];
++   unsigned char class0[1];
++   unsigned char bits[10];
++   unsigned char class0_fp[2][3];
++   unsigned char fp[3];
++   unsigned char class0_hp;
++   unsigned char hp;
++} rvcn_dec_vp9_nmv_component_t;
++
++typedef struct rvcn_dec_vp9_probs_s {
++   rvcn_dec_vp9_nmv_ctx_mask_t nmvc_mask;
++   unsigned char coef_probs[4][2][2][6][6][3];
++   unsigned char y_mode_prob[4][9];
++   unsigned char uv_mode_prob[10][9];
++   unsigned char single_ref_prob[5][2];
++   unsigned char switchable_interp_prob[4][2];
++   unsigned char partition_prob[16][3];
++   unsigned char inter_mode_probs[7][3];
++   unsigned char mbskip_probs[3];
++   unsigned char intra_inter_prob[4];
++   unsigned char comp_inter_prob[5];
++   unsigned char comp_ref_prob[5];
++   unsigned char tx_probs_32x32[2][3];
++   unsigned char tx_probs_16x16[2][2];
++   unsigned char tx_probs_8x8[2][1];
++   unsigned char mv_joints[3];
++   rvcn_dec_vp9_nmv_component_t mv_comps[2];
++} rvcn_dec_vp9_probs_t;
++
++typedef struct rvcn_dec_vp9_probs_segment_s {
++   union {
++      rvcn_dec_vp9_probs_t probs;
++      unsigned char probs_data[RDECODE_VP9_PROBS_DATA_SIZE];
++   };
++
++   union {
++      struct {
++         unsigned int feature_data[8];
++         unsigned char tree_probs[7];
++         unsigned char pred_probs[3];
++         unsigned char abs_delta;
++         unsigned char feature_mask[8];
++      } seg;
++      unsigned char segment_data[256];
++   };
++} rvcn_dec_vp9_probs_segment_t;
+diff --git a/driver/kmd/vcn_vp9_default.h b/driver/kmd/vcn_vp9_default.h
+new file mode 100644
+index 00000000..9e4d4ada
+--- /dev/null
++++ b/driver/kmd/vcn_vp9_default.h
+@@ -0,0 +1,585 @@
++/**************************************************************************
++ *
++ * Copyright 2018 Advanced Micro Devices, Inc.
++ * All Rights Reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sub license, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial portions
++ * of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
++ * IN NO EVENT SHALL THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR
++ * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ *
++ **************************************************************************/
++
++#ifndef vl_probs_table_h
++#define vl_probs_table_h
++
++static const unsigned char default_coef_probs_4x4[2][2][6][6][3] = {
++   {  /* Y plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            { 195,  29, 183 }, {  84,  49, 136 }, {   8,  42,  71 }
++         },
++         {  /* Band 1 */
++           {  31, 107, 169 }, {  35,  99, 159 }, {  17,  82, 140 },
++           {   8,  66, 114 }, {   2,  44,  76 }, {   1,  19,  32 }
++         },
++         {  /* Band 2 */
++           {  40, 132, 201 }, {  29, 114, 187 }, {  13,  91, 157 },
++           {   7,  75, 127 }, {   3,  58,  95 }, {   1,  28,  47 }
++         },
++         {  /* Band 3 */
++           {  69, 142, 221 }, {  42, 122, 201 }, {  15,  91, 159 },
++           {   6,  67, 121 }, {   1,  42,  77 }, {   1,  17,  31 }
++         },
++         {  /* Band 4 */
++           { 102, 148, 228 }, {  67, 117, 204 }, {  17,  82, 154 },
++           {   6,  59, 114 }, {   2,  39,  75 }, {   1,  15,  29 }
++         },
++         {  /* Band 5 */
++           { 156,  57, 233 }, { 119,  57, 212 }, {  58,  48, 163 },
++           {  29,  40, 124 }, {  12,  30,  81 }, {   3,  12,  31 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++           { 191, 107, 226 }, { 124, 117, 204 }, {  25,  99, 155 }
++         },
++         {  /* Band 1 */
++           {  29, 148, 210 }, {  37, 126, 194 }, {   8,  93, 157 },
++           {   2,  68, 118 }, {   1,  39,  69 }, {   1,  17,  33 }
++         },
++         {  /* Band 2 */
++           {  41, 151, 213 }, {  27, 123, 193 }, {   3,  82, 144 },
++           {   1,  58, 105 }, {   1,  32,  60 }, {   1,  13,  26 }
++         },
++         {  /* Band 3 */
++           {  59, 159, 220 }, {  23, 126, 198 }, {   4,  88, 151 },
++           {   1,  66, 114 }, {   1,  38,  71 }, {   1,  18,  34 }
++         },
++         {  /* Band 4 */
++           { 114, 136, 232 }, {  51, 114, 207 }, {  11,  83, 155 },
++           {   3,  56, 105 }, {   1,  33,  65 }, {   1,  17,  34 }
++         },
++         {  /* Band 5 */
++           { 149,  65, 234 }, { 121,  57, 215 }, {  61,  49, 166 },
++           {  28,  36, 114 }, {  12,  25,  76 }, {   3,  16,  42 }
++         }
++      }
++   },
++   {  /* UV plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            { 214,  49, 220 }, { 132,  63, 188 }, {  42,  65, 137 }
++         },
++         {  /* Band 1 */
++            {  85, 137, 221 }, { 104, 131, 216 }, {  49, 111, 192 },
++            {  21,  87, 155 }, {   2,  49,  87 }, {   1,  16,  28 }
++         },
++         {  /* Band 2 */
++            {  89, 163, 230 }, {  90, 137, 220 }, {  29, 100, 183 },
++            {  10,  70, 135 }, {   2,  42,  81 }, {   1,  17,  33 }
++         },
++         {  /* Band 3 */
++            { 108, 167, 237 }, {  55, 133, 222 }, {  15,  97, 179 },
++            {   4,  72, 135 }, {   1,  45,  85 }, {   1,  19,  38 }
++         },
++         {  /* Band 4 */
++            { 124, 146, 240 }, {  66, 124, 224 }, {  17,  88, 175 },
++            {   4,  58, 122 }, {   1,  36,  75 }, {   1,  18,  37 }
++         },
++         {  /*  Band 5 */
++            { 141,  79, 241 }, { 126,  70, 227 }, {  66,  58, 182 },
++            {  30,  44, 136 }, {  12,  34,  96 }, {   2,  20,  47 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            { 229,  99, 249 }, { 143, 111, 235 }, {  46, 109, 192 }
++         },
++         {  /* Band 1 */
++            {  82, 158, 236 }, {  94, 146, 224 }, {  25, 117, 191 },
++            {   9,  87, 149 }, {   3,  56,  99 }, {   1,  33,  57 }
++         },
++         {  /* Band 2 */
++            {  83, 167, 237 }, {  68, 145, 222 }, {  10, 103, 177 },
++            {   2,  72, 131 }, {   1,  41,  79 }, {   1,  20,  39 }
++         },
++         {  /* Band 3 */
++            {  99, 167, 239 }, {  47, 141, 224 }, {  10, 104, 178 },
++            {   2,  73, 133 }, {   1,  44,  85 }, {   1,  22,  47 }
++         },
++         {  /* Band 4 */
++            { 127, 145, 243 }, {  71, 129, 228 }, {  17,  93, 177 },
++            {   3,  61, 124 }, {   1,  41,  84 }, {   1,  21,  52 }
++         },
++         {  /* Band 5 */
++            { 157,  78, 244 }, { 140,  72, 231 }, {  69,  58, 184 },
++            {  31,  44, 137 }, {  14,  38, 105 }, {   8,  23,  61 }
++         }
++      }
++   }
++};
++
++static const unsigned char default_coef_probs_8x8[2][2][6][6][3] = {
++   {  /* Y plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            { 125,  34, 187 }, {  52,  41, 133 }, {   6,  31,  56 }
++         },
++         {  /* Band 1 */
++            {  37, 109, 153 }, {  51, 102, 147 }, {  23,  87, 128 },
++            {   8,  67, 101 }, {   1,  41,  63 }, {   1,  19,  29 }
++         },
++         {  /* Band 2 */
++            {  31, 154, 185 }, {  17, 127, 175 }, {   6,  96, 145 },
++            {   2,  73, 114 }, {   1,  51,  82 }, {   1,  28,  45 }
++         },
++         {  /* Band 3 */
++            {  23, 163, 200 }, {  10, 131, 185 }, {   2,  93, 148 },
++            {   1,  67, 111 }, {   1,  41,  69 }, {   1,  14,  24 }
++         },
++         {  /* Band 4 */
++            {  29, 176, 217 }, {  12, 145, 201 }, {   3, 101, 156 },
++            {   1,  69, 111 }, {   1,  39,  63 }, {   1,  14,  23 }
++         },
++         {  /* Band 5 */
++            {  57, 192, 233 }, {  25, 154, 215 }, {   6, 109, 167 },
++            {   3,  78, 118 }, {   1,  48,  69 }, {   1,  21,  29 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            { 202, 105, 245 }, { 108, 106, 216 }, {  18,  90, 144 }
++         },
++         {  /* Band 1 */
++            {  33, 172, 219 }, {  64, 149, 206 }, {  14, 117, 177 },
++            {   5,  90, 141 }, {   2,  61,  95 }, {   1,  37,  57 }
++         },
++         {  /* Band 2 */
++            {  33, 179, 220 }, {  11, 140, 198 }, {   1,  89, 148 },
++            {   1,  60, 104 }, {   1,  33,  57 }, {   1,  12,  21 }
++         },
++         {  /* Band 3 */
++            {  30, 181, 221 }, {   8, 141, 198 }, {   1,  87, 145 },
++            {   1,  58, 100 }, {   1,  31,  55 }, {   1,  12,  20 }
++         },
++         {  /* Band 4 */
++            {  32, 186, 224 }, {   7, 142, 198 }, {   1,  86, 143 },
++            {   1,  58, 100 }, {   1,  31,  55 }, {   1,  12,  22 }
++         },
++         {  /* Band 5 */
++            {  57, 192, 227 }, {  20, 143, 204 }, {   3,  96, 154 },
++            {   1,  68, 112 }, {   1,  42,  69 }, {   1,  19,  32 }
++         }
++      }
++   },
++   {  /* UV plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            { 212,  35, 215 }, { 113,  47, 169 }, {  29,  48, 105 }
++         },
++         {  /* Band 1 */
++            {  74, 129, 203 }, { 106, 120, 203 }, {  49, 107, 178 },
++            {  19,  84, 144 }, {   4,  50,  84 }, {   1,  15,  25 }
++         },
++         {  /* Band 2 */
++            {  71, 172, 217 }, {  44, 141, 209 }, {  15, 102, 173 },
++            {   6,  76, 133 }, {   2,  51,  89 }, {   1,  24,  42 }
++         },
++         {  /* Band 3 */
++            {  64, 185, 231 }, {  31, 148, 216 }, {   8, 103, 175 },
++            {   3,  74, 131 }, {   1,  46,  81 }, {   1,  18,  30 }
++         },
++         {  /* Band 4 */
++            {  65, 196, 235 }, {  25, 157, 221 }, {   5, 105, 174 },
++            {   1,  67, 120 }, {   1,  38,  69 }, {   1,  15,  30 }
++         },
++         {  /* Band 5 */
++            {  65, 204, 238 }, {  30, 156, 224 }, {   7, 107, 177 },
++            {   2,  70, 124 }, {   1,  42,  73 }, {   1,  18,  34 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            { 225,  86, 251 }, { 144, 104, 235 }, {  42,  99, 181 }
++         },
++         {  /* Band 1 */
++            {  85, 175, 239 }, { 112, 165, 229 }, {  29, 136, 200 },
++            {  12, 103, 162 }, {   6,  77, 123 }, {   2,  53,  84 }
++         },
++         {  /* Band 2 */
++            {  75, 183, 239 }, {  30, 155, 221 }, {   3, 106, 171 },
++            {   1,  74, 128 }, {   1,  44,  76 }, {   1,  17,  28 }
++         },
++         {  /* Band 3 */
++            {  73, 185, 240 }, {  27, 159, 222 }, {   2, 107, 172 },
++            {   1,  75, 127 }, {   1,  42,  73 }, {   1,  17,  29 }
++         },
++         {  /* Band 4 */
++            {  62, 190, 238 }, {  21, 159, 222 }, {   2, 107, 172 },
++            {   1,  72, 122 }, {   1,  40,  71 }, {   1,  18,  32 }
++         },
++         {  /* Band 5 */
++            {  61, 199, 240 }, {  27, 161, 226 }, {   4, 113, 180 },
++            {   1,  76, 129 }, {   1,  46,  80 }, {   1,  23,  41 }
++         }
++      }
++   }
++};
++
++static const unsigned char default_coef_probs_16x16[2][2][6][6][3] = {
++   {  /* Y plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            {   7,  27, 153 }, {   5,  30,  95 }, {   1,  16,  30 }
++         },
++         {  /* Band 1 */
++            {  50,  75, 127 }, {  57,  75, 124 }, {  27,  67, 108 },
++            {  10,  54,  86 }, {   1,  33,  52 }, {   1,  12,  18 }
++         },
++         {  /* Band 2 */
++            {  43, 125, 151 }, {  26, 108, 148 }, {   7,  83, 122 },
++            {   2,  59,  89 }, {   1,  38,  60 }, {   1,  17,  27 }
++         },
++         {  /* Band 3 */
++            {  23, 144, 163 }, {  13, 112, 154 }, {   2,  75, 117 },
++            {   1,  50,  81 }, {   1,  31,  51 }, {   1,  14,  23 }
++         },
++         {  /* Band 4 */
++            {  18, 162, 185 }, {   6, 123, 171 }, {   1,  78, 125 },
++            {   1,  51,  86 }, {   1,  31,  54 }, {   1,  14,  23 }
++         },
++         {  /* Band 5 */
++            {  15, 199, 227 }, {   3, 150, 204 }, {   1,  91, 146 },
++            {   1,  55,  95 }, {   1,  30,  53 }, {   1,  11,  20 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            {  19,  55, 240 }, {  19,  59, 196 }, {   3,  52, 105 }
++         },
++         {  /* Band 1 */
++            {  41, 166, 207 }, { 104, 153, 199 }, {  31, 123, 181 },
++            {  14, 101, 152 }, {   5,  72, 106 }, {   1,  36,  52 }
++         },
++         {  /* Band 2 */
++            {  35, 176, 211 }, {  12, 131, 190 }, {   2,  88, 144 },
++            {   1,  60, 101 }, {   1,  36,  60 }, {   1,  16,  28 }
++         },
++         {  /* Band 3 */
++            {  28, 183, 213 }, {   8, 134, 191 }, {   1,  86, 142 },
++            {   1,  56,  96 }, {   1,  30,  53 }, {   1,  12,  20 }
++         },
++         {  /* Band 4 */
++            {  20, 190, 215 }, {   4, 135, 192 }, {   1,  84, 139 },
++            {   1,  53,  91 }, {   1,  28,  49 }, {   1,  11,  20 }
++         },
++         {  /* Band 5 */
++            {  13, 196, 216 }, {   2, 137, 192 }, {   1,  86, 143 },
++            {   1,  57,  99 }, {   1,  32,  56 }, {   1,  13,  24 }
++         }
++      }
++   },
++   {  /* UV plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            { 211,  29, 217 }, {  96,  47, 156 }, {  22,  43,  87 }
++         },
++         {  /* Band 1 */
++            {  78, 120, 193 }, { 111, 116, 186 }, {  46, 102, 164 },
++            {  15,  80, 128 }, {   2,  49,  76 }, {   1,  18,  28 }
++         },
++         {  /* Band 2 */
++            {  71, 161, 203 }, {  42, 132, 192 }, {  10,  98, 150 },
++            {   3,  69, 109 }, {   1,  44,  70 }, {   1,  18,  29 }
++         },
++         {  /* Band 3 */
++            {  57, 186, 211 }, {  30, 140, 196 }, {   4,  93, 146 },
++            {   1,  62, 102 }, {   1,  38,  65 }, {   1,  16,  27 }
++         },
++         {  /* Band 4 */
++            {  47, 199, 217 }, {  14, 145, 196 }, {   1,  88, 142 },
++            {   1,  57,  98 }, {   1,  36,  62 }, {   1,  15,  26 }
++         },
++         {  /* Band 5 */
++            {  26, 219, 229 }, {   5, 155, 207 }, {   1,  94, 151 },
++            {   1,  60, 104 }, {   1,  36,  62 }, {   1,  16,  28 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            { 233,  29, 248 }, { 146,  47, 220 }, {  43,  52, 140 }
++         },
++         {  /* Band 1 */
++            { 100, 163, 232 }, { 179, 161, 222 }, {  63, 142, 204 },
++            {  37, 113, 174 }, {  26,  89, 137 }, {  18,  68,  97 }
++         },
++         {  /* Band 2 */
++            {  85, 181, 230 }, {  32, 146, 209 }, {   7, 100, 164 },
++            {   3,  71, 121 }, {   1,  45,  77 }, {   1,  18,  30 }
++         },
++         {  /* Band 3 */
++            {  65, 187, 230 }, {  20, 148, 207 }, {   2,  97, 159 },
++            {   1,  68, 116 }, {   1,  40,  70 }, {   1,  14,  29 }
++         },
++         {  /* Band 4 */
++            {  40, 194, 227 }, {   8, 147, 204 }, {   1,  94, 155 },
++            {   1,  65, 112 }, {   1,  39,  66 }, {   1,  14,  26 }
++         },
++         {  /* Band 5 */
++            {  16, 208, 228 }, {   3, 151, 207 }, {   1,  98, 160 },
++            {   1,  67, 117 }, {   1,  41,  74 }, {   1,  17,  31 }
++         }
++      }
++   }
++};
++
++static const unsigned char default_coef_probs_32x32[2][2][6][6][3] = {
++   {  /* Y plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            {  17,  38, 140 }, {   7,  34,  80 }, {   1,  17,  29 }
++         },
++         {  /* Band 1 */
++            {  37,  75, 128 }, {  41,  76, 128 }, {  26,  66, 116 },
++            {  12,  52,  94 }, {   2,  32,  55 }, {   1,  10,  16 }
++         },
++         {  /* Band 2 */
++            {  50, 127, 154 }, {  37, 109, 152 }, {  16,  82, 121 },
++            {   5,  59,  85 }, {   1,  35,  54 }, {   1,  13,  20 }
++         },
++         {  /* Band 3 */
++            {  40, 142, 167 }, {  17, 110, 157 }, {   2,  71, 112 },
++            {   1,  44,  72 }, {   1,  27,  45 }, {   1,  11,  17 }
++         },
++         {  /* Band 4 */
++            {  30, 175, 188 }, {   9, 124, 169 }, {   1,  74, 116 },
++            {   1,  48,  78 }, {   1,  30,  49 }, {   1,  11,  18 }
++         },
++         {  /* Band 5 */
++            {  10, 222, 223 }, {   2, 150, 194 }, {   1,  83, 128 },
++            {   1,  48,  79 }, {   1,  27,  45 }, {   1,  11,  17 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            {  36,  41, 235 }, {  29,  36, 193 }, {  10,  27, 111 }
++         },
++         {  /* Band 1 */
++            {  85, 165, 222 }, { 177, 162, 215 }, { 110, 135, 195 },
++            {  57, 113, 168 }, {  23,  83, 120 }, {  10,  49,  61 }
++         },
++         {  /* Band 2 */
++            {  85, 190, 223 }, {  36, 139, 200 }, {   5,  90, 146 },
++            {   1,  60, 103 }, {   1,  38,  65 }, {   1,  18,  30 }
++         },
++         {  /* Band 3 */
++            {  72, 202, 223 }, {  23, 141, 199 }, {   2,  86, 140 },
++            {   1,  56,  97 }, {   1,  36,  61 }, {   1,  16,  27 }
++         },
++         {  /* Band 4 */
++            {  55, 218, 225 }, {  13, 145, 200 }, {   1,  86, 141 },
++            {   1,  57,  99 }, {   1,  35,  61 }, {   1,  13,  22 }
++         },
++         {  /* Band 5 */
++            {  15, 235, 212 }, {   1, 132, 184 }, {   1,  84, 139 },
++            {   1,  57,  97 }, {   1,  34,  56 }, {   1,  14,  23 }
++         }
++      }
++   },
++   {  /* UV plane */
++      {  /* Intra */
++         {  /* Band 0 */
++            { 181,  21, 201 }, {  61,  37, 123 }, {  10,  38,  71 }
++         },
++         {  /* Band 1 */
++            {  47, 106, 172 }, {  95, 104, 173 }, {  42,  93, 159 },
++            {  18,  77, 131 }, {   4,  50,  81 }, {   1,  17,  23 }
++         },
++         {  /* Band 2 */
++            {  62, 147, 199 }, {  44, 130, 189 }, {  28, 102, 154 },
++            {  18,  75, 115 }, {   2,  44,  65 }, {   1,  12,  19 }
++         },
++         {  /* Band 3 */
++            {  55, 153, 210 }, {  24, 130, 194 }, {   3,  93, 146 },
++            {   1,  61,  97 }, {   1,  31,  50 }, {   1,  10,  16 }
++         },
++         {  /* Band 4 */
++            {  49, 186, 223 }, {  17, 148, 204 }, {   1,  96, 142 },
++            {   1,  53,  83 }, {   1,  26,  44 }, {   1,  11,  17 }
++         },
++         {  /* Band 5 */
++            {  13, 217, 212 }, {   2, 136, 180 }, {   1,  78, 124 },
++            {   1,  50,  83 }, {   1,  29,  49 }, {   1,  14,  23 }
++         }
++      },
++      {  /* Inter */
++         {  /* Band 0 */
++            { 197,  13, 247 }, {  82,  17, 222 }, {  25,  17, 162 }
++         },
++         {  /* Band 1 */
++            { 126, 186, 247 }, { 234, 191, 243 }, { 176, 177, 234 },
++            { 104, 158, 220 }, {  66, 128, 186 }, {  55,  90, 137 }
++         },
++         {  /* Band 2 */
++            { 111, 197, 242 }, {  46, 158, 219 }, {   9, 104, 171 },
++            {   2,  65, 125 }, {   1,  44,  80 }, {   1,  17,  91 }
++         },
++         {  /* Band 3 */
++            { 104, 208, 245 }, {  39, 168, 224 }, {   3, 109, 162 },
++            {   1,  79, 124 }, {   1,  50, 102 }, {   1,  43, 102 }
++         },
++         {  /* Band 4 */
++            {  84, 220, 246 }, {  31, 177, 231 }, {   2, 115, 180 },
++            {   1,  79, 134 }, {   1,  55,  77 }, {   1,  60,  79 }
++         },
++         {  /* Band 5 */
++            {  43, 243, 240 }, {   8, 180, 217 }, {   1, 115, 166 },
++            {   1,  84, 121 }, {   1,  51,  67 }, {   1,  16,   6 }
++         }
++      }
++   }
++};
++
++static const unsigned char default_if_y_probs[4][9] = {
++   {  65,  32,  18, 144, 162, 194,  41,  51,  98 },  /* block_size < 8x8 */
++   { 132,  68,  18, 165, 217, 196,  45,  40,  78 },  /* block_size < 16x16 */
++   { 173,  80,  19, 176, 240, 193,  64,  35,  46 },  /* block_size < 32x32 */
++   { 221, 135,  38, 194, 248, 121,  96,  85,  29 }   /* block_size >= 32x32 */
++};
++
++static const unsigned char default_if_uv_probs[10][9] = {
++   { 120,   7,  76, 176, 208, 126,  28,  54, 103 },  /* y = dc */
++   {  48,  12, 154, 155, 139,  90,  34, 117, 119 },  /* y = v */
++   {  67,   6,  25, 204, 243, 158,  13,  21,  96 },  /* y = h */
++   {  97,   5,  44, 131, 176, 139,  48,  68,  97 },  /* y = d45 */
++   {  83,   5,  42, 156, 111, 152,  26,  49, 152 },  /* y = d135 */
++   {  80,   5,  58, 178,  74,  83,  33,  62, 145 },  /* y = d117 */
++   {  86,   5,  32, 154, 192, 168,  14,  22, 163 },  /* y = d153 */
++   {  85,   5,  32, 156, 216, 148,  19,  29,  73 },  /* y = d207 */
++   {  77,   7,  64, 116, 132, 122,  37, 126, 120 },  /* y = d63 */
++   { 101,  21, 107, 181, 192, 103,  19,  67, 125 }   /* y = tm */
++};
++
++static const unsigned char default_single_ref_p[5][2] = {
++   {  33,  16 },
++   {  77,  74 },
++   { 142, 142 },
++   { 172, 170 },
++   { 238, 247 }
++};
++
++static const unsigned char  default_switchable_interp_prob[4][2] = {
++   { 235, 162, },
++   { 36, 255, },
++   { 34, 3, },
++   { 149, 144, },
++};
++
++static const unsigned char default_partition_probs[16][3] = {
++   /* 8x8 -> 4x4 */
++   { 199, 122, 141 },  /* a/l both not split */
++   { 147,  63, 159 },  /* a split, l not split */
++   { 148, 133, 118 },  /* l split, a not split */
++   { 121, 104, 114 },  /* a/l both split */
++   /* 16x16 -> 8x8 */
++   { 174,  73,  87 },  /* a/l both not split */
++   {  92,  41,  83 },  /* a split, l not split */
++   {  82,  99,  50 },  /* l split, a not split */
++   {  53,  39,  39 },  /* a/l both split */
++   /* 32x32 -> 16x16 */
++   { 177,  58,  59 },  /* a/l both not split */
++   {  68,  26,  63 },  /* a split, l not split */
++   {  52,  79,  25 },  /* l split, a not split */
++   {  17,  14,  12 },  /* a/l both split */
++   /* 64x64 -> 32x32 */
++   { 222,  34,  30 },  /* a/l both not split */
++   {  72,  16,  44 },  /* a split, l not split */
++   {  58,  32,  12 },  /* l split, a not split */
++   {  10,   7,   6 },  /* a/l both split */
++};
++
++static const unsigned char default_inter_mode_probs[7][3] = {
++   {2,       173,   34},  /* 0 = both zero mv */
++   {7,       145,   85},  /* 1 = one zero mv + one a predicted mv */
++   {7,       166,   63},  /* 2 = two predicted mvs */
++   {7,       94,    66},  /* 3 = one predicted/zero and one new mv */
++   {8,       64,    46},  /* 4 = two new mvs */
++   {17,      81,    31},  /* 5 = one intra neighbour + x */
++   {25,      29,    30},  /* 6 = two intra neighbours */
++};
++
++static const unsigned char default_skip_probs[3] = {
++   192, 128, 64
++};
++
++static const unsigned char default_intra_inter_p[4] = {
++   9, 102, 187, 225
++};
++
++static const unsigned char default_comp_inter_p[5] = {
++   239, 183, 119,  96,  41
++};
++
++static const unsigned char default_comp_ref_p[5] = {
++   50, 126, 123, 221, 226
++};
++
++static const unsigned char default_tx_probs_32x32[2][3] = {
++   { 3, 136, 37 },
++   { 5, 52,  13 }
++};
++
++static const unsigned char default_tx_probs_16x16[2][2] = {
++   { 20, 152 },
++   { 15, 101 }
++};
++
++static const unsigned char default_tx_probs_8x8[2][1] = {
++   { 100 },
++   { 66  }
++};
++
++static const unsigned char default_nmv_joints[3] = {
++   32, 64, 96
++};
++
++static const unsigned char default_nmv_components[2][33] = {
++   {  /* Vertical component */
++      128,                                                  /* sign */
++      224, 144, 192, 168, 192, 176, 192, 198, 198, 245,     /* class */
++      216,                                                  /* class0 */
++      136, 140, 148, 160, 176, 192, 224, 234, 234, 240,     /* bits */
++      128, 128, 64, 96, 112, 64,                            /* class0_fp */
++      64, 96, 64,                                           /* fp */
++      160,                                                  /* class0_hp bit */
++      128,                                                  /* hp */
++   },
++   {  /* Horizontal component */
++      128,                                                  /* sign */
++      216, 128, 176, 160, 176, 176, 192, 198, 198, 208,     /* class */
++      208,                                                  /* class0 */
++      136, 140, 148, 160, 176, 192, 224, 234, 234, 240,     /* bits */
++      128, 128, 64, 96, 112, 64,                            /* class0_fp */
++      64, 96, 64,                                           /* fp */
++      160,                                                  /* class0_hp bit */
++      128,                                                  /* hp */
++   }
++};
++
++#endif /* vl_probs_table_h */
+diff --git a/driver/kmd/vcn_vp9_probs.inc b/driver/kmd/vcn_vp9_probs.inc
+new file mode 100644
+index 00000000..37bd6a38
+--- /dev/null
++++ b/driver/kmd/vcn_vp9_probs.inc
+@@ -0,0 +1,40 @@
++/**************************************************************************
++ *
++ * Copyright 2017 Advanced Micro Devices, Inc.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++/* Extracted from Mesa src/amd/common/ac_vcn_dec.{c,h}
++ * D-Ogi/mesa-amdgpu-wddm ba70f69dac90fb746323ef04ab5467458d201b3d
++ * Only the VCN2 VP9 ABI and default probability initializer are used.
++ */
++#include "vcn_vp9_default.h"
++static void
++ac_vcn_vp9_fill_probs_table(void *ptr)
++{
++   rvcn_dec_vp9_probs_t *probs = (rvcn_dec_vp9_probs_t *)ptr;
++
++   memcpy(&probs->coef_probs[0], default_coef_probs_4x4, sizeof(default_coef_probs_4x4));
++   memcpy(&probs->coef_probs[1], default_coef_probs_8x8, sizeof(default_coef_probs_8x8));
++   memcpy(&probs->coef_probs[2], default_coef_probs_16x16, sizeof(default_coef_probs_16x16));
++   memcpy(&probs->coef_probs[3], default_coef_probs_32x32, sizeof(default_coef_probs_32x32));
++   memcpy(probs->y_mode_prob, default_if_y_probs, sizeof(default_if_y_probs));
++   memcpy(probs->uv_mode_prob, default_if_uv_probs, sizeof(default_if_uv_probs));
++   memcpy(probs->single_ref_prob, default_single_ref_p, sizeof(default_single_ref_p));
++   memcpy(probs->switchable_interp_prob, default_switchable_interp_prob,
++          sizeof(default_switchable_interp_prob));
++   memcpy(probs->partition_prob, default_partition_probs, sizeof(default_partition_probs));
++   memcpy(probs->inter_mode_probs, default_inter_mode_probs, sizeof(default_inter_mode_probs));
++   memcpy(probs->mbskip_probs, default_skip_probs, sizeof(default_skip_probs));
++   memcpy(probs->intra_inter_prob, default_intra_inter_p, sizeof(default_intra_inter_p));
++   memcpy(probs->comp_inter_prob, default_comp_inter_p, sizeof(default_comp_inter_p));
++   memcpy(probs->comp_ref_prob, default_comp_ref_p, sizeof(default_comp_ref_p));
++   memcpy(probs->tx_probs_32x32, default_tx_probs_32x32, sizeof(default_tx_probs_32x32));
++   memcpy(probs->tx_probs_16x16, default_tx_probs_16x16, sizeof(default_tx_probs_16x16));
++   memcpy(probs->tx_probs_8x8, default_tx_probs_8x8, sizeof(default_tx_probs_8x8));
++   memcpy(probs->mv_joints, default_nmv_joints, sizeof(default_nmv_joints));
++   memcpy(&probs->mv_comps[0], default_nmv_components, sizeof(default_nmv_components));
++   memset(&probs->nmvc_mask, 0, sizeof(rvcn_dec_vp9_nmv_ctx_mask_t));
++}
+diff --git a/driver/kmd/vcn_vp9_trial.c b/driver/kmd/vcn_vp9_trial.c
+new file mode 100644
+index 00000000..c471462f
+--- /dev/null
++++ b/driver/kmd/vcn_vp9_trial.c
+@@ -0,0 +1,133 @@
++#ifdef BC250_PS5_VP9_TRIAL
++// SPDX-License-Identifier: MIT
++// Packet ordering adapted from Linux v6.18 vcn_v2_0_dec_ring_emit_ib,
++// emit_fence, insert_start/end. AMD license in vcn_dec_packets.h.
++#include <string.h>
++#include "vcn_hw.h"
++#include "vcn_dec_packets.h"
++#include "vcn_vp9_trial.h"
++
++enum { PAGE_BYTES=4096, IB_DECODE=256, FENCE=512, NV12_BYTES=640*360*3/2 };
++static void pair(uint32_t *p, uint32_t reg, uint32_t value)
++{
++    p[0]=VCN_PACKET0(reg,0);
++    p[1]=value;
++}
++static void packet(uint32_t *p,uint64_t ib,unsigned count,uint64_t fence,unsigned seq)
++{
++    pair(p,VCN_INT_REG_UVD_GPCOM_VCPU_DATA0,0);
++    pair(p+2,VCN_INT_REG_UVD_GPCOM_VCPU_CMD,VCN_DEC_KMD_CMD|(VCN_DEC_CMD_PACKET_START<<1));
++    pair(p+4,mmUVD_LMI_RBC_IB_VMID_INTERNAL_OFFSET,0);
++    pair(p+6,mmUVD_LMI_RBC_IB_64BIT_BAR_LOW_INTERNAL_OFFSET,(uint32_t)ib);
++    pair(p+8,mmUVD_LMI_RBC_IB_64BIT_BAR_HIGH_INTERNAL_OFFSET,(uint32_t)(ib>>32));
++    pair(p+10,mmUVD_RBC_IB_SIZE_INTERNAL_OFFSET,count);
++    pair(p+12,mmUVD_CONTEXT_ID_INTERNAL_OFFSET,seq);
++    pair(p+14,VCN_INT_REG_UVD_GPCOM_VCPU_DATA0,(uint32_t)fence);
++    pair(p+16,VCN_INT_REG_UVD_GPCOM_VCPU_DATA1,(uint32_t)(fence>>32));
++    pair(p+18,VCN_INT_REG_UVD_GPCOM_VCPU_CMD,VCN_DEC_KMD_CMD|(VCN_DEC_CMD_FENCE<<1));
++    pair(p+20,VCN_INT_REG_UVD_GPCOM_VCPU_DATA0,0);
++    pair(p+22,VCN_INT_REG_UVD_GPCOM_VCPU_DATA1,0);
++    pair(p+24,VCN_INT_REG_UVD_GPCOM_VCPU_CMD,VCN_DEC_KMD_CMD|(VCN_DEC_CMD_TRAP<<1));
++    pair(p+26,VCN_INT_REG_UVD_GPCOM_VCPU_CMD,VCN_DEC_KMD_CMD|(VCN_DEC_CMD_PACKET_END<<1));
++    for(unsigned i=28;i<32;i+=2) pair(p+i,VCN_INT_REG_UVD_NO_OP,0);
++}
++static void relocate(uint32_t *dst,const uint32_t *src,unsigned n,unsigned padded,uint64_t base)
++{
++    memcpy(dst,src,4*n);
++    for(unsigned i=0;i+6<=n;i+=6) {
++        uint64_t addr=base+src[i+1];
++        dst[i+1]=(uint32_t)addr;
++        dst[i+3]=(uint32_t)(addr>>32);
++    }
++    for(unsigned i=n;i<padded;i+=2) pair(dst+i,VCN_INT_REG_UVD_NO_OP,0);
++}
++int vp9_stage_trial(struct vp9_trial *t,const uint8_t *frame,uint32_t bytes,
++                    uint8_t *arena,uint32_t capacity,uint64_t base)
++{
++    if(!t) return VCN_EINVAL;
++    memset(t,0,sizeof(*t));
++    if(!arena || ((uintptr_t)arena&3) || capacity<PAGE_BYTES || !base || (base&4095))
++        return VCN_EINVAL;
++    struct vp9_plan *p=&t->plan;
++    int rc=vcn_vp9_prepare(p,1,frame,bytes,capacity-PAGE_BYTES);
++    if(rc) return rc;
++    if(p->decode.body.width_in_samples!=640 || p->decode.body.height_in_samples!=360 ||
++       p->decode.codec.p010_mode || base> (1ull<<40)-p->required-PAGE_BYTES) return VCN_EINVAL;
++    // The test arena is a disjoint allocation, not an encoder's active session.
++    memset(arena,0,p->required+PAGE_BYTES);
++    memcpy(arena+p->offset[VP9_SESSION]+RDECODE_SESSION_CONTEXT_SIZE,p->defaults,sizeof(p->defaults));
++    memcpy(arena+p->offset[VP9_CREATE],&p->create,sizeof(p->create));
++    memcpy(arena+p->offset[VP9_DECODE],&p->decode,sizeof(p->decode));
++    memcpy(arena+p->offset[VP9_FEEDBACK],&p->feedback,sizeof(p->feedback));
++    memcpy(arena+p->offset[VP9_PROBS],&p->probs,sizeof(p->probs));
++    memcpy(arena+p->offset[VP9_STREAM],frame,bytes);
++    uint8_t *cmd=arena+p->required;
++    relocate((uint32_t*)cmd,p->create_ib,12,16,base);
++    relocate((uint32_t*)(cmd+IB_DECODE),p->decode_ib,50,64,base);
++    uint64_t ib=base+p->required;
++    packet(t->create_packet,ib,16,ib+FENCE,1);
++    packet(t->decode_packet,ib+IB_DECODE,64,ib+FENCE,2);
++    t->used=p->required+PAGE_BYTES;
++    return VCN_OK;
++}
++// Only checks completion and extracts visible pixels. Correctness requires
++// comparing every byte to an independent reference, even on a clean fence.
++int vp9_unpack_trial(const struct vp9_trial *t,const uint8_t *arena,uint32_t capacity,
++                     uint8_t *out,uint32_t out_size)
++{
++    if(!t || !arena || !out || out_size<NV12_BYTES || !t->used || t->used>capacity)
++        return VCN_EINVAL;
++    const struct vp9_plan *p=&t->plan;
++    const rvcn_dec_message_decode_t *b=&p->decode.body;
++    uint32_t seq;
++    rvcn_dec_feedback_header_t fb;
++    if(t->used<PAGE_BYTES || p->required!=t->used-PAGE_BYTES ||
++       p->required<sizeof(fb) || p->offset[VP9_FEEDBACK]>p->required-sizeof(fb) ||
++       p->offset[VP9_OUTPUT]>=p->required || b->dt_pitch!=768 || b->dt_uv_pitch!=384 ||
++       b->dt_chroma_top_offset!=768*384 ||
++       p->required-p->offset[VP9_OUTPUT]<768*(384+180)) return VCN_EINVAL;
++    memcpy(&seq,arena+p->required+FENCE,4);
++    if(seq!=2) return VCN_ETIMEDOUT;
++    memcpy(&fb,arena+p->offset[VP9_FEEDBACK],sizeof(fb));
++    if(fb.errorBits || fb.status) return VCN_EBADMSG;
++    const uint8_t *y=arena+p->offset[VP9_OUTPUT];
++    for(unsigned i=0;i<360;i++) memcpy(out+640*i,y+768*i,640);
++    for(unsigned i=0;i<180;i++) memcpy(out+640*(360+i),y+b->dt_chroma_top_offset+768*i,640);
++    return VCN_OK;
++}
++#if defined(BC250_PS5_VP9_TRIAL)
++// VcnLock held, no live encoder. A single outstanding packet at a time.
++// Caller must stop/reset the engine before releasing any buffer on all exits.
++int vp9_run_packets(const struct vp9_trial *t, uint8_t *arena, uint32_t capacity,
++                    struct vcn_ring *ring, const struct vcn_reg_ops *ops, void *ctx,
++                    uint32_t *phase)
++{
++    if (!t || !arena || !phase || !ops || !ops->read32 || !ops->write32 ||
++        !ops->delay_ms || !ops->memory_barrier || !ring || !ring->cpu ||
++        ring->is_enc || ring->size_dwords!=VCN_DEC_RING_SIZE/4 ||
++        ring->ptr_mask!=ring->size_dwords-1 || ring->wptr>=ring->size_dwords ||
++        (ring->wptr&15) || t->used>capacity || t->used<PAGE_BYTES ||
++        t->plan.required!=t->used-PAGE_BYTES || ((uintptr_t)arena&3)) return VCN_EINVAL;
++    volatile uint32_t *fence=(volatile uint32_t*)(arena+t->plan.required+FENCE);
++    if (*fence!=0) return VCN_EBADMSG;
++    for (unsigned seq=1;seq<=2;seq++) {
++        const uint32_t *pkt=seq==1?t->create_packet:t->decode_packet;
++        *phase=seq;
++        if (ops->read32(ctx,VCN_REG_UVD_RBC_RB_RPTR)!=ring->wptr ||
++            ops->read32(ctx,VCN_REG_UVD_RBC_RB_WPTR)!=ring->wptr) return VCN_EBADMSG;
++        for (unsigned i=0;i<32;i++) vcn_ring_write(ring,pkt[i]);
++        ops->memory_barrier(ctx);
++        ops->write32(ctx,VCN_REG_UVD_RBC_RB_WPTR,ring->wptr);
++        unsigned elapsed;
++        for (elapsed=0;elapsed<250;elapsed++) {
++            if (*fence==seq && ops->read32(ctx,VCN_REG_UVD_RBC_RB_RPTR)==ring->wptr) break;
++            ops->delay_ms(ctx,1);
++        }
++        if (elapsed==250) return VCN_ETIMEDOUT;
++        ops->memory_barrier(ctx);
++    }
++    *phase=3;
++    return VCN_OK;
++}
++#endif
++#endif
+diff --git a/driver/kmd/vcn_vp9_trial.h b/driver/kmd/vcn_vp9_trial.h
+new file mode 100644
+index 00000000..1578cb5b
+--- /dev/null
++++ b/driver/kmd/vcn_vp9_trial.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "vcn_vp9.h"
++
++// One isolated keyframe. Only the diagnostic KMD may submit these
++// packets, using its own allocation and a built-in frame.
++struct vp9_trial {
++    struct vp9_plan plan;
++    uint32_t create_packet[32], decode_packet[32];
++    uint32_t used;
++};
++int vp9_stage_trial(struct vp9_trial *t, const uint8_t *frame, uint32_t bytes,
++                    uint8_t *arena, uint32_t capacity, uint64_t arena_base);
++int vp9_unpack_trial(const struct vp9_trial *t, const uint8_t *arena, uint32_t capacity,
++                     uint8_t *out, uint32_t out_size);
++
++#if defined(BC250_PS5_VP9_TRIAL)
++struct vcn_reg_ops;
++struct vcn_ring;
++int vp9_run_packets(const struct vp9_trial *t, uint8_t *arena, uint32_t capacity,
++                    struct vcn_ring *ring, const struct vcn_reg_ops *ops, void *ctx,
++                    uint32_t *phase);
++#endif

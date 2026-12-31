@@ -22,6 +22,11 @@ PS5_DEFS=()
 if [ "${BC250_PS5_ENABLE:-1}" != "0" ]; then
   PS5_DEFS=(/DBC250_PS5=1 /DBC250_PS5_STAGE=5 /DBC250_PS5_MMIO_KEEP=0 /DBC250_PS5_SCALED_MODES=1 /DBC250_PS5_DPAUDIO=1)
 fi
+if [ "${BC250_PS5_VP9_TRIAL:-0}" = 1 ]; then
+  [ "${BC250_PS5_ENABLE:-1}" != 0 ] || { echo "VP9 trial requires PS5" >&2; exit 1; }
+  python3 "$HERE/extra/vp9/fixture.py" "$OBJ/vp9_fixture.h"
+  PS5_DEFS+=(/DBC250_PS5_VP9_TRIAL=1 /I"$OBJ")
+fi
 BASE=(/nologo /c /kernel /GS- /W3 /O2 /Zp8 /GF /Gy /Brepro /wd4201 /wd4214
   -Wno-microsoft-anon-tag -Wno-deprecated-declarations -Wno-unused-command-line-argument -Wno-ignored-pragma-intrinsic
   -Wno-pragma-pack -Wno-unknown-pragmas
