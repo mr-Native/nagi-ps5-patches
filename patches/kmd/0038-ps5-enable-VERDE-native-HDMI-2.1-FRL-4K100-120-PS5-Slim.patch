@@ -1,0 +1,161 @@
+From 83853d0b58ac03adfb423adb43f867cfb49b7dd2 Mon Sep 17 00:00:00 2001
+From: PSWloader Contributors <noreply@pswloader.local>
+Date: Sat, 2 Jan 2027 11:54:45 +0800
+Subject: [PATCH] ps5: enable VERDE native HDMI 2.1 FRL 4K100/120 (PS5 Slim)
+
+---
+ driver/kmd/ps5_hpmode.c             | 38 ++++++++++++++++++++---------
+ driver/kmd/ps5hp/ps5-display-mode.c |  5 +++-
+ driver/kmd/ps5hp/ps5-display-mode.h |  3 ++-
+ 3 files changed, 33 insertions(+), 13 deletions(-)
+
+diff --git a/driver/kmd/ps5_hpmode.c b/driver/kmd/ps5_hpmode.c
+index 6c7c4453..85bce13f 100644
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -110,7 +110,11 @@ static BOOLEAN GenBridgeOk(void)                               // ps5pwr program
+     }
+     return (g_PwrCaps & 0x100000u) != 0;
+ }
+-static BOOLEAN GenFrlOk(void) { return GenBridgeOk() && (g_PwrCaps & 0x800000u) != 0; }
++static BOOLEAN HpVerde(void);
++static BOOLEAN GenFrlOk(void)                // FLAVA3 native FRL (caps 0x800000) or VERDE native FRL (caps 0x04)
++{
++    return GenBridgeOk() && (g_PwrCaps & (HpVerde() ? 0x04u : 0x800000u)) != 0;
++}
+ static UCHAR GenFrlRate(void)
+ {
+     PS5_HP_VERDICT_Q v;
+@@ -192,7 +196,17 @@ static BOOLEAN HpReadable(uint32_t Off) { return HpWritable(Off) || ((Off & 3u)
+ // a display that drops a mode gets the previous one back and is not offered it again (0.7.216.1239 verdict). ps5pwr 1.32
+ // programs these timings; the firmware's automatic choice stays on the stock timings.
+ static BOOLEAN HpVerde(void) { return g_Ps5HdmiBridge == 3; }
+-static BOOLEAN HpVerdeDrives(const struct ps5_timing* T) { return T->clock_khz <= 600000u; }
++static BOOLEAN HpVerdeDrives(const struct ps5_timing* T, UCHAR FrlRate)
++{
++    if (T->clock_khz <= 600000u) return TRUE;
++    return FrlRate >= 4 && T->clock_khz <= 1200000u && ps5_hdmi_frl_selector(T) != 0;   // VERDE FRL 4K100/120
++}
++static BOOLEAN HpFrlOutput(const struct ps5_timing* T)
++{
++    if (ps5_hdmi_frl_selector(T) == 0) return FALSE;
++    if (!HpVerde()) return TRUE;                          // FLAVA3 native FRL: unchanged
++    return GenFrlOk() && GenFrlRate() >= 4;               // VERDE: only after ps5pwr trained FRL >= 4
++}
+ static volatile LONG g_HpDig = -1;
+ static uint32_t HpDigMap(uint32_t Off)
+ {
+@@ -323,7 +337,7 @@ static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop,
+     uint32_t msa[4], ref = 0, v = 0, clock[4];
+     ULONG i;
+     int r;
+-    BOOLEAN frl = !HpVerde() && ps5_hdmi_frl_selector(&M->t) != 0;
++    BOOLEAN frl = HpFrlOutput(&M->t);
+     static const uint32_t csc709[6] = { 0xF3450E04u, 0x1004FEB7u, 0x139905D3u, 0x020101FAu, 0xF533FCCAu, 0x10040E04u };
+     *Detail = 0;
+     if (PipeStopped) *PipeStopped = FALSE;
+@@ -487,13 +501,15 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+     ULONG cur, step, back = 0, generation = 0, pitch;
+     LONG detail = 0, backDetail = 0;
+     BOOLEAN stopped = FALSE;
++    UCHAR frl;
+     D3DKMDT_VIDEO_SIGNAL_INFO signal;
+     NTSTATUS status;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+     HpDigDetect(Device);                                    // 0.7.216.1237: before the first write of any mode change
+     if (!HpResolve(ModeId, &target, &g_HpTarget)) { GuardLog("ps5 hpmode: mode %lu has no replay in this build", ModeId); return STATUS_NOT_SUPPORTED; }
+-    if (HpVerde() && !HpVerdeDrives(&target.T)) {           // 0.7.216.1240: VERDE up to 600 MHz (was: stock timings only)
+-        GuardLog("ps5 hpmode: %s refused: above the VERDE TMDS limit", target.Name);
++    frl = GenFrlOk() ? GenFrlRate() : 0;
++    if (HpVerde() && !HpVerdeDrives(&target.T, frl)) {      // VERDE: TMDS up to 600 MHz, FRL 4K100/120 once trained
++        GuardLog("ps5 hpmode: %s refused: above the VERDE TMDS/FRL limit (trained rate %u)", target.Name, frl);
+         return STATUS_NOT_SUPPORTED;
+     }
+     if (RejectedFor(Device, &target.T)) {                    // 0.7.216.1239: this display dropped the mode before
+@@ -560,7 +576,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+                 GuardLog("ps5 hpmode: %s audio refresh after DpAudioStart 0x%08X result %ld",
+                          HpVerde() ? "VERDE" : "FLAVA3", (ULONG)audSt, audRes);
+         }
+-        if (!HpVerde() && ps5_hdmi_frl_selector(&target.T) != 0) {
++        if (HpFrlOutput(&target.T)) {
+             uint32_t f_optc = 0, f_fmt = 0, f_clamp = 0, f_dp = 0, f_misc = 0;
+             (void)HpRead(Device, 0x13E30u, &f_optc);
+             (void)HpRead(Device, 0x13400u, &f_fmt);
+@@ -603,7 +619,7 @@ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG Clock
+                          HpVerde() ? "VERDE" : "FLAVA3", (ULONG)audSt, audRes);
+         }
+     }
+-    if (!HpVerde() && ps5_hdmi_frl_selector(&target.T) != 0) GuardTrailFlush();
++    if (HpFrlOutput(&target.T)) GuardTrailFlush();
+     HangDetectorResume();
+     return STATUS_UNSUCCESSFUL;
+ }
+@@ -856,8 +872,8 @@ static void GenRebuild(const BC250_DEVICE* Device, const struct ps5_edid_info* I
+         for (id = 0; id < PS5_MODE_COUNT && !dup; id++) dup = Ps5HpReplay(id) != NULL && SameTiming(&ps5_display_modes[id].t, &c[k].t);
+         for (id = 0; id < used && !dup; id++) dup = SameTiming(&g_Gen[id].T, &c[k].t);
+         if (dup) continue;
+-        if (HpVerde() && !HpVerdeDrives(&c[k].t)) {              // 0.7.216.1240
+-            refused++; GuardLog("ps5 genmode: %ux%u@%u %lu kHz not offered: above the VERDE TMDS limit",
++        if (HpVerde() && !HpVerdeDrives(&c[k].t, FrlRate)) {     // VERDE: TMDS <= 600 MHz + FRL 4K100/120
++            refused++; GuardLog("ps5 genmode: %ux%u@%u %lu kHz not offered: above the VERDE TMDS/FRL limit",
+                                 c[k].t.h, c[k].t.v, c[k].refresh_hz, c[k].t.clock_khz);
+             continue;
+         }
+@@ -893,6 +909,7 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
+     ULONG n = 0, cur = HpCurrentMode(Device), id, k, best = 0;
+     LONG key;
+     BOOLEAN changed, native = FALSE;
++    UCHAR frl = GenFrlOk() ? GenFrlRate() : 0;
+     if (!Device->InheritedSignalValid) return 0;
+     RtlZeroMemory(Out, sizeof(PS5_REAL_MODE) * PS5_REAL_MODE_MAX);
+     Out[0].Id = cur; Out[0].Width = Device->Post.Width; Out[0].Height = Device->Post.Height; Out[0].Pitch = Device->Post.Pitch;
+@@ -911,7 +928,7 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
+         const struct ps5_timing* t = &ps5_display_modes[id].t;
+         ULONG pitch;
+         if (id == cur || R == NULL || ps5_display_offered(&info, (enum ps5_mode_id)id) != 1) continue;
+-        if (HpVerde() && !HpVerdeDrives(t)) { if (changed) GuardLog("ps5 realmode: mode %lu %ux%u not offered: above the VERDE TMDS limit", id, t->h, t->v); continue; }   // 0.7.216.1240
++        if (HpVerde() && !HpVerdeDrives(t, frl)) { if (changed) GuardLog("ps5 realmode: mode %lu %ux%u not offered: above the VERDE TMDS/FRL limit", id, t->h, t->v); continue; }
+         if (RejectedFor(Device, t)) { if (changed) GuardLog("ps5 realmode: mode %lu %ux%u not offered: this display rejected it", id, t->h, t->v); continue; }   // 0.7.216.1239
+         pitch = R->pitch_pixels * 4u;
+         if (R->width != t->h || R->height != t->v || pitch != DcnPrimaryPitch(R->width) ||
+@@ -922,7 +939,6 @@ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_M
+         n++;
+     }
+     if (GenBridgeOk()) {                                         // 0.7.216.1235: the generic modes of this EDID
+-        UCHAR frl = (!HpVerde() && GenFrlOk()) ? GenFrlRate() : 0u;
+         ULONG ek = GenEdidKey(Device->Modeset.Edid, Device->Modeset.EdidLength) ^ ((ULONG)frl << 24);
+         GenLock();
+         if (ek != g_GenKey) { GenRebuild(Device, &info, frl); g_GenKey = ek; }
+diff --git a/driver/kmd/ps5hp/ps5-display-mode.c b/driver/kmd/ps5hp/ps5-display-mode.c
+index 2e88cf19..620e1d79 100644
+--- a/driver/kmd/ps5hp/ps5-display-mode.c
++++ b/driver/kmd/ps5hp/ps5-display-mode.c
+@@ -612,7 +612,10 @@ unsigned ps5_edid_candidates_ex(const struct ps5_edid_info *e, struct ps5_mode_c
+     struct ps5_timing src[64];
+     uint8_t src_synth[64];
+     unsigned ns = 0, n = 0, best = 0;
+-    int frl_ok = (bridge != PS5_BRIDGE_VERDE) && ps5_hdmi_frl_supported(e, trained_frl_rate);
++    /* FLAVA3 FRL: the trained rate of the converter/EDID quirk. VERDE FRL: only when ps5pwr reports an explicit
++     * trained FRL rate (VerdeFrl=1 and a FRL>=4 + YCbCr 4:2:2 sink), never from the raw EDID byte alone. */
++    int frl_ok = bridge == PS5_BRIDGE_VERDE ? (trained_frl_rate >= 4 && ps5_hdmi_frl_supported(e, trained_frl_rate))
++                                            : ps5_hdmi_frl_supported(e, trained_frl_rate);
+     if (!e || !e->valid || !out) return 0;
+     /* 1) EDID Base/CTA DTDs + DisplayID 1.3/2.0 timings (highest fidelity: panel's exact timings) */
+     for (unsigned i = 0; i < e->dtd_count && ns < 64u; i++) { src[ns] = e->dtd[i]; src_synth[ns] = 0; ns++; }
+diff --git a/driver/kmd/ps5hp/ps5-display-mode.h b/driver/kmd/ps5hp/ps5-display-mode.h
+index 8b30f22b..bde4e860 100644
+--- a/driver/kmd/ps5hp/ps5-display-mode.h
++++ b/driver/kmd/ps5hp/ps5-display-mode.h
+@@ -170,7 +170,8 @@ unsigned ps5_edid_candidates_for(const struct ps5_edid_info *edid, struct ps5_mo
+ /* v1.3.3: HDMI 2.1 FRL helpers (FLAVA3 native FRL for 4K100 VIC 117/119 -> selector 10, 4K120 VIC 118/120 -> selector 11).
+  * ps5_hdmi_frl_selector returns 10 or 11 for a supported FRL timing, 0 otherwise.
+  * ps5_hdmi_frl_supported returns 1 if the sink EDID advertises FRL >= 4 (4x8 Gbps) + YCbCr 4:2:2 and the converter
+- * reported trained FRL rate >= 4 (either in trained_frl_rate or in edid->raw_byte0 bits 3:1). */
++ * reported trained FRL rate >= 4 (either in trained_frl_rate or, for FLAVA3, in edid->raw_byte0 bits 3:1).
++ * Behind VERDE only an explicit trained_frl_rate >= 4 enables the FRL 4K100/4K120 candidates. */
+ uint8_t ps5_hdmi_frl_selector(const struct ps5_timing *t);
+ int ps5_hdmi_frl_supported(const struct ps5_edid_info *edid, uint8_t trained_frl_rate);
+ unsigned ps5_edid_candidates_ex(const struct ps5_edid_info *edid, struct ps5_mode_candidate *out, unsigned max,
+-- 
+2.34.1
+

@@ -9,7 +9,7 @@
 ## Clean-Room Build & Verification (`scripts/verify-clean.sh`)
 
 - `[1/6]` **Leak Scan**: `0` personal/lab leaks across all patches, scripts, and metadata.
-- `[2/6]` **KMD Patch Series (`patches/kmd/0001`-`0021`)**: All 21 patches apply cleanly via `git am` onto `D-Ogi/amdgpu-wddm` `e5210d3a93f61b0c64e2f0c20817f640b3ab3b44`.
+- `[2/6]` **KMD Patch Series (`patches/kmd/0001`-`0038`)**: All 38 patches apply cleanly via `git am` onto `D-Ogi/amdgpu-wddm` `e5210d3a93f61b0c64e2f0c20817f640b3ab3b44`.
 - `[3/6]` **KMD Host Unit Test (`device_profile_test.c`)**: `223 checks, 0 failures` (including PS5 Pro Viola `1002:13DA`/`13DC` DCN 2.01 caps & discrete split aperture policy).
 - `[4/6]` **UMD Clean-Room `git am` Across All 4 Upstream Repositories**:
   - `D-Ogi/amdgpu-wddm` (`e5210d3a93f6...`): `0001` (D3D12 shell) + `0002` (ADL) - clean `git am` + x64/x86 build passed.
